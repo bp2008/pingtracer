@@ -145,6 +145,159 @@ namespace PingTracer.Tests
 			Assert.Equal(HopSeries.ChunkSize, h.Count);
 		}
 
+		/// <summary>A record as the test knows it, to compute expected column statistics independently of HopSeries.</summary>
+		private sealed class Rec
+		{
+			public long T;
+			public ushort Rtt;
+			public ushort Addr;
+			public RecordHandle Handle;
+		}
+
+		/// <summary>
+		/// Builds a series of pings every ~500 ms over several hours with losses, pending and void records, and a hop that
+		/// alternates between addresses in places.
+		/// </summary>
+		private static (HopSeries h, List<Rec> recs) BuildRandom(int seed, long durationMs)
+		{
+			System.Random rnd = new System.Random(seed);
+			HopSeries h = new HopSeries(4);
+			List<Rec> recs = new List<Rec>();
+			long t = rnd.Next(0, 1000);
+			while (t < durationMs)
+			{
+				Rec r = new Rec { T = t };
+				r.Handle = h.Begin(t);
+				double k = rnd.NextDouble();
+				if (k < 0.05) r.Rtt = PingRecordStatus.Lost;
+				else if (k < 0.06) r.Rtt = PingRecordStatus.Pending;
+				else
+				{
+					r.Rtt = (ushort)rnd.Next(1, 400);
+					// Mostly one address; some stretches alternate between three.
+					r.Addr = (t / 600_000) % 3 == 0 ? (ushort)rnd.Next(1, 4) : (ushort)1;
+				}
+				if (r.Rtt != PingRecordStatus.Pending)
+					Assert.True(h.Complete(r.Handle, r.Rtt, r.Rtt == PingRecordStatus.Lost ? AddressTable.None : r.Addr, out _));
+				if (r.Rtt != PingRecordStatus.Pending && rnd.NextDouble() < 0.01)
+				{
+					Assert.True(h.MakeVoid(r.Handle, out _));
+					r.Rtt = PingRecordStatus.Void;
+				}
+				recs.Add(r);
+				t += 400 + rnd.Next(0, 200);
+			}
+			return (h, recs);
+		}
+
+		/// <summary>Checks a column aggregation against the records: counts, extremes, sums, majority address and the multi-address flag.</summary>
+		private static void AssertMatchesRecords(HopSeries h, List<Rec> recs, long sessionStartUnix, long startCol, int msPerCol, int colCount, long fromT = long.MinValue)
+		{
+			ColumnStats st = new ColumnStats(colCount);
+			int nonEmpty = h.Aggregate(sessionStartUnix, startCol, msPerCol, st);
+			int expectNonEmpty = 0;
+			for (int c = 0; c < colCount; c++)
+			{
+				long u0 = (startCol + c) * msPerCol, u1 = u0 + msPerCol;
+				int n = 0, lost = 0, min = ushort.MaxValue, max = 0;
+				double sum = 0;
+				Dictionary<ushort, int> votes = new Dictionary<ushort, int>();
+				foreach (Rec r in recs)
+				{
+					long u = r.T + sessionStartUnix;
+					if (u < u0 || u >= u1 || r.T < fromT || r.Rtt == PingRecordStatus.Pending || r.Rtt == PingRecordStatus.Void)
+						continue;
+					n++;
+					if (r.Rtt == PingRecordStatus.Lost) { lost++; continue; }
+					sum += r.Rtt;
+					min = System.Math.Min(min, r.Rtt);
+					max = System.Math.Max(max, r.Rtt);
+					votes[r.Addr] = votes.GetValueOrDefault(r.Addr) + 1;
+				}
+				string where = $"column {c} at {msPerCol} ms/col";
+				Assert.True(n == st.N[c], $"{where}: n {st.N[c]}, expected {n}");
+				if (n == 0)
+					continue;
+				expectNonEmpty++;
+				Assert.True(lost == st.Lost[c], $"{where}: lost {st.Lost[c]}, expected {lost}");
+				if (n == lost)
+					continue;
+				Assert.True(min == st.Min[c] && max == st.Max[c], $"{where}: min/max {st.Min[c]}/{st.Max[c]}, expected {min}/{max}");
+				Assert.True(System.Math.Abs(sum - st.Sum[c]) <= sum * 1e-6, $"{where}: sum {st.Sum[c]}, expected {sum}");
+				bool multi = votes.Count > 1;
+				Assert.True(multi == ((st.Flags[c] & ColumnStats.FlagMultipleAddresses) != 0), $"{where}: multi-address flag");
+				foreach (var kv in votes)
+					if (kv.Value * 2 > n - lost)
+						Assert.True(kv.Key == st.Addr[c], $"{where}: address {st.Addr[c]}, majority is {kv.Key}");
+			}
+			Assert.Equal(expectNonEmpty, nonEmpty);
+		}
+
+		[Theory]
+		[InlineData(60_000)]
+		[InlineData(90_000)]
+		[InlineData(120_000)]
+		[InlineData(150_000)]
+		[InlineData(300_000)]
+		[InlineData(450_000)]
+		[InlineData(3_600_000)]
+		[InlineData(14_400_000)]
+		[InlineData(30_000)] // below the bucketed range, for comparison
+		public void BucketedAggregationMatchesRecords(int msPerCol)
+		{
+			// A session start that is not aligned to buckets or columns.
+			const long start = 1_795_000_000_123;
+			(HopSeries h, List<Rec> recs) = BuildRandom(msPerCol, 5L * 3600 * 1000);
+			long firstCol = start / msPerCol - 1;
+			int cols = (int)(5L * 3600 * 1000 / msPerCol) + 3;
+			AssertMatchesRecords(h, recs, start, firstCol, msPerCol, cols);
+			// Again from the cache, and for a range that starts in the middle.
+			AssertMatchesRecords(h, recs, start, firstCol, msPerCol, cols);
+			AssertMatchesRecords(h, recs, start, firstCol + cols / 2, msPerCol, cols / 3 + 1);
+		}
+
+		[Fact]
+		public void BucketSummariesFollowChanges()
+		{
+			const long start = 1_795_000_000_777;
+			const int ms = 300_000;
+			(HopSeries h, List<Rec> recs) = BuildRandom(7, 2L * 3600 * 1000);
+			long firstCol = start / ms;
+			int cols = 2 * 12 + 2;
+			AssertMatchesRecords(h, recs, start, firstCol, ms, cols);
+
+			// Complete pending pings, void some replies and append new pings, all in buckets that are already cached.
+			foreach (Rec r in recs)
+			{
+				if (r.Rtt == PingRecordStatus.Pending)
+				{
+					r.Rtt = 123;
+					r.Addr = 9;
+					Assert.True(h.Complete(r.Handle, r.Rtt, r.Addr, out _));
+				}
+				else if (r.Rtt != PingRecordStatus.Void && r.T % 97 == 0)
+				{
+					Assert.True(h.MakeVoid(r.Handle, out _));
+					r.Rtt = PingRecordStatus.Void;
+				}
+			}
+			long last = recs[recs.Count - 1].T;
+			for (int i = 1; i <= 50; i++)
+			{
+				Rec r = new Rec { T = last + i * 500, Rtt = 55, Addr = 2 };
+				r.Handle = h.Begin(r.T);
+				Assert.True(h.Complete(r.Handle, r.Rtt, r.Addr, out _));
+				recs.Add(r);
+			}
+			AssertMatchesRecords(h, recs, start, firstCol, ms, cols);
+
+			// Pruning drops whole storage chunks; what is left must still aggregate correctly.
+			h.PruneOlderThan(3600L * 1000);
+			long firstLeft = recs.Find(r => h.TryGet(r.Handle, out _)).T;
+			Assert.True(firstLeft > 0);
+			AssertMatchesRecords(h, recs, start, firstCol, ms, cols, firstLeft);
+		}
+
 		[Fact]
 		public void CopyStableRecordsStopsAtPendingAndSkipsVoid()
 		{

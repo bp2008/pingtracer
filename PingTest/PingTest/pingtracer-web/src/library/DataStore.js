@@ -16,7 +16,15 @@ export const CHUNK_COLS = 256;
 // 64 chunks x 256 columns is about a dozen screen widths per zoom level; roughly 5 KB per hop per chunk.
 const MAX_CHUNKS_PER_ZOOM = 64;
 const MAX_ZOOMS_PER_SESSION = 6;
-const MAX_CONCURRENT_QUERIES = 6;
+/**
+ * The server answers one query at a time, in order, so more queries in flight would only commit it to work that may be
+ * stale by the time it gets to it.  Two keep it busy without waiting for a round trip between queries.
+ */
+const MAX_CONCURRENT_QUERIES = 2;
+/** The server's limit on columns per query (PingWebSocketHandler.MaxQueryColumns), in chunks. */
+const MAX_CHUNKS_PER_QUERY = 16;
+/** Finer zoom levels than this many times the requested one are not used for provisional data (too many columns to add up). */
+const MAX_PROVISIONAL_RATIO = 64;
 
 const EMPTY = 0, LOADING = 1, LOADED = 2;
 
@@ -93,6 +101,37 @@ export class HopChunk
 	}
 }
 
+/**
+ * Adds column `j` of hop chunk `src` into column `i` of hop chunk `t` (used for provisional data).  The address is the
+ * one with the most replies among the merged columns; columns with different addresses are flagged as multi-address.
+ */
+function mergeColumn(t, i, src, j)
+{
+	const n = src.n[j], lost = src.lost[j], succ = n - lost;
+	if (t.n[i] === 0)
+	{
+		t.min[i] = 0xFFFF;
+		t.max[i] = 0;
+		t.addr[i] = ADDR_NONE;
+	}
+	const tSucc = t.n[i] - t.lost[i];
+	t.n[i] = Math.min(0xFFFF, t.n[i] + n);
+	t.lost[i] = Math.min(t.n[i], t.lost[i] + lost);
+	t.flags[i] |= src.flags[j];
+	if (succ === 0) return;
+	t.sum[i] += src.sum[j];
+	if (src.min[j] < t.min[i]) t.min[i] = src.min[j];
+	if (src.max[j] > t.max[i]) t.max[i] = src.max[j];
+	const a = src.addr[j];
+	if (a === ADDR_NONE) return;
+	if (t.addr[i] === ADDR_NONE) t.addr[i] = a;
+	else if (t.addr[i] !== a)
+	{
+		t.flags[i] |= FLAG_MULTI_ADDR;
+		if (succ > tSucc) t.addr[i] = a;
+	}
+}
+
 class Chunk
 {
 	constructor(index)
@@ -125,6 +164,8 @@ class ZoomCache
 		/** @type {Map<number, Chunk>} */
 		this.chunks = new Map();
 		this.touched = 0;
+		/** Provisional data for chunks that are not loaded yet: chunk index -> { version, hops } (see DataStore.viewHops). */
+		this.prov = new Map();
 	}
 }
 
@@ -201,6 +242,8 @@ class DataStore
 		this.touchCounter = 0;
 		/** Incremented whenever metadata changes (sessions, addresses, route events). */
 		this.metaVersion = 0;
+		/** Incremented whenever any cached column changes; provisional data built before then is rebuilt. */
+		this.dataVersion = 0;
 
 		socket.on('view', (m) => this._onView(m));
 		socket.on('session', (m) => this._onSession(m));
@@ -283,6 +326,7 @@ class DataStore
 				for (const z of s.zooms.values())
 					for (const c of z.chunks.values())
 						if (c.state === LOADED && c.assumedEmpty) c.state = EMPTY;
+				this.dataVersion++;
 			}
 		}
 		this._meta();
@@ -367,6 +411,7 @@ class DataStore
 				}
 			}
 		}
+		if (dirty.size > 0) this.dataVersion++;
 		for (const d of dirty.values())
 			this._notify({ type: 'columns', ...d });
 	}
@@ -394,6 +439,10 @@ class DataStore
 
 	/**
 	 * Makes sure columns [c0, c1] of a session at a zoom level are loaded or loading.  Returns true if all are loaded.
+	 *
+	 * The chunks named by the latest call for a session (the view plus one chunk on each side) are the ones it wants.
+	 * Queries still waiting to be sent for any other chunks of the session are dropped, so after a quick series of zoom
+	 * steps or a jump the server works only on what is on screen now.
 	 */
 	ensure(sessionId, msPerCol, c0, c1, serverNow)
 	{
@@ -401,8 +450,13 @@ class DataStore
 		if (!s) return true;
 		const z = this._zoom(s, msPerCol);
 		const touch = ++this.touchCounter;
+		s.wantTouch = touch;
 		const first = Math.floor(c0 / CHUNK_COLS), last = Math.floor(c1 / CHUNK_COLS);
+		const sessionEnd = s.meta.endMs != null ? s.meta.endMs : serverNow + 60000;
 		let allLoaded = true;
+		const urgent = [];
+		let run = null; // consecutive visible chunks to load: one query, so they appear together
+		const prefetch = [];
 		// Prefetch one chunk on each side so panning does not immediately hit unloaded data.
 		for (let ci = first - 1; ci <= last + 1; ci++)
 		{
@@ -413,25 +467,41 @@ class DataStore
 				z.chunks.set(ci, chunk);
 			}
 			chunk.touched = touch;
+			const visible = ci >= first && ci <= last;
+			let queue = false;
 			if (chunk.state === EMPTY)
 			{
 				const startMs = ci * CHUNK_COLS * msPerCol;
 				const endMs = (ci + 1) * CHUNK_COLS * msPerCol;
-				const sessionEnd = s.meta.endMs != null ? s.meta.endMs : serverNow + 60000;
 				if (startMs > sessionEnd || endMs <= s.meta.startMs)
 				{
 					// Nothing can exist here yet (or ever). Live data will fill it in if it is in the future.
 					chunk.state = LOADED;
 					chunk.assumedEmpty = true;
+					z.prov.delete(ci);
 				}
 				else
 				{
 					chunk.state = LOADING;
-					this._enqueueQuery(s, z, chunk, ci >= first && ci <= last);
+					queue = true;
 				}
 			}
-			if (ci >= first && ci <= last && chunk.state !== LOADED) allLoaded = false;
+			if (queue && visible)
+			{
+				if (!run) urgent.push(run = []);
+				run.push(chunk);
+				if (run.length === MAX_CHUNKS_PER_QUERY) run = null;
+			}
+			else
+			{
+				run = null;
+				if (queue) prefetch.push([chunk]);
+			}
+			if (visible && chunk.state !== LOADED) allLoaded = false;
 		}
+		if (urgent.length > 0) this.queryQueue.unshift(...urgent.map(chunks => ({ s, z, chunks })));
+		for (const chunks of prefetch) this.queryQueue.push({ s, z, chunks });
+		if (urgent.length > 0 || prefetch.length > 0) this._pumpQueries();
 		this._evict(z);
 		return allLoaded;
 	}
@@ -445,38 +515,47 @@ class DataStore
 		{
 			if (excess-- <= 0) break;
 			z.chunks.delete(c.index);
+			z.prov.delete(c.index);
 		}
-	}
-
-	_enqueueQuery(s, z, chunk, urgent)
-	{
-		const job = { s, z, chunk };
-		if (urgent) this.queryQueue.unshift(job);
-		else this.queryQueue.push(job);
-		this._pumpQueries();
 	}
 
 	_pumpQueries()
 	{
 		while (this.activeQueries < MAX_CONCURRENT_QUERIES && this.queryQueue.length > 0)
 		{
-			const { s, z, chunk } = this.queryQueue.shift();
-			if (this.sessions.get(s.id) !== s || s.zooms.get(z.msPerCol) !== z || z.chunks.get(chunk.index) !== chunk)
-				continue; // discarded while queued
+			const { s, z, chunks } = this.queryQueue.shift();
+			const current = this.sessions.get(s.id) === s && s.zooms.get(z.msPerCol) === z;
+			// Not wanted any more (the view moved on, or the data was discarded while the query waited): drop it.  Chunks
+			// left in the LOADING state go back to EMPTY so that they are requested again if they come back into view.
+			if (!current || !chunks.some(c => c.touched === s.wantTouch && z.chunks.get(c.index) === c))
+			{
+				for (const c of chunks) if (c.state === LOADING) c.state = EMPTY;
+				continue;
+			}
 			this.activeQueries++;
-			const generation = ++chunk.generation;
-			socket.query(s.id, z.msPerCol, chunk.index * CHUNK_COLS, CHUNK_COLS)
+			const generations = chunks.map(c => ++c.generation);
+			const firstCol = chunks[0].index * CHUNK_COLS;
+			socket.query(s.id, z.msPerCol, firstCol, chunks.length * CHUNK_COLS)
 				.then((res) =>
 				{
 					// Applied synchronously in the same task as the message, before any later live batch is processed.
-					if (chunk.generation !== generation) return;
-					chunk.hops.clear();
+					const fresh = chunks.map((c, k) => c.generation === generations[k] && z.chunks.get(c.index) === c);
+					if (!fresh.includes(true)) return;
+					chunks.forEach((c, k) => { if (fresh[k]) c.hops.clear(); });
 					for (const hop of res.hops)
 					{
-						const h = chunk.hop(hop.ttl, true);
+						let k = -1, h = null;
 						for (let i = 0; i < hop.count; i++)
 						{
-							const c = hop.col[i];
+							const col = hop.col[i];
+							const kk = Math.floor(col / CHUNK_COLS);
+							if (kk !== k)
+							{
+								k = kk;
+								h = k < chunks.length && fresh[k] ? chunks[k].hop(hop.ttl, true) : null;
+							}
+							if (h === null) continue;
+							const c = col - k * CHUNK_COLS;
 							h.n[c] = hop.n[i];
 							h.lost[c] = hop.lost[i];
 							h.min[c] = hop.min[i];
@@ -486,12 +565,21 @@ class DataStore
 							h.flags[c] = hop.flags[i];
 						}
 					}
-					chunk.state = LOADED;
-					const c0 = chunk.index * CHUNK_COLS;
-					this._notify({ type: 'columns', sessionId: s.id, msPerCol: z.msPerCol, c0, c1: c0 + CHUNK_COLS, bulk: true });
+					let c0 = Infinity, c1 = -Infinity;
+					chunks.forEach((c, k) =>
+					{
+						if (!fresh[k]) return;
+						c.state = LOADED;
+						c.assumedEmpty = false;
+						z.prov.delete(c.index);
+						c0 = Math.min(c0, c.index * CHUNK_COLS);
+						c1 = Math.max(c1, (c.index + 1) * CHUNK_COLS);
+					});
+					this.dataVersion++;
+					this._notify({ type: 'columns', sessionId: s.id, msPerCol: z.msPerCol, c0, c1, bulk: true });
 				}, () =>
 				{
-					if (chunk.generation === generation) chunk.state = EMPTY;
+					chunks.forEach((c, k) => { if (c.generation === generations[k] && c.state === LOADING) c.state = EMPTY; });
 				})
 				.finally(() =>
 				{
@@ -501,16 +589,104 @@ class DataStore
 		}
 	}
 
+	/** True if chunk `ci` of a session's zoom level has been loaded (it may also hold live data received since). */
+	isLoaded(session, msPerCol, ci)
+	{
+		const z = session.zooms.get(msPerCol);
+		const c = z ? z.chunks.get(ci) : undefined;
+		return c !== undefined && c.state === LOADED;
+	}
+
 	/**
-	 * Returns the HopChunk holding column `col` for a hop, or null.  `outIndex[0]` receives the index within the chunk.
-	 * Hot path: callers iterate columns and should cache the chunk across consecutive columns.
+	 * The hop data to display for chunk `ci` of a session's zoom level (a Map of ttl -> HopChunk), or null if there is none.
+	 *
+	 * That is the chunk itself once it has loaded.  Until then it is provisional data made from the other zoom levels in
+	 * the cache: finer columns added up, or coarser ones repeated.  So while a zoom step or a jump waits for the server,
+	 * the graph and the row labels show (approximately) the same data as before instead of going blank.  Provisional data
+	 * is rebuilt whenever any cached data changed, and must not be modified.
 	 */
-	getChunk(session, msPerCol, ci)
+	viewHops(session, msPerCol, ci)
 	{
 		const z = session.zooms.get(msPerCol);
 		if (!z) return null;
-		const c = z.chunks.get(ci);
-		return c && c.state !== EMPTY ? c : null;
+		const chunk = z.chunks.get(ci);
+		if (chunk && chunk.state === LOADED) return chunk.hops;
+		let p = z.prov.get(ci);
+		if (!p || p.version !== this.dataVersion)
+		{
+			if (z.prov.size >= MAX_CHUNKS_PER_ZOOM) z.prov.clear();
+			p = { version: this.dataVersion, hops: this._buildProvisional(session, msPerCol, ci) };
+			z.prov.set(ci, p);
+		}
+		// A chunk still loading may hold live pings received meanwhile; show those if nothing else covers it.
+		if (p.hops === null && chunk && chunk.hops.size > 0) return chunk.hops;
+		return p.hops;
+	}
+
+	_buildProvisional(s, ms, ci)
+	{
+		// Sources: the nearest finer levels first (their columns add up to nearly the right thing), then coarser ones.
+		const finer = [], coarser = [];
+		for (const z of s.zooms.values())
+		{
+			if (z.msPerCol < ms && ms / z.msPerCol <= MAX_PROVISIONAL_RATIO) finer.push(z);
+			else if (z.msPerCol > ms) coarser.push(z);
+		}
+		if (finer.length === 0 && coarser.length === 0) return null;
+		finer.sort((a, b) => b.msPerCol - a.msPerCol);
+		coarser.sort((a, b) => a.msPerCol - b.msPerCol);
+
+		const base = ci * CHUNK_COLS;
+		const covered = new Uint8Array(CHUNK_COLS);
+		const jFirst = new Float64Array(CHUNK_COLS), jLast = new Float64Array(CHUNK_COLS);
+		let remaining = CHUNK_COLS;
+		let out = null;
+		for (const z of finer.concat(coarser))
+		{
+			if (remaining === 0) break;
+			const m = z.msPerCol;
+			const loadedChunk = (k) => { const c = z.chunks.get(k); return c !== undefined && c.state === LOADED ? c : null; };
+			// Source columns that make up each target column: for a finer level, those that start inside it; for a coarser
+			// level, the one that contains its start.  The target column is covered only if all of them are loaded.
+			const take = [];
+			for (let i = 0; i < CHUNK_COLS; i++)
+			{
+				if (covered[i]) continue;
+				const t0 = (base + i) * ms;
+				let a, b;
+				if (m < ms) { a = Math.ceil(t0 / m); b = Math.ceil((t0 + ms) / m) - 1; }
+				else a = b = Math.floor(t0 / m);
+				if (b < a) continue;
+				let ok = true;
+				for (let k = Math.floor(a / CHUNK_COLS); k <= Math.floor(b / CHUNK_COLS) && ok; k++) ok = loadedChunk(k) !== null;
+				if (!ok) continue;
+				covered[i] = 1;
+				remaining--;
+				jFirst[i] = a;
+				jLast[i] = b;
+				take.push(i);
+			}
+			if (take.length === 0) continue;
+			if (!out) out = new Map();
+			for (const i of take)
+			{
+				for (let j = jFirst[i]; j <= jLast[i]; j++)
+				{
+					const k = Math.floor(j / CHUNK_COLS);
+					const src = loadedChunk(k);
+					const jj = j - k * CHUNK_COLS;
+					for (const [ttl, h] of src.hops)
+					{
+						const n = h.n[jj];
+						if (n === 0) continue;
+						let t = out.get(ttl);
+						if (!t) out.set(ttl, t = new HopChunk());
+						mergeColumn(t, i, h, jj);
+					}
+				}
+			}
+		}
+		return out;
 	}
 
 	/** Invalidates all cached columns (e.g. after a reconnect). */
