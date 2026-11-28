@@ -31,10 +31,10 @@
 			<button class="btn icon" @click="$emit('zoomIn')" :disabled="view.msPerCol <= minZoomMs" title="Zoom in (+, mouse wheel)">+</button>
 			<button class="btn" @click="$emit('fitAll')" title="Show everything (F)">Fit</button>
 			<button v-if="isRunning" class="btn live-btn" :class="{ on: view.live }" @click="$emit('goLive')"
-				:title="view.live ? 'Showing the latest data' : 'Jump to the latest data (End, double-click)'">
+				:title="view.live ? 'Showing the latest data' : 'Jump to the latest data (End)'">
 				<span class="live-dot"></span>{{ view.live ? 'Live' : 'Go live' }}
 			</button>
-			<button v-else class="btn" @click="$emit('goLive')" title="Jump to the end of the data (End, double-click)">End ⇥</button>
+			<button v-else class="btn" @click="$emit('goLive')" title="Jump to the end of the data (End)">End ⇥</button>
 		</div>
 
 		<div class="group right">
@@ -137,8 +137,8 @@ export default {
 }
 .live-btn { display: flex; align-items: center; gap: 6px; }
 .live-dot { width: 8px; height: 8px; border-radius: 50%; background: #666; }
-.live-btn.on { border-color: #3a7030; color: #b8f0b8; }
-.live-btn.on .live-dot { background: #4ce04c; box-shadow: 0 0 6px #4ce04c; }
+.live-btn.on { border-color: #4a7cc4; color: #cfe4ff; }
+.live-btn.on .live-dot { background: #e8f3ff; box-shadow: 0 0 6px #9ccaff; }
 .badge {
 	display: inline-block;
 	margin-left: 5px;

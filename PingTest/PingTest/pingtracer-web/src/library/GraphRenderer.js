@@ -150,7 +150,8 @@ export class GraphRenderer
 		/** Duration of zoom animations; a property so that it can be slowed down from the console to inspect them. */
 		this.zoomAnimMs = ZOOM_ANIM_MS;
 		this.snapCanvas = null;
-		this.axisReserve = 0;
+		/** The time (ms) of the focus marker, which zooming keeps in place while the view is paused; null when there is none. */
+		this.focusMs = null;
 		/** Whether every column in view was loaded at the last frame. */
 		this.viewLoaded = true;
 		/** The sessions whose columns in view were all loaded at the last frame. */
@@ -340,17 +341,15 @@ export class GraphRenderer
 		return this.live ? 'live' : 'behind';
 	}
 
-	/** Keeps axis labels out of the rightmost `cssPx` of the time axis (where the live indicator sits). */
-	setAxisReserve(cssPx)
-	{
-		if (cssPx === this.axisReserve) return;
-		this.axisReserve = cssPx;
-		this.axisDirty = true;
-	}
-
-	/** Jumps to the newest data: the live edge while monitoring, otherwise the end of the displayed sessions. */
+	/**
+	 * Jumps to the newest data: the live edge while monitoring, otherwise the end of the displayed sessions.  Clears the
+	 * focus marker: following the clock and holding a point in view are mutually exclusive.
+	 *
+	 * Live view starts and ends only on request (this, a click, or panning); zooming never changes it.
+	 */
 	setLive()
 	{
+		this.focusMs = null;
 		if (this._allStopped())
 		{
 			this._setRightCol(this._endCol());
@@ -359,6 +358,51 @@ export class GraphRenderer
 		if (this.live) return;
 		this.live = true;
 		this._viewChanged();
+	}
+
+	/** Stops following the clock, keeping the view where it is. */
+	pause()
+	{
+		if (!this.live) return;
+		this.rightCol = this.nowCol;
+		this.live = false;
+		this._viewChanged();
+	}
+
+	/** Places the focus marker at a time (pausing a live view, so that the time stays on screen); null removes it. */
+	setFocus(ms)
+	{
+		if (ms != null) this.pause();
+		this.focusMs = ms;
+	}
+
+	/** The time at a CSS-pixel x position: the middle of the column drawn there. */
+	timeAtX(cssX)
+	{
+		const v = this.shownView();
+		const col = Math.floor(v.t0 / v.ms + cssX * this.dpr);
+		return (col + 0.5) * v.ms;
+	}
+
+	/** The CSS-pixel x position of the left edge of the column containing time `ms`, in the view on screen. */
+	xOfTime(ms)
+	{
+		const v = this.shownView();
+		if (this.zoomAnim) return (ms - v.t0) / v.ms / this.dpr;
+		return Math.floor((ms - v.t0) / v.ms) / this.dpr;
+	}
+
+	/** The view on screen: its left edge in ms (`t0`) and ms per device column (`ms`), in between zoom levels while animating. */
+	shownView()
+	{
+		if (this.zoomAnim) return this.zoomAnim.shown;
+		return { t0: (this.currentRightCol() - this.W + 1) * this.msPerCol, ms: this.msPerCol };
+	}
+
+	/** True while monitoring with the view paused at (or within a couple of columns of) the newest data. */
+	atNewest()
+	{
+		return !this.live && !this._allStopped() && this.liveState() != null && this.rightCol >= this.nowCol - 2;
 	}
 
 	/** True when sessions are displayed and none of them is still monitoring (a stopped run or a saved session). */
@@ -371,47 +415,62 @@ export class GraphRenderer
 	/** The right edge that shows the end of the data with a small margin. */
 	_endCol() { return Math.floor(this._latestEnd() / this.msPerCol) + Math.floor(this.W * 0.02); }
 
-	/** Pans by a number of device pixels (positive = towards older data). */
+	/**
+	 * Pans by a number of device pixels (positive = towards older data).  Panning back from a live view pauses it; panning
+	 * forward stops at the newest data and does not resume following the clock (see setLive).  Returns how many device
+	 * pixels of a forward pan were left over at the newest data while monitoring: the caller may treat pulling on past it
+	 * as a request to go live.
+	 */
 	panBy(dxDevice)
 	{
+		const d = Math.round(dxDevice);
+		if (d === 0 || (this.live && d < 0)) return 0;
 		const cur = this.currentRightCol();
-		this._setRightCol(cur - Math.round(dxDevice));
-		// Panning towards the past never moves the view forward (the clamp in _setRightCol follows the clock).
-		if (dxDevice > 0 && !this.live && this.rightCol > cur) this.rightCol = cur;
+		let rc = cur - d;
+		const { min, max } = this._panLimits();
+		let over = 0;
+		// A view beyond a limit (left there by a zoom) is never pulled back by a pan in the other direction.
+		if (d < 0 && rc > Math.max(cur, max))
+		{
+			over = rc - Math.max(cur, max);
+			rc = Math.max(cur, max);
+		}
+		if (d > 0) rc = Math.max(rc, Math.min(cur, min));
+		const wasLive = this.live;
+		this.live = false;
+		if (wasLive || rc !== this.rightCol)
+		{
+			this.rightCol = rc;
+			this._viewChanged();
+		}
+		return this._allStopped() ? 0 : over;
 	}
 
-	_setRightCol(rc)
+	/**
+	 * The range of right edge columns that panning may reach: from keeping a quarter of the view on the oldest data (or,
+	 * when all the data is narrower than that, its end in view) to the newest data (now while monitoring, otherwise the
+	 * end of the data with a small margin).
+	 */
+	_panLimits()
 	{
-		const now = this.nowCol;
-		// Without a running session there is nothing to follow: stop at the end of the data instead of going live and
-		// scrolling on into empty time.
-		const stopped = this._allStopped();
-		if (stopped) rc = Math.min(rc, this._endCol());
-		else if (rc >= now)
-		{
-			if (!this.live) { this.live = true; this._viewChanged(); }
-			return;
-		}
-		// Do not scroll endlessly into the past beyond the oldest session: keep at least a quarter of the view on data,
-		// or, when all the data is narrower than that, keep its end in view.
+		const max = this._allStopped() ? this._endCol() : this.nowCol;
+		let min = -Infinity;
 		const minMs = this._earliestStart();
 		if (minMs != null)
 		{
-			let minRc = Math.floor(minMs / this.msPerCol) + Math.floor(this.W * 0.75);
+			min = Math.floor(minMs / this.msPerCol) + Math.floor(this.W * 0.75);
 			const endMs = this._latestEnd();
-			if (endMs != null) minRc = Math.min(minRc, Math.floor(endMs / this.msPerCol) + Math.floor(this.W * 0.02));
-			// A request for a time before now (dragging, Home) pauses the view even when the clamp leaves nothing to scroll.
-			if (rc < minRc) rc = Math.min(minRc, now - 1);
+			if (endMs != null) min = Math.min(min, Math.floor(endMs / this.msPerCol) + Math.floor(this.W * 0.02));
 		}
-		if (rc >= now && !stopped)
-		{
-			this.live = true;
-		}
-		else
-		{
-			this.live = false;
-			this.rightCol = rc;
-		}
+		return { min: Math.min(min, max), max };
+	}
+
+	/** Moves the right edge of the view to a column, within the pan limits.  The view is paused there. */
+	_setRightCol(rc)
+	{
+		const { min, max } = this._panLimits();
+		this.live = false;
+		this.rightCol = Math.max(min, Math.min(max, rc));
 		this._viewChanged();
 	}
 
@@ -441,8 +500,11 @@ export class GraphRenderer
 	}
 
 	/**
-	 * Changes zoom level.  `anchorX` (device px) keeps the time under that x position fixed, unless the view is live, in
-	 * which case it stays live.  With `animate`, the change is shown as a quick continuous zoom (see _applyZoomAnim).
+	 * Changes zoom level.  A live view stays live, with the newest data at the right edge.  Otherwise the zoom keeps one
+	 * time at a fixed screen position: the focus marker's, if it is in view, else the time at `anchorX` (device px), else
+	 * the time in the middle of the view.  To keep it fixed, the view may extend past the newest or oldest data (only
+	 * panning is limited to the data); zooming never starts or stops live view.  With `animate`, the change is shown as a
+	 * quick continuous zoom (see _applyZoomAnim).
 	 */
 	setZoom(msPerCol, anchorX = null, animate = false)
 	{
@@ -450,20 +512,35 @@ export class GraphRenderer
 		if (animate) this._beginZoomAnim();
 		else this._endZoomAnim();
 		const old = this.msPerCol;
-		const oldRc = this.currentRightCol();
-		const wasLive = this.live;
+		const oldLc = this.currentRightCol() - this.W + 1;
 		this.msPerCol = msPerCol;
-		if (wasLive)
+		if (this.live)
 		{
 			this._viewChanged();
 			return;
 		}
-		const ax = anchorX == null ? this.W - 1 : Math.max(0, Math.min(this.W - 1, Math.round(anchorX)));
-		const anchorCol = oldRc - (this.W - 1 - ax);
-		const anchorMs = (anchorCol + 0.5) * old;
-		const rc = Math.floor(anchorMs / msPerCol) + (this.W - 1 - ax);
-		this.live = false;
-		this._setRightCol(rc);
+		let ax, anchorMs;
+		const fx = this.focusMs == null ? -1 : Math.floor(this.focusMs / old) - oldLc;
+		if (fx >= 0 && fx < this.W)
+		{
+			ax = fx;
+			anchorMs = this.focusMs;
+		}
+		else
+		{
+			ax = anchorX == null ? Math.floor(this.W / 2) : Math.max(0, Math.min(this.W - 1, Math.round(anchorX)));
+			anchorMs = (oldLc + ax + 0.5) * old;
+		}
+		let rc = Math.floor(anchorMs / msPerCol) + (this.W - 1 - ax);
+		// Keep some data in view.
+		const start = this._earliestStart(), end = this._latestEnd();
+		if (start != null && end != null)
+		{
+			const newest = Math.max(end, this._allStopped() ? end : this.opts.serverNow());
+			rc = Math.max(Math.floor(start / msPerCol), Math.min(Math.floor(newest / msPerCol) + this.W - 1, rc));
+		}
+		this.rightCol = rc;
+		this._viewChanged();
 	}
 
 	zoomStep(direction, anchorX = null, animate = false)
@@ -486,17 +563,10 @@ export class GraphRenderer
 		const level = fitZoom(span / (this.W * 0.96));
 		this._endZoomAnim();
 		this.msPerCol = level;
-		const running = dataStore.getSessions().some(s => s.meta.running);
-		if (running)
-		{
-			this.live = true;
-			this._viewChanged();
-		}
-		else
-		{
-			this.live = false;
-			this._setRightCol(Math.floor(end / level) + Math.floor(this.W * 0.02));
-		}
+		// Like any zoom, this does not start or stop live view.
+		if (this.live) this._viewChanged();
+		else if (this._allStopped()) this._setRightCol(Math.floor(end / level) + Math.floor(this.W * 0.02));
+		else this._setRightCol(this.nowCol);
 	}
 
 	_viewChanged()
@@ -529,6 +599,7 @@ export class GraphRenderer
 			if (running && !this.wasRunning)
 			{
 				this.live = true;
+				this.focusMs = null;
 				this._viewChanged();
 			}
 			else if (this.live && this._allStopped()) this._setRightCol(this._endCol());
@@ -1545,7 +1616,7 @@ export class GraphRenderer
 			ctx.fillRect(x, 1, 1, Math.round(5 * dpr));
 			const { label, isMidnight } = this._axisLabel(t, interval);
 			const lx = x + Math.round(3 * dpr);
-			if (lx + textWidth(ctx, label) > W - this.axisReserve * dpr) continue; // would be cut off at the right edge
+			if (lx + textWidth(ctx, label) > W) continue; // would be cut off at the right edge
 			ctx.fillStyle = isMidnight ? '#e6e6a0' : '#b4b4c0';
 			ctx.fillText(label, lx, H / 2 + 1);
 		}

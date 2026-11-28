@@ -31,10 +31,12 @@
 				<div class="dlg-header"><h3>Graph controls</h3><button class="dlg-close" @click="showHelp = false">&times;</button></div>
 				<div class="dlg-body">
 					<table class="keys">
-						<tr><td>Mouse wheel, <kbd>+</kbd> <kbd>−</kbd></td><td>Zoom in / out in time</td></tr>
-						<tr><td>Drag, <kbd>Shift</kbd>+wheel, <kbd>←</kbd> <kbd>→</kbd></td><td>Scroll through time</td></tr>
+						<tr><td>Mouse wheel, pinch, <kbd>+</kbd> <kbd>−</kbd></td><td>Zoom in / out in time. While live, the latest data stays in view.</td></tr>
+						<tr><td>Click, tap</td><td>Pause and mark a spot; zooming keeps the marked spot in place. Click the marker or press <kbd>Esc</kbd> to remove it.</td></tr>
+						<tr><td>Double-click, double-tap</td><td>Mark a spot and zoom in on it</td></tr>
+						<tr><td>Drag, <kbd>Shift</kbd>+wheel, <kbd>←</kbd> <kbd>→</kbd></td><td>Scroll through time (dragging back pauses)</td></tr>
 						<tr><td><kbd>PgUp</kbd> <kbd>PgDn</kbd></td><td>Scroll one screen</td></tr>
-						<tr><td><kbd>End</kbd>, double-click</td><td>Jump to the latest data (live)</td></tr>
+						<tr><td><kbd>End</kbd>, the strip at the right edge</td><td>Go live: follow the latest data. Dragging on past the latest data also goes live.</td></tr>
 						<tr><td><kbd>Home</kbd></td><td>Jump to the start</td></tr>
 						<tr><td><kbd>F</kbd></td><td>Fit everything on screen</td></tr>
 						<tr><td><kbd>L</kbd></td><td>Show / hide the event log</td></tr>
