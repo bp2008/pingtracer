@@ -153,6 +153,8 @@ export class GraphRenderer
 		this.axisReserve = 0;
 		/** Whether every column in view was loaded at the last frame. */
 		this.viewLoaded = true;
+		/** The sessions whose columns in view were all loaded at the last frame. */
+		this.loadedSessions = new Set();
 		/** Whether a displayed session was monitoring at the last metadata change (see _onData). */
 		this.wasRunning = dataStore.getSessions().some(s => s.meta.running);
 		this.rightCol = 0;
@@ -533,7 +535,17 @@ export class GraphRenderer
 			this.wasRunning = running;
 			return;
 		}
-		if (ch.msPerCol !== this.msPerCol || this.drawnRightCol == null) return;
+		if (ch.msPerCol !== this.msPerCol)
+		{
+			// Data of another zoom level arrived.  While the view still shows provisional data, it may be made from it.
+			if (ch.bulk && !this.viewLoaded)
+			{
+				this.needFull = true;
+				this.statsDirty = true;
+			}
+			return;
+		}
+		if (this.drawnRightCol == null) return;
 		const lc = this.drawnRightCol - this.W + 1;
 		const x0 = Math.max(0, ch.c0 - lc), x1 = Math.min(this.W, ch.c1 - lc);
 		if (x1 <= x0) return;
@@ -612,8 +624,12 @@ export class GraphRenderer
 		const lc = rc - this.W + 1;
 		const sessions = dataStore.getSessions();
 		let loaded = true;
+		this.loadedSessions.clear();
 		for (const s of sessions)
-			if (!dataStore.ensure(s.id, this.msPerCol, lc, rc, now)) loaded = false;
+		{
+			if (dataStore.ensure(s.id, this.msPerCol, lc, rc, now)) this.loadedSessions.add(s);
+			else loaded = false;
+		}
 		this.viewLoaded = loaded;
 
 		const t = performance.now();
@@ -769,22 +785,33 @@ export class GraphRenderer
 		const rows = [];
 		for (const s of sessions)
 		{
+			// Candidate TTLs: everything that has data in view (loaded, or provisional while loading).
+			let maxTtl = 0, anyData = false;
+			for (let ci = Math.floor(lc / CHUNK_COLS); ci <= Math.floor(rc / CHUNK_COLS); ci++)
+			{
+				const hops = dataStore.viewHops(s, ms, ci);
+				if (!hops) continue;
+				for (const ttl of hops.keys())
+				{
+					anyData = true;
+					if (ttl > maxTtl) maxTtl = ttl;
+				}
+			}
+			if (!anyData && !this.loadedSessions.has(s))
+			{
+				// Nothing to show yet, but the data is on its way: keep the rows as they were rather than briefly replace them
+				// with empty, unlabeled ones (which would also move every row when the row count differs).
+				const prevRows = this.rows.filter(r => r.session === s);
+				if (prevRows.length > 0)
+				{
+					rows.push(...prevRows);
+					continue;
+				}
+			}
 			if (s.meta.mode === 'direct')
 			{
 				rows.push(this._rowFor(s, 0, lc, rc, ms));
 				continue;
-			}
-			// Candidate TTLs: everything that has a chunk in view, plus the known route when live.
-			let maxTtl = 0;
-			const zoom = s.zooms.get(ms);
-			if (zoom)
-			{
-				for (let ci = Math.floor(lc / CHUNK_COLS); ci <= Math.floor(rc / CHUNK_COLS); ci++)
-				{
-					const chunk = zoom.chunks.get(ci);
-					if (!chunk) continue;
-					for (const ttl of chunk.hops.keys()) if (ttl > maxTtl) maxTtl = ttl;
-				}
 			}
 			const sessionRows = [];
 			let lastWithData = 0;
@@ -885,32 +912,33 @@ export class GraphRenderer
 		// Addresses near the right edge of the view decide the label, so it describes the route "now" (in view terms).
 		const recentFrom = rc - Math.max(30, Math.floor(this.W * 0.1));
 		const recentVotes = new Map();
-		const zoom = s.zooms.get(ms);
-		if (zoom)
+		for (let ci = Math.floor(lc / CHUNK_COLS); ci <= Math.floor(rc / CHUNK_COLS); ci++)
 		{
-			for (let ci = Math.floor(lc / CHUNK_COLS); ci <= Math.floor(rc / CHUNK_COLS); ci++)
-			{
-				const chunk = zoom.chunks.get(ci);
-				if (!chunk) continue;
-				const h = chunk.hops.get(ttl);
-				if (!h) continue;
-				const base = ci * CHUNK_COLS;
-				const i0 = Math.max(0, lc - base), i1 = Math.min(CHUNK_COLS - 1, rc - base);
-				if (i0 === 0 && i1 === CHUNK_COLS - 1 && base + CHUNK_COLS <= recentFrom)
-					mergeStats(st, votes, chunkSummary(h), base, null); // whole chunk in view: use its cached summary
-				else
-					accumulateRange(h, base, i0, i1, st, votes, recentFrom, recentVotes);
-			}
+			const hops = dataStore.viewHops(s, ms, ci);
+			const h = hops ? hops.get(ttl) : null;
+			if (!h) continue;
+			const base = ci * CHUNK_COLS;
+			const i0 = Math.max(0, lc - base), i1 = Math.min(CHUNK_COLS - 1, rc - base);
+			if (i0 === 0 && i1 === CHUNK_COLS - 1 && base + CHUNK_COLS <= recentFrom)
+				mergeStats(st, votes, chunkSummary(h), base, null); // whole chunk in view: use its cached summary
+			else
+				accumulateRange(h, base, i0, i1, st, votes, recentFrom, recentVotes);
 		}
 		let dominant = ADDR_NONE, best = -1;
 		for (const [a, v] of votes) if (v > best) { best = v; dominant = a; }
 		const key = s.id + ':' + ttl;
 		let labelAddr = dominant;
-		if (recentVotes.size > 0)
+		const prev = this.rows.find(r => r.key === key);
+		const prevLabel = prev ? prev.labelAddr : ADDR_NONE;
+		if (!this.loadedSessions.has(s) && prevLabel !== ADDR_NONE && votes.has(prevLabel))
+		{
+			// While the view is still loading, the votes come partly from provisional data; keep the label as it was if
+			// that address is still in view, so it does not change back and forth for the moment it takes to load.
+			labelAddr = prevLabel;
+		}
+		else if (recentVotes.size > 0)
 		{
 			// Prefer the previous label on ties so load-balanced hops do not flicker between addresses.
-			const prev = this.rows.find(r => r.key === key);
-			const prevLabel = prev ? prev.labelAddr : ADDR_NONE;
 			let bestRecent = -1;
 			for (const [a, v] of recentVotes)
 				if (v > bestRecent || (v === bestRecent && a === prevLabel)) { bestRecent = v; labelAddr = a; }
@@ -1054,7 +1082,6 @@ export class GraphRenderer
 				}
 			}
 
-			const zoom = s.zooms.get(ms);
 			const rowBase = r * W;
 			let tx = txStart;
 			let palAddr = -1, palBits = 0; // palette lookup cache: consecutive columns usually share an address
@@ -1064,8 +1091,8 @@ export class GraphRenderer
 				const ci = Math.floor((lc + x) / CHUNK_COLS);
 				let i = lc + x - ci * CHUNK_COLS;
 				const iEnd = Math.min(CHUNK_COLS, i + (x1 - x));
-				const chunk = zoom ? zoom.chunks.get(ci) : null;
-				const hc = chunk ? chunk.hops.get(ttl) || null : null;
+				const hops = dataStore.viewHops(s, ms, ci);
+				const hc = hops ? hops.get(ttl) || null : null;
 				const N = hc ? hc.n : null;
 				const L = hc ? hc.lost : null, S = hc ? hc.sum : null, MX = hc ? hc.max : null, A = hc ? hc.addr : null, F = hc ? hc.flags : null;
 				for (; i < iEnd; i++, x++)
@@ -1174,16 +1201,14 @@ export class GraphRenderer
 	_recentPings(s, ms, ttl, c, maxBack)
 	{
 		const out = [];
-		const zoom = s.zooms.get(ms);
-		if (!zoom) return out;
 		const stop = c - maxBack;
 		let col = c - 1;
 		while (col >= stop && out.length < 3)
 		{
 			const ci = Math.floor(col / CHUNK_COLS);
 			const base = ci * CHUNK_COLS;
-			const chunk = zoom.chunks.get(ci);
-			const h = chunk ? chunk.hops.get(ttl) : null;
+			const hops = dataStore.viewHops(s, ms, ci);
+			const h = hops ? hops.get(ttl) : null;
 			if (h)
 			{
 				const N = h.n, iStop = Math.max(stop - base, 0);
@@ -1197,12 +1222,9 @@ export class GraphRenderer
 
 	_col(s, ms, ttl, c)
 	{
-		const zoom = s.zooms.get(ms);
-		if (!zoom) return null;
 		const ci = Math.floor(c / CHUNK_COLS);
-		const chunk = zoom.chunks.get(ci);
-		if (!chunk) return null;
-		const h = chunk.hops.get(ttl);
+		const hops = dataStore.viewHops(s, ms, ci);
+		const h = hops ? hops.get(ttl) : null;
 		if (!h) return null;
 		const i = c - ci * CHUNK_COLS;
 		return { n: h.n, lost: h.lost, sum: h.sum, min: h.min, max: h.max, addr: h.addr, flags: h.flags, i };

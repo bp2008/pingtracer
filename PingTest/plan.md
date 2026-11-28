@@ -88,6 +88,16 @@
 >   snapshot of the old one, between the two views (the finer image on top, the snapshot on top until the new
 >   level's data has loaded). The axis is redrawn for each in-between view. A frame of the animation costs 0.1–0.2 ms,
 >   and starting one about 0.3 ms. Touchpad scrolling and pinching zoom in unanimated steps as the fingers move.
+> - **Loading:** the visible chunks of a view are requested in one query, so they appear together; at most two queries
+>   are in flight, and queued queries for chunks the latest view no longer needs are dropped, so after fast wheel
+>   spinning the server only works on the final view. Until a chunk loads, the graph and the row labels use
+>   provisional data built from the other cached zoom levels (finer columns added up, coarser ones repeated), and a
+>   session with nothing to show yet keeps its previous rows, so labels never drop to bare row numbers.
+> - **Server aggregation:** each hop caches statistics of one-minute buckets aligned to Unix time (built when first
+>   needed, invalidated when a record in them changes, trimmed when pruning). Columns of a minute or more are made from
+>   whole buckets plus the records at unaligned column edges. On the 8-day "www.google.com ipv4" data, a full-view query
+>   at 30 min to 4 h per column went from 110–140 ms to about 2–3 ms round trip; the first visit to a time range costs
+>   one plain scan (15–50 ms) to build its buckets.
 > - **Fill-forward:** when zoomed in further than one ping per column, each ping's bar extends to where the next ping
 >   is due, judged from the recent spacing between pings (+10% for timer jitter), so data recorded before a ping-rate
 >   change keeps solid bars and a missing ping still leaves a gap.

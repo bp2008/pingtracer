@@ -82,6 +82,7 @@ namespace PingTracer.Storage
 			int slot = chunkUsed[listIndex]++;
 			chunks[listIndex][slot] = new PingRecord((uint)(timeMs - chunkBase[listIndex]), rtt, addr);
 			Count++;
+			InvalidateBucket(timeMs);
 			return new RecordHandle(firstLogicalChunk + listIndex, slot);
 		}
 
@@ -99,6 +100,7 @@ namespace PingTracer.Storage
 			r.Rtt = rtt;
 			r.Addr = addr;
 			completed = new PingSample(chunkBase[listIndex] + r.OffsetMs, rtt, addr);
+			InvalidateBucket(completed.TimeMs);
 			NoteCompletion(completed);
 			return true;
 		}
@@ -130,6 +132,7 @@ namespace PingTracer.Storage
 			if (previous.IsSuccess)
 				ReplyCount--;
 			r.Rtt = PingRecordStatus.Void;
+			InvalidateBucket(previous.TimeMs);
 			return true;
 		}
 
@@ -208,22 +211,72 @@ namespace PingTracer.Storage
 		/// <summary>
 		/// Aggregates completed records into time-aligned columns.  Column <c>k</c> covers absolute Unix time
 		/// [(startCol + k) * msPerCol, (startCol + k + 1) * msPerCol).
+		/// <para>
+		/// Columns of at least <see cref="MinBucketedColumnMs"/> are made mostly from cached statistics of whole
+		/// <see cref="BucketMs"/> buckets (see <see cref="BucketSummary"/>), so the cost of a zoomed-out query does not grow
+		/// with the number of records it covers.  Only the parts of a column that do not fill a whole bucket are read record
+		/// by record.
+		/// </para>
 		/// </summary>
 		/// <returns>The number of non-empty columns written into <paramref name="target"/>.</returns>
 		public int Aggregate(long sessionStartUnixMs, long startCol, int msPerCol, ColumnStats target)
 		{
 			int colCount = target.Length;
 			long rangeStartUnix = startCol * msPerCol;
-			long rangeEndUnix = (startCol + colCount) * msPerCol;
 			long relStart = rangeStartUnix - sessionStartUnixMs;
-			long relEnd = rangeEndUnix - sessionStartUnixMs;
-			if (relEnd <= 0 || chunks.Count == 0)
+			long relEnd = (startCol + colCount) * msPerCol - sessionStartUnixMs;
+			if (relEnd <= 0 || chunks.Count == 0 || colCount == 0)
 				return 0;
-
-			long index = LowerBound(relStart);
-			long end = EndIndex;
 			int nonEmpty = 0;
-			long offsetToCol = sessionStartUnixMs - rangeStartUnix;
+			if (msPerCol < MinBucketedColumnMs)
+			{
+				AggregateRecords(relStart, relEnd, relStart, msPerCol, target, ref nonEmpty);
+				return nonEmpty;
+			}
+
+			SetBucketOrigin(sessionStartUnixMs);
+			// Only columns that overlap the data can hold anything.
+			long dataStart = chunkBase[0] + chunks[0][0].OffsetMs, dataEnd = lastTimeMs + 1;
+			int k0 = (int)Math.Clamp(FloorDiv(dataStart - relStart, msPerCol), 0, colCount);
+			int k1 = (int)Math.Clamp(FloorDiv(dataEnd - 1 - relStart, msPerCol) + 1, k0, colCount);
+			if (k0 >= k1)
+				return 0;
+			EnsureBuckets(BucketOf(Math.Max(relStart, dataStart)), BucketOf(Math.Min(relEnd, dataEnd) - 1) + 1);
+			for (int k = k0; k < k1; k++)
+			{
+				long u0 = rangeStartUnix + (long)k * msPerCol, u1 = u0 + msPerCol;
+				// Whole buckets [b0, b1) lie inside the column; the rest of it is read record by record.
+				long b0 = FloorDiv(u0 + BucketMs - 1, BucketMs), b1 = FloorDiv(u1, BucketMs);
+				if (b0 >= b1)
+				{
+					AggregateRecords(u0 - sessionStartUnixMs, u1 - sessionStartUnixMs, relStart, msPerCol, target, ref nonEmpty);
+					continue;
+				}
+				if (u0 < b0 * BucketMs)
+					AggregateRecords(u0 - sessionStartUnixMs, b0 * BucketMs - sessionStartUnixMs, relStart, msPerCol, target, ref nonEmpty);
+				long bFrom = Math.Max(b0, bucketFirst), bTo = Math.Min(b1, bucketFirst + bucketCount);
+				for (long b = bFrom; b < bTo; b++)
+				{
+					ref BucketSummary s = ref buckets[b - bucketFirst];
+					if (!s.Valid)
+						ComputeBucket(b, ref s);
+					AddBucket(target, k, in s, ref nonEmpty);
+				}
+				if (b1 * BucketMs < u1)
+					AggregateRecords(b1 * BucketMs - sessionStartUnixMs, u1 - sessionStartUnixMs, relStart, msPerCol, target, ref nonEmpty);
+			}
+			return nonEmpty;
+		}
+
+		/// <summary>
+		/// Adds the completed records in session time [<paramref name="relFrom"/>, <paramref name="relTo"/>) to the columns of
+		/// <paramref name="msPerCol"/> that start at session time <paramref name="relColumn0"/>.
+		/// </summary>
+		private void AggregateRecords(long relFrom, long relTo, long relColumn0, int msPerCol, ColumnStats target, ref int nonEmpty)
+		{
+			int colCount = target.Length;
+			long index = LowerBound(relFrom);
+			long end = EndIndex;
 
 			ushort[] n = target.N, lost = target.Lost, min = target.Min, max = target.Max, addr = target.Addr;
 			float[] sum = target.Sum;
@@ -239,12 +292,12 @@ namespace PingTracer.Storage
 				{
 					PingRecord r = c[slot];
 					long t = baseMs + r.OffsetMs;
-					if (t >= relEnd)
-						return nonEmpty;
+					if (t >= relTo)
+						return;
 					ushort rtt = r.Rtt;
 					if (rtt == PingRecordStatus.Pending || rtt == PingRecordStatus.Void)
 						continue;
-					long colL = (t + offsetToCol) / msPerCol;
+					long colL = (t - relColumn0) / msPerCol;
 					if ((ulong)colL >= (ulong)colCount)
 						continue;
 					int col = (int)colL;
@@ -284,8 +337,207 @@ namespace PingTracer.Storage
 					}
 				}
 			}
-			return nonEmpty;
 		}
+
+		#region Bucket summaries
+
+		/// <summary>Width of the time buckets whose statistics are cached (aligned to multiples of it in Unix time).</summary>
+		public const int BucketMs = 60_000;
+		/// <summary>Columns at least this wide are aggregated from bucket summaries (see <see cref="Aggregate"/>).</summary>
+		public const int MinBucketedColumnMs = BucketMs;
+
+		/// <summary>
+		/// Statistics of the completed records in one bucket, computed when first needed and kept until a record in the bucket
+		/// changes (only recent buckets do: pings complete or are voided within seconds).  The address is the Boyer-Moore
+		/// majority candidate with its remaining votes, which merges with other buckets as weighted votes.
+		/// </summary>
+		private struct BucketSummary
+		{
+			public bool Valid;
+			public byte Flags;
+			public ushort Min, Max, Addr;
+			public int N, Lost, Votes;
+			public double Sum;
+		}
+
+		private BucketSummary[] buckets = Array.Empty<BucketSummary>();
+		/// <summary>Unix bucket index of buckets[0].</summary>
+		private long bucketFirst;
+		private int bucketCount;
+		/// <summary>Unix time of session time 0, which aligns buckets to Unix time; set by the first bucketed query.</summary>
+		private long bucketOriginUnix;
+
+		private static long FloorDiv(long a, long b)
+		{
+			long q = a / b;
+			return (a % b != 0 && (a < 0) != (b < 0)) ? q - 1 : q;
+		}
+
+		/// <summary>Unix bucket index of a session time.</summary>
+		private long BucketOf(long relMs) => FloorDiv(relMs + bucketOriginUnix, BucketMs);
+
+		private void SetBucketOrigin(long sessionStartUnixMs)
+		{
+			if (bucketOriginUnix == sessionStartUnixMs && bucketCount > 0)
+				return;
+			bucketOriginUnix = sessionStartUnixMs;
+			bucketCount = 0;
+		}
+
+		/// <summary>Makes the summary array cover Unix buckets [<paramref name="lo"/>, <paramref name="hi"/>).</summary>
+		private void EnsureBuckets(long lo, long hi)
+		{
+			if (hi <= lo)
+				return;
+			if (bucketCount == 0)
+				bucketFirst = lo;
+			long newFirst = Math.Min(lo, bucketFirst);
+			long newEnd = Math.Max(hi, bucketFirst + bucketCount);
+			int shift = (int)(bucketFirst - newFirst);
+			int newCount = (int)(newEnd - newFirst);
+			if (shift == 0 && newCount <= buckets.Length)
+			{
+				// Slots past the old end may hold summaries from before a prune or reset.
+				Array.Clear(buckets, bucketCount, newCount - bucketCount);
+				bucketCount = newCount;
+				return;
+			}
+			// Room to grow at the end, where a running session adds a bucket every minute.
+			BucketSummary[] grown = new BucketSummary[newCount + Math.Max(64, newCount / 2)];
+			Array.Copy(buckets, 0, grown, shift, bucketCount);
+			buckets = grown;
+			bucketFirst = newFirst;
+			bucketCount = newCount;
+		}
+
+		/// <summary>After records were pruned: drops the summaries of buckets before the first record and forgets that record's (now partial) bucket.</summary>
+		private void TrimBuckets()
+		{
+			if (bucketCount == 0 || chunks.Count == 0)
+				return;
+			long first = BucketOf(chunkBase[0] + chunks[0][0].OffsetMs);
+			long drop = first - bucketFirst;
+			if (drop >= bucketCount)
+			{
+				bucketCount = 0;
+				return;
+			}
+			if (drop > 0)
+			{
+				Array.Copy(buckets, drop, buckets, 0, bucketCount - drop);
+				bucketCount -= (int)drop;
+				bucketFirst = first;
+			}
+			if (first >= bucketFirst)
+				buckets[first - bucketFirst].Valid = false;
+		}
+
+		/// <summary>Forgets the summary of the bucket holding a record that changed.</summary>
+		private void InvalidateBucket(long relMs)
+		{
+			if (bucketCount == 0)
+				return;
+			long i = BucketOf(relMs) - bucketFirst;
+			if ((ulong)i < (ulong)bucketCount)
+				buckets[i].Valid = false;
+		}
+
+		private void ComputeBucket(long b, ref BucketSummary s)
+		{
+			s = default;
+			s.Valid = true;
+			s.Min = ushort.MaxValue;
+			s.Addr = AddressTable.None;
+			long rel0 = b * BucketMs - bucketOriginUnix, rel1 = rel0 + BucketMs;
+			long index = LowerBound(rel0);
+			long end = EndIndex;
+			while (index < end && Locate(ref index, out int listIndex, out int slot))
+			{
+				PingRecord[] c = chunks[listIndex];
+				long baseMs = chunkBase[listIndex];
+				int used = UsedIn(listIndex);
+				for (; slot < used; slot++, index++)
+				{
+					PingRecord r = c[slot];
+					if (baseMs + r.OffsetMs >= rel1)
+						return;
+					ushort rtt = r.Rtt;
+					if (rtt == PingRecordStatus.Pending || rtt == PingRecordStatus.Void)
+						continue;
+					s.N++;
+					if (rtt == PingRecordStatus.Lost)
+					{
+						s.Lost++;
+						continue;
+					}
+					s.Sum += rtt;
+					if (rtt < s.Min) s.Min = rtt;
+					if (rtt > s.Max) s.Max = rtt;
+					ushort a = r.Addr;
+					if (s.Votes == 0)
+					{
+						if (s.Addr != AddressTable.None && s.Addr != a)
+							s.Flags |= ColumnStats.FlagMultipleAddresses;
+						s.Addr = a;
+						s.Votes = 1;
+					}
+					else if (s.Addr == a)
+						s.Votes++;
+					else
+					{
+						s.Flags |= ColumnStats.FlagMultipleAddresses;
+						s.Votes--;
+					}
+				}
+			}
+		}
+
+		/// <summary>Adds a bucket summary to column <paramref name="col"/>, the same as adding its records one by one.</summary>
+		private static void AddBucket(ColumnStats target, int col, in BucketSummary s, ref int nonEmpty)
+		{
+			if (s.N == 0)
+				return;
+			if (target.N[col] == 0)
+			{
+				nonEmpty++;
+				target.Min[col] = ushort.MaxValue;
+				target.Max[col] = 0;
+				target.Addr[col] = AddressTable.None;
+			}
+			target.N[col] = (ushort)Math.Min(ushort.MaxValue, target.N[col] + s.N);
+			target.Lost[col] = (ushort)Math.Min(ushort.MaxValue, target.Lost[col] + s.Lost);
+			target.Flags[col] |= s.Flags;
+			if (s.N == s.Lost)
+				return;
+			target.Sum[col] += (float)s.Sum;
+			if (s.Min < target.Min[col]) target.Min[col] = s.Min;
+			if (s.Max > target.Max[col]) target.Max[col] = s.Max;
+			// Merge the majority candidates as weighted votes.
+			ref ushort addr = ref target.Addr[col];
+			ref int votes = ref target.Votes[col];
+			if (votes == 0)
+			{
+				if (addr != AddressTable.None && addr != s.Addr)
+					target.Flags[col] |= ColumnStats.FlagMultipleAddresses;
+				addr = s.Addr;
+				votes = s.Votes;
+			}
+			else if (addr == s.Addr)
+				votes += s.Votes;
+			else
+			{
+				target.Flags[col] |= ColumnStats.FlagMultipleAddresses;
+				if (s.Votes > votes)
+				{
+					addr = s.Addr;
+					votes = s.Votes - votes;
+				}
+				else
+					votes -= s.Votes;
+			}
+		}
+
+		#endregion
 
 		/// <summary>
 		/// Drops leading chunks whose records are all older than <paramref name="cutoffMs"/>.  The final chunk is never dropped.
@@ -303,6 +555,7 @@ namespace PingTracer.Storage
 			chunkBase.RemoveRange(0, drop);
 			chunkUsed.RemoveRange(0, drop);
 			firstLogicalChunk += drop;
+			TrimBuckets();
 		}
 
 		/// <summary>
