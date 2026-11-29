@@ -120,8 +120,11 @@ async function runSelfTestOnce(renderer, GraphRenderer, options)
 	const fixedNow = realNow();
 	const nowFn = () => fixedNow;
 	const cpu = new GraphRenderer(div, { ...renderer.opts, serverNow: nowFn, backend: 'cpu', onViewChanged: null });
-	const saved = { msPerCol: renderer.msPerCol, live: renderer.live, rightCol: renderer.rightCol };
+	const saved = { msPerCol: renderer.msPerCol, live: renderer.live, rightCol: renderer.rightCol, layoutAnimMs: renderer.layoutAnimMs };
 	renderer.opts.serverNow = nowFn;
+	// Layout animations would make each renderer's rows depend on when it drew its frames.
+	renderer.layoutAnimMs = 0;
+	cpu.layoutAnimMs = 0;
 	const both = [renderer, cpu];
 	try
 	{
@@ -204,6 +207,7 @@ async function runSelfTestOnce(renderer, GraphRenderer, options)
 		renderer.msPerCol = saved.msPerCol;
 		renderer.live = saved.live;
 		renderer.rightCol = saved.rightCol;
+		renderer.layoutAnimMs = saved.layoutAnimMs;
 		renderer.invalidateAll();
 		cpu.destroy();
 		div.remove();

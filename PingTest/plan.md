@@ -84,10 +84,22 @@
 >   While following live data, a green line marks the right edge and a "LIVE" pill sits at the end of the time axis;
 >   scrolled back during monitoring, the pill becomes a "Go live" button.
 > - **Zoom animation:** a mouse-wheel notch or a zoom button animates the step over 200 ms. Columns exist only at
->   whole zoom levels, so the renderer switches level at once and the GPU stretches two images, the new view and a
->   snapshot of the old one, between the two views (the finer image on top, the snapshot on top until the new
->   level's data has loaded). The axis is redrawn for each in-between view. A frame of the animation costs 0.1–0.2 ms,
->   and starting one about 0.3 ms. Touchpad scrolling and pinching zoom in unanimated steps as the fingers move.
+>   whole zoom levels, so the renderer switches level at once and the GPU stretches two bar layers between the two
+>   views: the new level, and a second layer showing a neighboring level (zooming out, the finer old level, on top for
+>   its detail and fading out at the end; zooming in, a coarser level underneath that fills the edges the shrunk new
+>   view leaves open; a step during an animation picks whichever of the levels on screen fits). Both layers are drawn
+>   from the data with the same rows, so they always agree on row positions and vertical scales and differ only in
+>   horizontal detail. (Copying the old view as an image kept the old layout, and wherever the new view's scales or
+>   rows differed, a seam ran across the graph.) The axis is redrawn for each in-between view. Touchpad scrolling and
+>   pinching zoom in unanimated steps as the fingers move.
+> - **Row layout animation:** row heights, positions and vertical scales move to each new layout over 200 ms (ease
+>   out) instead of jumping: on zoom steps, when data finishes loading, while following live data, and when hops
+>   appear or disappear (a new hop grows from nothing in its place, a vanishing one shrinks away, and their labels are
+>   clipped to the row meanwhile). A change during an animation continues from where the rows are. Resizing the window
+>   or switching to other sessions changes the layout at once. Rows that only move are just repainted (column records
+>   are relative to the row top); rows whose height or scale changes are recomputed. Measured at 1280×885 device
+>   pixels: an animated frame costs 0.2–0.9 ms, and about 1.2 ms while every row's scale animates (both layers
+>   recomputed each frame).
 > - **Loading:** the visible chunks of a view are requested in one query, so they appear together; at most two queries
 >   are in flight, and queued queries for chunks the latest view no longer needs are dropped, so after fast wheel
 >   spinning the server only works on the final view. Until a chunk loads, the graph and the row labels use

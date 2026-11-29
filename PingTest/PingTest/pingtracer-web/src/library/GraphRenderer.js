@@ -45,10 +45,44 @@ const AXIS_FMT = {
 const STATS_INTERVAL_MS = 250;
 /** Duration of the animation that shows a zoom step (a mouse-wheel notch or a zoom button). */
 const ZOOM_ANIM_MS = 200;
-/** After a zoom animation, the old image stays up this long at most while the new zoom level's data loads. */
-const ZOOM_SNAPSHOT_HOLD_MS = 1500;
+/**
+ * Duration of the animation from one row layout to the next (row heights and positions, vertical scales, hops appearing
+ * or disappearing).  The same as a zoom step, whose layout change it usually accompanies.
+ */
+const LAYOUT_ANIM_MS = 200;
+/** In a zoom animation, the finer image on top fades out over this last part of the animation. */
+const ZOOM_FADE_FROM = 0.6;
 const FONT_MAIN = '12px "Segoe UI", system-ui, sans-serif';
 const FONT_SMALL = '10.5px "Segoe UI", system-ui, sans-serif';
+
+/**
+ * The starfield shown where the view extends before the oldest or after the newest data.  Generated from a fixed seed,
+ * so that it is the same every time and for everyone, in a tile of CSS pixels that repeats beyond its size.
+ */
+const STAR_SEED = 0x5EED5EED;
+const STAR_TILE = 1024;
+const STARS = (() =>
+{
+	let a = STAR_SEED;
+	// mulberry32
+	const rnd = () =>
+	{
+		a = (a + 0x6D2B79F5) | 0;
+		let t = Math.imul(a ^ (a >>> 15), 1 | a);
+		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+	};
+	const stars = [];
+	for (let i = 0; i < 700; i++)
+	{
+		const x = rnd() * STAR_TILE, y = rnd() * STAR_TILE, m = rnd(), hue = rnd(), k = rnd();
+		const size = m > 0.97 ? 2 : m > 0.82 ? 1 : 0;
+		const alpha = size === 2 ? 0.8 + k * 0.2 : size === 1 ? 0.45 + k * 0.3 : 0.18 + k * 0.32;
+		const rgbStr = hue < 0.6 ? '235,240,255' : hue < 0.9 ? '170,200,255' : '255,225,190';
+		stars.push({ x, y, size, color: `rgba(${rgbStr},${alpha.toFixed(2)})`, glow: `rgba(${rgbStr},${(alpha * 0.35).toFixed(2)})` });
+	}
+	return stars;
+})();
 
 const textWidths = new Map();
 
@@ -130,6 +164,8 @@ export class GraphRenderer
 		this.layer = document.createElement('div');
 		this.layer.style.cssText = 'position:absolute;left:0;top:0;';
 		root.appendChild(this.layer);
+		this.stars = this._canvas();
+		this.ctxStars = this.stars.getContext('2d', { alpha: false });
 		this.bars = this._canvas();
 		this.overlay = this._canvas();
 		this.hoverCanvas = this._canvas();
@@ -149,7 +185,10 @@ export class GraphRenderer
 		this.zoomAnim = null;
 		/** Duration of zoom animations; a property so that it can be slowed down from the console to inspect them. */
 		this.zoomAnimMs = ZOOM_ANIM_MS;
-		this.snapCanvas = null;
+		/** Duration of row layout animations (0 = change at once); see _setLayoutTarget. */
+		this.layoutAnimMs = LAYOUT_ANIM_MS;
+		/** The second bar layer that shows another zoom level during a zoom animation (see _applyZoomAnim), created when first needed. */
+		this.layer2 = null;
 		/** The time (ms) of the focus marker, which zooming keeps in place while the view is paused; null when there is none. */
 		this.focusMs = null;
 		/** Whether every column in view was loaded at the last frame. */
@@ -160,12 +199,19 @@ export class GraphRenderer
 		this.wasRunning = dataStore.getSessions().some(s => s.meta.running);
 		this.rightCol = 0;
 
+		/**
+		 * The rows as displayed this frame: their positions and scales are on the way from the previous layout to
+		 * targetRows while a layout animation runs (see _layoutFrame).  Each inherits its data (session, ttl, statistics,
+		 * label) from a target row.  Everything that draws or hit-tests uses these.
+		 */
 		this.rows = [];
-		this.rowSignature = '';
+		/** The rows and layout for the current view, as last computed from the data (see _computeRows). */
+		this.targetRows = [];
+		/** Row layout animation state (see _setLayoutTarget). */
+		this.layout = { from: new Map(), to: new Map(), order: [], src: new Map(), start: 0, active: false, built: false, sig: '' };
 		this.needFull = true;
 		this.dirtyX0 = Infinity;
 		this.dirtyX1 = -Infinity;
-		this.dirtyRows = new Set();
 		this.drawnRightCol = null;
 		this.drawnMsPerCol = null;
 		this.statsDirty = true;
@@ -191,6 +237,9 @@ export class GraphRenderer
 		try { this.resizeObserver.observe(root, { box: 'device-pixel-content-box' }); }
 		catch { this.resizeObserver.observe(root); }
 		this._onResize(null);
+		// Creating the second bar layer's WebGL context takes some milliseconds: do it before the first zoom needs it.
+		const idle = window.requestIdleCallback || ((cb) => setTimeout(cb, 500));
+		idle(() => { if (this.layer && this.layer.isConnected && this.W > 1) this._layer2(); });
 	}
 
 	destroy()
@@ -211,6 +260,7 @@ export class GraphRenderer
 			for (const ctx of [this.ctxOverlay, this.ctxHover, this.ctxAxis]) if (ctx) ctx.fontName = null;
 			this.labelKey = null;
 			this.hoverDirty = true;
+			if (this.ctxStars) this._drawStars();
 			this.invalidateAll();
 		});
 		this.layer.appendChild(c);
@@ -278,7 +328,7 @@ export class GraphRenderer
 			this.axisH = axisH;
 			this.labelKey = null; // resizing clears the canvases and resets their contexts
 			for (const ctx of [this.ctxOverlay, this.ctxHover, this.ctxAxis]) ctx.fontName = null;
-			for (const c of [this.bars, this.overlay, this.hoverCanvas])
+			for (const c of [this.stars, this.bars, this.overlay, this.hoverCanvas])
 			{
 				c.width = W;
 				c.height = H;
@@ -303,13 +353,47 @@ export class GraphRenderer
 				this.backend = new CpuBars(this.bars);
 			}
 			this._endZoomAnim();
+			this._drawStars();
 			this.backend.resize(W, H);
 			this.colBuf = null;
+			// A new size is shown at once: rows following the window edge with a delay would look like lag.
+			this.layoutJump = true;
 			this.invalidateAll();
 		}
 		// No sub-pixel correction of the canvases' position is needed: the browser already snaps a canvas to device
 		// pixels. Adding one moved them by up to half a pixel, and at exactly half a pixel (common at 125% scaling) the
 		// GPU sampled the wrong row on one side of the quad's diagonal.
+	}
+
+	/** Paints the starfield canvas (see STARS). */
+	_drawStars()
+	{
+		const c = this.stars, ctx = this.ctxStars, dpr = this.dpr;
+		ctx.fillStyle = '#000';
+		ctx.fillRect(0, 0, c.width, c.height);
+		const wCss = c.width / dpr, hCss = c.height / dpr;
+		const px = Math.max(1, Math.round(dpr));
+		for (let ty = 0; ty < hCss; ty += STAR_TILE)
+		{
+			for (let tx = 0; tx < wCss; tx += STAR_TILE)
+			{
+				for (const st of STARS)
+				{
+					const x = Math.round((tx + st.x) * dpr), y = Math.round((ty + st.y) * dpr);
+					if (x >= c.width || y >= c.height) continue;
+					const size = st.size === 0 ? 1 : st.size === 1 ? px : 2 * px;
+					if (st.size === 2)
+					{
+						// A faint cross around the brightest stars.
+						ctx.fillStyle = st.glow;
+						ctx.fillRect(x - px, y, size + 2 * px, size);
+						ctx.fillRect(x, y - px, size, size + 2 * px);
+					}
+					ctx.fillStyle = st.color;
+					ctx.fillRect(x, y, size, size);
+				}
+			}
+		}
 	}
 
 	invalidateAll()
@@ -509,11 +593,12 @@ export class GraphRenderer
 	setZoom(msPerCol, anchorX = null, animate = false)
 	{
 		if (msPerCol === this.msPerCol) return;
-		if (animate) this._beginZoomAnim();
-		else this._endZoomAnim();
+		const fromView = this.shownView();
 		const old = this.msPerCol;
 		const oldLc = this.currentRightCol() - this.W + 1;
 		this.msPerCol = msPerCol;
+		if (animate) this._beginZoomAnim(fromView, old);
+		else this._endZoomAnim();
 		if (this.live)
 		{
 			this._viewChanged();
@@ -633,14 +718,14 @@ export class GraphRenderer
 		if (x1 > this.dirtyX1) this.dirtyX1 = x1;
 	}
 
-	_fillCols()
+	_fillCols(ms = this.msPerCol)
 	{
 		let interval = 1000;
 		for (const s of dataStore.getSessions()) interval = s.meta.intervalMs || interval;
 		// Each ping's bar extends until the next ping is due.  Pings are not sent exactly on schedule (timer resolution), so
 		// allow 10% slack; otherwise a ping a millisecond late leaves a one-column gap between bars.  Columns wider than
 		// the interval always contain a ping and need no filling.
-		const per = interval / this.msPerCol;
+		const per = interval / ms;
 		return per < 1 ? 0 : Math.round(per) - 1 + Math.ceil(per * 0.1);
 	}
 
@@ -665,6 +750,8 @@ export class GraphRenderer
 	{
 		if (this.W <= 1 || this.H <= 1) return;
 		const now = this.opts.serverNow();
+		/** The time this frame was drawn for (see liveEdgeX). */
+		this.frameNow = now;
 		const cfg = sanitizeConfig(this.opts.getConfig());
 		const configKey = [cfg.badThreshold, cfg.worseThreshold, cfg.upperLimit, cfg.lowerLimit, cfg.scalingMethodID,
 			cfg.drawServerNames, cfg.monitorUnresponsiveHops, cfg.drawLastPing, cfg.drawAverage, cfg.drawJitter, cfg.drawMinMax, cfg.drawPacketLoss, cfg.drawLimitText].join(',');
@@ -710,16 +797,25 @@ export class GraphRenderer
 			if (this.live) this.statsStale = true;
 			else this.statsDirty = true;
 		}
-		let layoutChanged = false;
 		if (this.statsDirty || (this.statsStale && t - this.lastStatsTime >= STATS_INTERVAL_MS))
 		{
-			layoutChanged = this._computeRows(sessions, lc, rc, cfg);
+			this._computeRows(sessions, lc, rc, cfg);
+			this._setLayoutTarget(this.targetRows, t);
 			this.statsDirty = false;
 			this.statsStale = false;
 			this.lastStatsTime = t;
 			this.overlayStatsStale = true;
 		}
-		if (layoutChanged) this.needFull = true;
+		// Row positions and scales of this frame.  Rows with a new height or scale need all their columns recomputed (bar
+		// positions are precomputed integers); rows that only moved just need repainting, and the labels redrawing.
+		const moved = this._layoutFrame(t, cfg);
+		if (moved)
+		{
+			// The Canvas 2D backend paints rows where they are: any move needs a full repaint.
+			if (moved.all || !this.backend.isGl) this.needFull = true;
+			this.overlayDirty = true;
+			this.hoverDirty = true;
+		}
 
 		const W = this.W, backend = this.backend, rows = this.rows;
 		if (!this.colBuf || this.colBufRows < rows.length)
@@ -746,39 +842,54 @@ export class GraphRenderer
 			}
 		}
 
-		const renderCtx = {
-			now, cfg, lc, rc, fillCols: this._fillCols(), maxBack: this._fillLookback(),
-			bad: cfg.badThreshold ?? 100, worse: cfg.worseThreshold ?? 200, minCurtain: Math.max(1, Math.round(this.dpr)),
-		};
+		const renderCtx = this._renderCtx(now, cfg, lc, this.msPerCol, this.colBuf, rows);
 		const pendKey = this._updateRowFrameParams(now, lc);
 		const pendChanged = pendKey !== this.drawnPendKey;
-		if (!backend.isGl && pendChanged && this.live)
+		if (!backend.isGl && pendChanged)
 		{
 			// Pending pings near the live edge change appearance as time passes; the shader handles this by itself.
 			let timeout = 4000, interval = 1000;
 			for (const s of sessions) { timeout = s.meta.timeoutMs || timeout; interval = s.meta.intervalMs || interval; }
 			const liveCols = Math.ceil((timeout + interval * 2) / this.msPerCol) + 2;
-			this._markX(Math.max(0, W - liveCols), W);
+			const nowX = Math.floor(now / this.msPerCol) - lc;
+			const a = Math.max(0, nowX - liveCols), b = Math.min(W, nowX + 2);
+			if (b > a) this._markX(a, b);
 		}
 
-		const fp = this._frameParams(lc);
+		const fp = this._frameParams(lc, this.msPerCol);
+		// The starfield's edges move as time passes (and when sessions change).
+		const voidKey = this.msPerCol + ':' + fp.voidCol0 + ',' + fp.voidCol1;
+		const voidChanged = voidKey !== this.drawnVoidKey;
+		if (voidChanged && !backend.isGl && this.drawnVoid && this.drawnVoid.ms === this.msPerCol)
+		{
+			const old = this.drawnVoid;
+			const ranges = [[Math.min(old.c0, fp.voidCol0), Math.max(old.c0, fp.voidCol0)], [Math.min(old.c1, fp.voidCol1) + 1, Math.max(old.c1, fp.voidCol1) + 1]];
+			for (const [c0, c1] of ranges)
+			{
+				if (!Number.isFinite(c0) || !Number.isFinite(c1)) { this.needFull = true; continue; }
+				const a = Math.max(0, c0 - lc), b = Math.min(W, c1 - lc);
+				if (b > a) this._markX(a, b);
+			}
+		}
+		else if (voidChanged && !backend.isGl) this.needFull = true;
 		const full = this.needFull;
 		const x0 = full ? 0 : Math.max(0, this.dirtyX0), x1 = full ? W : Math.min(W, this.dirtyX1);
 		const perf = this.perf;
-		// Rows whose vertical scale changed need all their columns recomputed (positions are precomputed integers).
-		const rescaled = full || this.dirtyRows.size === 0 ? [] : rows.filter(r => this.dirtyRows.has(r.key));
 		if (x1 > x0)
 		{
-			this._computeColumns(renderCtx, x0, x1, null);
+			this._computeColumns(renderCtx, x0, x1);
 			perf.columns += x1 - x0;
 		}
-		for (const row of rescaled)
+		// Rows whose height or scale changed (see _layoutFrame) need all their columns recomputed.
+		const reshaped = full || !moved || moved.all ? [] : rows.filter(r => moved.recompute.has(r.key));
+		for (const row of reshaped)
 		{
-			this._computeColumns(renderCtx, 0, W, row);
+			this._computeColumns({ ...renderCtx, rows: [row] }, 0, W);
 			perf.columns += W;
 		}
 		if (backend.isGl)
 		{
+			for (const row of reshaped) backend.upload(this.colBuf, W, row.texRow, 1, 0, W);
 			if (x1 > x0)
 			{
 				const tx0 = mod(lc + x0, W), n = x1 - x0;
@@ -789,8 +900,7 @@ export class GraphRenderer
 					backend.upload(this.colBuf, W, 0, rows.length, 0, tx0 + n - W);
 				}
 			}
-			for (const row of rescaled) backend.upload(this.colBuf, W, row.texRow, 1, 0, W);
-			if (full || x1 > x0 || scrolled || pendChanged || rescaled.length > 0)
+			if (full || x1 > x0 || scrolled || pendChanged || voidChanged || moved)
 			{
 				backend.draw(fp, rows);
 				perf.paints++;
@@ -803,24 +913,17 @@ export class GraphRenderer
 			perf.paints++;
 			perf.fullRedraws++;
 		}
-		else
+		else if (x1 > x0)
 		{
-			for (const row of rescaled)
-			{
-				backend.render(fp, this.colBuf, 0, W, [row], row.y0, row.y0 + row.h);
-				perf.paints++;
-			}
-			if (x1 > x0)
-			{
-				backend.render(fp, this.colBuf, x0, x1, rows, 0, this.H);
-				perf.paints++;
-			}
+			backend.render(fp, this.colBuf, x0, x1, rows, 0, this.H);
+			perf.paints++;
 		}
 		this.needFull = false;
-		this.dirtyRows.clear();
 		this.dirtyX0 = Infinity;
 		this.dirtyX1 = -Infinity;
 		this.drawnPendKey = pendKey;
+		this.drawnVoidKey = voidKey;
+		this.drawnVoid = { ms: this.msPerCol, c0: fp.voidCol0, c1: fp.voidCol1 };
 		this.drawnRightCol = rc;
 		this.drawnMsPerCol = this.msPerCol;
 
@@ -838,7 +941,7 @@ export class GraphRenderer
 			this._drawHover();
 			this.hoverDirty = false;
 		}
-		if (this.zoomAnim) this._applyZoomAnim(lc);
+		if (this.zoomAnim) this._applyZoomAnim(lc, now, cfg);
 		if (!this.zoomAnim && (this.axisDirty || rc !== this.lastAxisRightCol))
 		{
 			this._drawAxis(lc * this.msPerCol, this.msPerCol);
@@ -849,7 +952,10 @@ export class GraphRenderer
 
 	// ------------------------------------------------------------------ rows & statistics
 
-	/** Rebuilds the row list and per-row statistics for the visible columns.  Returns true if the layout changed. */
+	/**
+	 * Rebuilds the row list, per-row statistics and the row layout for the visible columns, into targetRows.  The rows
+	 * on screen follow it through _setLayoutTarget and _layoutFrame.
+	 */
 	_computeRows(sessions, lc, rc, cfg)
 	{
 		const ms = this.msPerCol;
@@ -872,7 +978,7 @@ export class GraphRenderer
 			{
 				// Nothing to show yet, but the data is on its way: keep the rows as they were rather than briefly replace them
 				// with empty, unlabeled ones (which would also move every row when the row count differs).
-				const prevRows = this.rows.filter(r => r.session === s);
+				const prevRows = this.targetRows.filter(r => r.session === s);
 				if (prevRows.length > 0)
 				{
 					rows.push(...prevRows);
@@ -958,22 +1064,133 @@ export class GraphRenderer
 			this._computeScale(row, cfg);
 		}
 
-		// Detect layout and scale changes.
-		const signature = rows.map(r => `${r.key}/${r.y0}/${r.h}/${r.collapsed ? 1 : 0}/${r.strip}`).join('|');
-		const layoutChanged = signature !== this.rowSignature;
-		if (!layoutChanged)
+		this.targetRows = rows;
+		this.emptyMessage = rows.length === 0 ? (sessions.length === 0 ? '' : 'No data in this time range') : '';
+	}
+
+	/**
+	 * Makes `rows` (with their computed layout) the layout that the rows on screen move to.  If any row's height,
+	 * strip, vertical scale or collapsed state differs from the current target, or rows come or go, a layout animation
+	 * starts from the layout on screen now: rows that come grow from nothing at their place, rows that go shrink to
+	 * nothing, and scales change gradually.  Another change during the animation continues from wherever the rows are.
+	 * Otherwise only the rows' data (statistics, labels) is replaced.
+	 */
+	_setLayoutTarget(rows, t)
+	{
+		const L = this.layout;
+		const order = new Map();
+		dataStore.getSessions().forEach((s, i) => order.set(s.id, i));
+		const to = new Map();
+		for (const r of rows)
 		{
-			const prev = new Map(this.rows.map(r => [r.key, r]));
-			for (const row of rows)
+			to.set(r.key, { tot: r.h, strip: r.strip, lo: r.lo, hi: r.hi, collapsed: r.collapsed, sid: r.session.id, ord: (order.get(r.session.id) ?? 0) * 1024 + r.ttl });
+			L.src.set(r.key, r);
+		}
+		let same = to.size === L.to.size;
+		if (same)
+		{
+			for (const [k, g] of to)
 			{
-				const p = prev.get(row.key);
-				if (!p || p.lo !== row.lo || p.hi !== row.hi) this.dirtyRows.add(row.key);
+				const o = L.to.get(k);
+				if (!o || o.tot !== g.tot || o.strip !== g.strip || o.lo !== g.lo || o.hi !== g.hi || o.collapsed !== g.collapsed) { same = false; break; }
 			}
 		}
-		this.rowSignature = signature;
+		L.built = false; // the rows on screen take the new data in the next _layoutFrame
+		if (same) return;
+		const sessionsOf = (m) => [...new Set([...m.values()].map(g => g.sid))].sort().join(',');
+		const jump = this.layoutAnimMs <= 0 || this.layoutJump || this.rows.length === 0 ||
+			// A different set of sessions (another view or configuration) is not the same graph moving.
+			sessionsOf(to) !== sessionsOf(L.to);
+		this.layoutJump = false;
+		const from = new Map();
+		if (!jump)
+		{
+			// Continue from the layout on screen (in the middle of an earlier animation, from where the rows are now).
+			const e = L.active && this.layoutAnimMs > 0 ? layoutEase(Math.min(1, (t - L.start) / this.layoutAnimMs)) : 1;
+			for (const k of L.order)
+			{
+				const g = lerpGeo(L.from.get(k), L.to.get(k), e);
+				if (g.tot > 0) from.set(k, g);
+			}
+		}
+		const keys = new Set([...from.keys(), ...to.keys()]);
+		L.order = [...keys].sort((a, b) => (to.get(a) ?? from.get(a)).ord - (to.get(b) ?? from.get(b)).ord);
+		L.from = jump ? to : from;
+		L.to = to;
+		L.start = t;
+		L.active = !jump;
+		// Rows that are gone keep their last data while they shrink; forget the others.
+		for (const k of [...L.src.keys()]) if (!keys.has(k)) L.src.delete(k);
+	}
+
+	/**
+	 * Sets `this.rows` to the rows on screen at time `t` (see _setLayoutTarget): positions and scales interpolated
+	 * between the previous layout and the target, with whole device pixels and rows that stay contiguous.
+	 *
+	 * Returns null if nothing moved since the last frame.  Otherwise returns { all, recompute }: `all` when the set or
+	 * order of rows changed (every column-buffer row is reassigned), else `recompute`, the keys of the rows whose
+	 * height, strip, scale or collapsed state changed.  Column records are relative to the row top, so a row that only
+	 * moved needs no recomputing, just a repaint.
+	 */
+	_layoutFrame(t, cfg)
+	{
+		const L = this.layout;
+		if (!L.active && L.built) return null;
+		const p = L.active && this.layoutAnimMs > 0 ? Math.min(1, (t - L.start) / this.layoutAnimMs) : 1;
+		const e = layoutEase(p);
+		const rows = [];
+		let cum = 0;
+		for (const k of L.order)
+		{
+			const g = lerpGeo(L.from.get(k), L.to.get(k), e);
+			const y0 = Math.round(cum);
+			cum += g.tot;
+			const h = Math.round(cum) - y0;
+			if (h <= 0) continue;
+			const row = displayRow(L.src.get(k));
+			row.y0 = y0;
+			row.h = h;
+			row.lo = g.lo;
+			row.hi = g.hi;
+			row.collapsed = g.collapsed;
+			row.stripF = g.strip;
+			rows.push(row);
+		}
+		// Separators between rows (the last row has none), plot heights, strips and threshold zones.
+		for (let i = 0; i < rows.length; i++)
+		{
+			const row = rows[i];
+			const sep = i < rows.length - 1 && row.h >= 2 ? 1 : 0;
+			row.plotH = row.h - sep;
+			row.strip = row.collapsed ? 0 : Math.max(0, Math.min(row.plotH - 1, Math.round(row.stripF)));
+			row.yWorse = this._rowY(row, cfg.worseThreshold ?? 200);
+			row.yBad = this._rowY(row, cfg.badThreshold ?? 100);
+		}
+		if (p >= 1)
+		{
+			L.active = false;
+			L.from = L.to;
+			L.order = L.order.filter(k => L.to.has(k));
+			for (const k of [...L.src.keys()]) if (!L.to.has(k)) L.src.delete(k);
+		}
+		L.built = true;
 		this.rows = rows;
-		this.emptyMessage = rows.length === 0 ? (sessions.length === 0 ? '' : 'No data in this time range') : '';
-		return layoutChanged;
+		const shape = (r) => `${r.plotH}/${r.strip}/${r.lo}/${r.hi}/${r.collapsed ? 1 : 0}`;
+		const keys = rows.map(r => r.key).join('|');
+		const sig = keys + '#' + rows.map(r => r.y0 + '/' + shape(r)).join('|');
+		if (sig === L.sig) return null;
+		L.shapeSig = keys + '#' + rows.map(shape).join('|');
+		const prev = L.shapes;
+		L.sig = sig;
+		L.shapes = new Map(rows.map(r => [r.key, shape(r)]));
+		if (keys !== L.keys || !prev)
+		{
+			L.keys = keys;
+			return { all: true, recompute: null };
+		}
+		const recompute = new Set();
+		for (const r of rows) if (prev.get(r.key) !== L.shapes.get(r.key)) recompute.add(r.key);
+		return { all: false, recompute };
 	}
 
 	_rowFor(s, ttl, lc, rc, ms)
@@ -999,7 +1216,7 @@ export class GraphRenderer
 		for (const [a, v] of votes) if (v > best) { best = v; dominant = a; }
 		const key = s.id + ':' + ttl;
 		let labelAddr = dominant;
-		const prev = this.rows.find(r => r.key === key);
+		const prev = this.targetRows.find(r => r.key === key);
 		const prevLabel = prev ? prev.labelAddr : ADDR_NONE;
 		if (!this.loadedSessions.has(s) && prevLabel !== ADDR_NONE && votes.has(prevLabel))
 		{
@@ -1065,14 +1282,36 @@ export class GraphRenderer
 
 	// ------------------------------------------------------------------ bars
 
-	/** Parameters shared by all rows for painting this frame. */
-	_frameParams(lc)
+	/** What _computeColumns needs to compute columns of a view whose left column is `lc` at `ms` per column into `buf`. */
+	_renderCtx(now, cfg, lc, ms, buf, rows)
 	{
 		return {
-			W: this.W,
+			now, cfg, lc, ms, buf, rows, fillCols: this._fillCols(ms), maxBack: this._fillLookback(ms),
+			bad: cfg.badThreshold ?? 100, worse: cfg.worseThreshold ?? 200, minCurtain: Math.max(1, Math.round(this.dpr)),
+		};
+	}
+
+	/** Parameters shared by all rows for painting a view whose left column is `lc` at `ms` per column. */
+	_frameParams(lc, ms = this.msPerCol)
+	{
+		const W = this.W;
+		// Columns before the oldest and after the newest data (now, while monitoring) show the starfield.
+		let col0 = -Infinity, col1 = Infinity;
+		const start = this._earliestStart(), end = this._latestEnd();
+		if (start != null && end != null)
+		{
+			col0 = Math.floor(start / ms);
+			col1 = Math.floor(end / ms);
+		}
+		return {
+			W,
 			H: this.H,
-			lcMod: mod(lc, this.W),
+			lcMod: mod(lc, W),
 			dash: Math.max(2, Math.round(3 * this.dpr)),
+			voidCol0: col0,
+			voidCol1: col1,
+			voidL: Math.max(-1, Math.min(W, col0 - lc)),
+			voidR: Math.max(-1, Math.min(W, col1 - lc)),
 		};
 	}
 
@@ -1080,24 +1319,23 @@ export class GraphRenderer
 	 * Assigns each row its column-buffer row and the range of view columns shaded as "awaiting reply".  Returns a key
 	 * that changes whenever any shaded range changes.
 	 */
-	_updateRowFrameParams(now, lc)
+	_updateRowFrameParams(now, lc, ms = this.msPerCol, rows = this.rows)
 	{
-		const ms = this.msPerCol;
 		let key = '';
-		for (let i = 0; i < this.rows.length; i++)
+		for (let i = 0; i < rows.length; i++)
 		{
-			const row = this.rows[i];
+			const row = rows[i];
 			row.texRow = i;
 			row.pendX0 = 0x7FFFFFFF;
 			row.pendX1 = -1;
 			const s = row.session;
 			// Shade pings awaiting a reply, but only on rows that are still being probed (not beyond the destination).
 			const probed = s.meta.running && !(s.meta.mode === 'trace' && s.meta.destTtl > 0 && row.ttl > s.meta.destTtl);
-			if (this.live && probed && !row.collapsed)
+			if (probed && !row.collapsed)
 			{
 				const pendingFrom = now - (s.meta.timeoutMs || 4000) - (s.meta.intervalMs || 1000);
-				row.pendX0 = Math.max(-1, Math.ceil(pendingFrom / ms) - lc);
-				row.pendX1 = Math.min(this.W, Math.floor(now / ms) - lc);
+				row.pendX0 = Math.min(this.W + 1, Math.max(-1, Math.ceil(pendingFrom / ms) - lc));
+				row.pendX1 = Math.max(-1, Math.min(this.W, Math.floor(now / ms) - lc));
 				key += row.pendX0 + ',' + row.pendX1 + ';';
 			}
 		}
@@ -1105,21 +1343,23 @@ export class GraphRenderer
 	}
 
 	/**
-	 * Reduces view columns [x0, x1) of every row (or only of `onlyRow`) to column-buffer records (see BarsBackend.js).
-	 * The loops work chunk by chunk with small integer indexes; absolute column numbers exceed 2^31 at fine zoom levels
-	 * and would force slow floating-point arithmetic in the inner loop.
+	 * Reduces view columns [x0, x1) of every row to column-buffer records (see BarsBackend.js), for the view, zoom
+	 * level, buffer and rows given by `rc_` (see _renderCtx).  The loops work chunk by chunk with small integer indexes;
+	 * absolute column numbers exceed 2^31 at fine zoom levels and would force slow floating-point arithmetic in the
+	 * inner loop.
 	 */
-	_computeColumns(rc_, x0, x1, onlyRow)
+	_computeColumns(rc_, x0, x1)
 	{
-		const { lc, fillCols, maxBack, bad, worse, minCurtain } = rc_;
-		const W = this.W, buf = this.colBuf, ms = this.msPerCol;
+		const { lc, ms, buf, rows, fillCols, maxBack, bad, worse, minCurtain } = rc_;
+		const W = this.W;
 		const txStart = mod(lc + x0, W);
 		if (!this.markerScratch || this.markerScratch.length !== W) this.markerScratch = new Uint8Array(W);
 		const mk = this.markerScratch;
-		for (let r = 0; r < this.rows.length; r++)
+		for (let r = 0; r < rows.length; r++)
 		{
-			const row = this.rows[r];
-			if (row.collapsed || (onlyRow && row !== onlyRow)) continue;
+			const row = rows[r];
+			if (row.collapsed) continue;
+			const rowBase = row.texRow * W;
 			const plotTop = row.strip, plotBottom = row.plotH, plotH = plotBottom - plotTop;
 			const lo = row.lo, scale = plotH / (row.hi - row.lo);
 			const s = row.session, ttl = row.ttl;
@@ -1153,7 +1393,6 @@ export class GraphRenderer
 				}
 			}
 
-			const rowBase = r * W;
 			let tx = txStart;
 			let palAddr = -1, palBits = 0; // palette lookup cache: consecutive columns usually share an address
 			let x = x0;
@@ -1263,9 +1502,9 @@ export class GraphRenderer
 	 * How far back (in columns) fill-forward looks for earlier pings.  Fill decisions depend only on the pings within
 	 * this distance, so an incremental update gives the same result as painting from scratch.
 	 */
-	_fillLookback()
+	_fillLookback(ms = this.msPerCol)
 	{
-		return Math.min(4096, Math.max(3 * (this._fillCols() + 1), Math.ceil(30000 / this.msPerCol)));
+		return Math.min(4096, Math.max(3 * (this._fillCols(ms) + 1), Math.ceil(30000 / ms)));
 	}
 
 	/** Columns (absolute, newest first) of up to the three most recent non-empty columns in [c - maxBack, c). */
@@ -1369,12 +1608,43 @@ export class GraphRenderer
 		for (const l of labels)
 		{
 			const yCss = l.y0 / dpr;
+			// A row growing in or shrinking away (see _layoutFrame) may be too short for its label: keep it inside the row.
+			const clip = l.plotH / dpr < (l.collapsed ? 13 : 18 + (l.strip || 0) / dpr);
+			if (clip)
+			{
+				ctx.save();
+				ctx.beginPath();
+				ctx.rect(0, yCss, wCss, l.plotH / dpr);
+				ctx.clip();
+			}
+			this._drawLabel(ctx, l, yCss, wCss);
+			if (clip)
+			{
+				ctx.restore();
+				ctx.fontName = null; // restore() also reverted the font
+			}
+		}
+
+		if (this.emptyMessage)
+		{
+			setFont(ctx, '14px "Segoe UI", system-ui, sans-serif');
+			ctx.fillStyle = '#777';
+			const tw = textWidth(ctx, this.emptyMessage);
+			ctx.fillText(this.emptyMessage, (wCss - tw) / 2, this.H / dpr / 2 - 8);
+		}
+	}
+
+	/** Draws one row label (see _drawOverlay) with its top at `yCss`. */
+	_drawLabel(ctx, l, yCss, wCss)
+	{
+		const dpr = this.dpr;
+		{
 			if (l.collapsed)
 			{
 				setFont(ctx, FONT_SMALL);
 				ctx.fillStyle = '#6c6c78';
 				ctx.fillText(l.text, 5, yCss + Math.max(0, (l.plotH / dpr - 11) / 2));
-				continue;
+				return;
 			}
 			setFont(ctx, FONT_MAIN);
 			const othersText = l.others > 0 ? `  +${l.others}` : '';
@@ -1421,14 +1691,6 @@ export class GraphRenderer
 				ctx.textBaseline = 'top';
 			}
 		}
-
-		if (this.emptyMessage)
-		{
-			setFont(ctx, '14px "Segoe UI", system-ui, sans-serif');
-			ctx.fillStyle = '#777';
-			const tw = textWidth(ctx, this.emptyMessage);
-			ctx.fillText(this.emptyMessage, (wCss - tw) / 2, this.H / dpr / 2 - 8);
-		}
 	}
 
 	/** Draws the hover crosshair and the value under the pointer on its own canvas, so pointer moves do not redraw text. */
@@ -1474,55 +1736,45 @@ export class GraphRenderer
 
 	/*
 	 * Columns exist only at whole zoom levels (the server aggregates them), so a zoom step cannot be drawn at in-between
-	 * levels.  Instead the renderer switches to the new level at once and, for ZOOM_ANIM_MS, stretches two images
-	 * horizontally on the GPU (CSS transforms): the new view, and a snapshot of the old one.  Both are mapped to an
-	 * in-between view that zooms smoothly about the point that stays fixed.  The finer of the two images is shown on top:
-	 * it is the one that is shrunk, so the coarser one, being stretched, fills the edges around it.  Until the new level's
-	 * data has loaded, the snapshot stays on top.  The time axis is redrawn for the in-between view every frame.
+	 * levels.  Instead the renderer switches to the new level at once and, for zoomAnimMs, stretches two images
+	 * horizontally on the GPU (CSS transforms) to an in-between view that zooms smoothly about the point that stays fixed:
+	 * the new level on the main bar canvas, and another zoom level on a second bar layer (see _layer2).  The finer of the
+	 * two is shown on top: it is the one that is shrunk, so the coarser one, being stretched, fills the edges around it.
+	 * Zooming out, the finer old level keeps its detail on top and fades out at the end.
+	 *
+	 * Both layers are drawn from the data in every frame, with the rows on screen (this.rows).  So they always agree on
+	 * row positions, heights and vertical scales, which move smoothly to the new view's layout (see _setLayoutTarget),
+	 * and differ only in horizontal detail.  (A copy of the old image would keep the old layout, and wherever the new
+	 * view's scales or rows differ, a seam would run between the two images.)
 	 */
 
-	/** Starts (or, during an animation, retargets) a zoom animation from what is on screen now. */
-	_beginZoomAnim()
+	/**
+	 * Starts, or during an animation retargets, a zoom animation from `fromView` (the view on screen) to the current view.
+	 * `oldMs` is the zoom level before this step.  Picks the level for the second layer among the levels already on screen
+	 * (the previous level, and the second layer's): zooming out, the nearest one that is at most as coarse as the view on
+	 * screen, which keeps its detail; zooming in, the nearest one at least as coarse, which fills the edges that the new
+	 * view, shrunk, leaves open.
+	 */
+	_beginZoomAnim(fromView, oldMs)
 	{
+		if (this.drawnRightCol == null) return;
 		const a = this.zoomAnim;
-		if (a)
+		const newMs = this.msPerCol, shownMs = fromView.ms;
+		const candidates = [oldMs];
+		if (a && a.layerMs != null) candidates.push(a.layerMs);
+		let layerMs = null;
+		for (const c of candidates)
 		{
-			// Another step while animating: continue from the view on screen; the snapshot of the first view stays.
-			a.from = a.shown;
-			a.start = performance.now();
-			a.fadeFrom = null;
-			return;
+			if (c === newMs) continue;
+			const fits = newMs > shownMs ? c <= shownMs && (layerMs == null || c > layerMs) : c >= shownMs && (layerMs == null || c < layerMs);
+			if (fits) layerMs = c;
 		}
-		const snapView = this._captureSnapshot();
-		if (!snapView) return;
-		this.zoomAnim = { from: snapView, shown: snapView, snapView, start: performance.now(), snapOnTop: null, fadeFrom: null };
-	}
-
-	/** Copies the bars as last drawn into the snapshot canvas.  Returns the view they show, or null. */
-	_captureSnapshot()
-	{
-		if (this.drawnRightCol == null || this.drawnMsPerCol == null || this.backend.lost) return null;
-		let c = this.snapCanvas;
-		if (!c)
-		{
-			c = this.snapCanvas = document.createElement('canvas');
-			c.style.cssText = this.bars.style.cssText;
-			c.style.display = 'none';
-			this.snapCtx = c.getContext('2d', { alpha: false });
-			this.bars.before(c);
-		}
-		if (c.width !== this.W || c.height !== this.H)
-		{
-			c.width = this.W;
-			c.height = this.H;
-		}
-		c.style.width = this.bars.style.width;
-		c.style.height = this.bars.style.height;
-		const lc = this.drawnRightCol - this.W + 1;
-		// A WebGL canvas keeps its image only until it is shown; repaint it from the column texture (cheap) to copy it.
-		if (this.backend.isGl) this.backend.draw(this._frameParams(lc), this.rows);
-		this.snapCtx.drawImage(this.bars, 0, 0);
-		return { t0: lc * this.drawnMsPerCol, ms: this.drawnMsPerCol };
+		// The second layer's view stays put for the whole step, centered on the view the step starts from.  Every view in
+		// between is nested between that one and the new one, so a coarser layer centered there covers them all, and a
+		// finer one keeps as much detail on screen as it can.
+		const W = this.W;
+		const layerLc = layerMs == null ? null : Math.floor((fromView.t0 + W * fromView.ms / 2) / layerMs) - Math.floor(W / 2);
+		this.zoomAnim = { from: fromView, shown: fromView, start: performance.now(), layerMs, layerLc, onTop: null, layerKey: null };
 	}
 
 	_endZoomAnim()
@@ -1530,18 +1782,68 @@ export class GraphRenderer
 		if (!this.zoomAnim) return;
 		this.zoomAnim = null;
 		this.bars.style.transform = '';
-		this.snapCanvas.style.display = 'none';
-		this.snapCanvas.style.opacity = '';
+		if (this.layer2)
+		{
+			this.layer2.canvas.style.display = 'none';
+			this.layer2.canvas.style.opacity = '';
+		}
 		this.axisDirty = true;
 	}
 
-	/** Places the two images for this frame of the zoom animation, or ends it. */
-	_applyZoomAnim(lc)
+	/**
+	 * The second bar layer, sized like the graph, with room for the rows on screen.  Created on first use, with the same
+	 * kind of backend as the main layer (both produce identical pixels).
+	 */
+	_layer2()
+	{
+		let L = this.layer2;
+		if (!L)
+		{
+			let canvas = document.createElement('canvas');
+			canvas.style.cssText = this.bars.style.cssText;
+			let backend = this.backend.isGl ? GlBars.create(canvas, () => {}) : null;
+			if (!backend)
+			{
+				// A canvas that has tried WebGL cannot give a 2D context any more.
+				canvas = document.createElement('canvas');
+				canvas.style.cssText = this.bars.style.cssText;
+				backend = new CpuBars(canvas);
+			}
+			canvas.style.display = 'none';
+			this.bars.before(canvas);
+			L = this.layer2 = { canvas, backend, buf: null, bufRows: 0, W: 0, H: 0 };
+		}
+		const W = this.W, H = this.H;
+		if (L.W !== W || L.H !== H)
+		{
+			L.canvas.width = W;
+			L.canvas.height = H;
+			L.canvas.style.width = this.bars.style.width;
+			L.canvas.style.height = this.bars.style.height;
+			L.canvas.style.top = '0px';
+			L.backend.resize(W, H);
+			L.W = W;
+			L.H = H;
+			L.buf = null;
+		}
+		const cap = Math.max(16, Math.ceil((this.rows.length + 1) / 16) * 16);
+		if (!L.buf || L.bufRows < cap)
+		{
+			L.bufRows = cap;
+			L.buf = new Uint16Array(cap * W * 4);
+			L.reset = true;
+		}
+		// A new buffer or texture holds nothing yet: the next _drawLayer2 recomputes everything.
+		if (L.backend.ensureTexture(W, L.bufRows)) L.reset = true;
+		return L;
+	}
+
+	/** Places and draws the two layers for this frame of the zoom animation (`lc`: the main view's left column), or ends it. */
+	_applyZoomAnim(lc, now, cfg)
 	{
 		const a = this.zoomAnim;
-		const now = performance.now();
-		const p = Math.min(1, (now - a.start) / this.zoomAnimMs);
-		if (p >= 1 && (this.viewLoaded || now - a.start > this.zoomAnimMs + ZOOM_SNAPSHOT_HOLD_MS))
+		const p = Math.min(1, (performance.now() - a.start) / this.zoomAnimMs);
+		if (p >= 1)
 		{
 			this._endZoomAnim();
 			return;
@@ -1563,26 +1865,90 @@ export class GraphRenderer
 			const k = view.ms / ms, tx = (view.t0 - t0) / ms / this.dpr;
 			canvas.style.transform = `translateX(${tx}px) scaleX(${k})`;
 		};
-		const snap = this.snapCanvas;
 		place(this.bars, to);
-		place(snap, a.snapView);
-		snap.style.display = '';
-		const snapOnTop = !this.viewLoaded || a.snapView.ms < to.ms;
-		if (snapOnTop !== a.snapOnTop)
-		{
-			if (snapOnTop) this.bars.after(snap);
-			else this.bars.before(snap);
-			a.snapOnTop = snapOnTop;
-		}
-		// A shrunken snapshot on top of loaded data fades out over the last part of the animation instead of vanishing.
-		let opacity = 1;
-		if (snapOnTop && this.viewLoaded)
-		{
-			if (a.fadeFrom == null) a.fadeFrom = Math.max(p, 0.6);
-			if (p > a.fadeFrom) opacity = 1 - (p - a.fadeFrom) / (1 - a.fadeFrom);
-		}
-		snap.style.opacity = opacity < 1 ? String(opacity) : '';
+		if (a.layerMs != null) this._drawLayer2(a, p, now, cfg, place);
+		else if (this.layer2) this.layer2.canvas.style.display = 'none';
 		this._drawAxis(t0, ms);
+	}
+
+	/**
+	 * Draws the second layer of a zoom animation: zoom level a.layerMs in the view a.layerLc (see _beginZoomAnim), with
+	 * the rows on screen.  On top (when it is the finer level), only the columns that have loaded are drawn, so that the
+	 * main layer shows through elsewhere, and it fades out over the end of the animation.  Its columns are only
+	 * recomputed when the rows' heights or scales, the data or the pending-reply shading changed, and it is only
+	 * repainted when rows also moved; otherwise it is just placed.
+	 */
+	_drawLayer2(a, p, now, cfg, place)
+	{
+		const L = this._layer2();
+		const W = this.W, m = a.layerMs, lc2 = a.layerLc;
+		const onTop = m < this.msPerCol;
+		// Own copies of the rows: the pending-reply shading depends on the view.
+		const rows = this.rows.map(r => ({ ...r }));
+		const pendKey = this._updateRowFrameParams(now, lc2, m, rows);
+		const dataKey = `${this.layout.shapeSig}#${dataStore.dataVersion}#${pendKey}#${m}:${lc2}:${onTop ? 1 : 0}:${W}x${this.H}`;
+		const paintKey = dataKey + '#' + this.layout.sig;
+		if (L.reset)
+		{
+			L.reset = false;
+			a.layerKey = null;
+		}
+		if (dataKey !== a.layerKey || L.backend.lost)
+		{
+			a.layerKey = dataKey;
+			a.layerPaintKey = paintKey;
+			this._computeColumns(this._renderCtx(now, cfg, lc2, m, L.buf, rows), 0, W);
+			this.perf.columns += W;
+			if (L.backend.isGl) L.backend.upload(L.buf, W, 0, rows.length, 0, W);
+			this._paintLayer2(L, rows, m, lc2, onTop);
+		}
+		else if (paintKey !== a.layerPaintKey)
+		{
+			a.layerPaintKey = paintKey;
+			this._paintLayer2(L, rows, m, lc2, onTop);
+		}
+		place(L.canvas, { t0: lc2 * m, ms: m });
+		L.canvas.style.display = '';
+		if (onTop !== a.onTop)
+		{
+			if (onTop) this.bars.after(L.canvas);
+			else this.bars.before(L.canvas);
+			a.onTop = onTop;
+		}
+		const opacity = onTop && p > ZOOM_FADE_FROM ? 1 - (p - ZOOM_FADE_FROM) / (1 - ZOOM_FADE_FROM) : 1;
+		L.canvas.style.opacity = opacity < 1 ? String(opacity) : '';
+	}
+
+	/** Paints the second layer from its column buffer (see _drawLayer2). */
+	_paintLayer2(L, rows, m, lc2, onTop)
+	{
+		const W = this.W;
+		const fp = this._frameParams(lc2, m);
+		if (onTop)
+		{
+			// The loaded columns around the middle (data of this level is not requested any more, and a column without it
+			// would hide the main layer's).
+			for (const s of dataStore.getSessions())
+			{
+				const first = Math.floor(lc2 / CHUNK_COLS), last = Math.floor((lc2 + W - 1) / CHUNK_COLS);
+				const mid = Math.floor((lc2 + Math.floor(W / 2)) / CHUNK_COLS);
+				if (!dataStore.isLoaded(s, m, mid))
+				{
+					fp.voidL = W;
+					fp.voidR = -1;
+					break;
+				}
+				let c0 = mid, c1 = mid;
+				while (c0 > first && dataStore.isLoaded(s, m, c0 - 1)) c0--;
+				while (c1 < last && dataStore.isLoaded(s, m, c1 + 1)) c1++;
+				fp.voidL = Math.max(fp.voidL, c0 * CHUNK_COLS - lc2);
+				fp.voidR = Math.min(fp.voidR, (c1 + 1) * CHUNK_COLS - 1 - lc2);
+			}
+		}
+		const backend = L.backend;
+		if (backend.isGl) backend.draw(fp, rows);
+		else backend.render(fp, L.buf, 0, W, rows, 0, this.H);
+		this.perf.paints++;
 	}
 
 	// ------------------------------------------------------------------ time axis
@@ -1609,16 +1975,50 @@ export class GraphRenderer
 		let t = Math.ceil((startMs + tz) / interval) * interval - tz;
 		setFont(ctx, `${Math.round(11 * dpr)}px "Segoe UI", system-ui, sans-serif`);
 		ctx.textBaseline = 'middle';
+		// Tick labels: positions first, to decide on the date at the left edge.
+		const labels = [];
+		let firstDateLabelX = Infinity; // left edge of the first label that shows a date
 		for (; t <= endMs; t += interval)
 		{
 			const x = Math.floor((t - startMs) / ms);
 			ctx.fillStyle = '#5a5a6a';
 			ctx.fillRect(x, 1, 1, Math.round(5 * dpr));
 			const { label, isMidnight } = this._axisLabel(t, interval);
-			const lx = x + Math.round(3 * dpr);
-			if (lx + textWidth(ctx, label) > W) continue; // would be cut off at the right edge
-			ctx.fillStyle = isMidnight ? '#e6e6a0' : '#b4b4c0';
-			ctx.fillText(label, lx, H / 2 + 1);
+			const lx = x + Math.round(3 * dpr), tw = textWidth(ctx, label);
+			if (lx + tw > W) continue; // would be cut off at the right edge
+			const isDate = isMidnight || interval >= 86400000;
+			labels.push({ label, lx, tw, isMidnight, isDate });
+			if (isDate && lx < firstDateLabelX) firstDateLabelX = lx;
+		}
+
+		// The date of the leftmost ping in view (of the left edge when no ping is in view), as the WinForms UI showed it.
+		// Time labels under it give way; a later label that shows a date does not, and then this date is left out.
+		let dateEnd = -Infinity;
+		let dateLabel = null;
+		const pad = Math.round(4 * dpr);
+		{
+			let tDate = startMs;
+			const first = this._earliestStart();
+			if (first != null && first > startMs && first < endMs) tDate = first;
+			const d = new Date(tDate);
+			const label = `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+			const tw = textWidth(ctx, label);
+			if (pad + tw + pad * 2 <= firstDateLabelX && pad + tw <= W)
+			{
+				dateLabel = label;
+				dateEnd = pad + tw + pad;
+			}
+		}
+		for (const l of labels)
+		{
+			if (!l.isDate && l.lx < dateEnd + pad) continue;
+			ctx.fillStyle = l.isMidnight ? '#e6e6a0' : '#b4b4c0';
+			ctx.fillText(l.label, l.lx, H / 2 + 1);
+		}
+		if (dateLabel)
+		{
+			ctx.fillStyle = '#e6e6a0';
+			ctx.fillText(dateLabel, pad, H / 2 + 1);
 		}
 
 		// Route change ticks.
@@ -1659,6 +2059,77 @@ export class GraphRenderer
 		return v;
 	}
 
+	// ------------------------------------------------------------------ live edge
+
+	/**
+	 * CSS x of the left edge of the first column after now, in the view on screen, or null when not monitoring.  Nothing
+	 * is drawn right of it: during a zoom animation it is also right of the second layer's newest column.
+	 */
+	liveEdgeX()
+	{
+		if (this.liveState() == null) return null;
+		const v = this.shownView();
+		// The time the bars on screen were drawn for, so that the edge matches their pending area exactly.
+		const now = this.frameNow ?? this.opts.serverNow();
+		let t = (Math.floor(now / this.msPerCol) + 1) * this.msPerCol;
+		if (this.zoomAnim && this.zoomAnim.layerMs != null)
+		{
+			const ms = this.zoomAnim.layerMs;
+			t = Math.max(t, (Math.floor(now / ms) + 1) * ms);
+		}
+		return Math.ceil((t - v.t0) / v.ms) / this.dpr;
+	}
+
+	/**
+	 * Paints each row's recent health into a lamp canvas `cssW` wide beside the graph (the live strip): loss among
+	 * recent pings whose outcome is final hangs from the top in red, in proportion, like the bars; below it, the average
+	 * latency color of recent replies, or gray while replies are overdue.  See SessionData.recentHealth.
+	 */
+	drawLamps(canvas, cssW)
+	{
+		const dpr = this.dpr, W = Math.max(1, Math.round(cssW * dpr)), H = this.H;
+		if (canvas.width !== W || canvas.height !== H)
+		{
+			canvas.width = W;
+			canvas.height = H;
+			canvas.style.width = (W / dpr) + 'px';
+			canvas.style.height = (H / dpr) + 'px';
+		}
+		const ctx = canvas.getContext('2d');
+		ctx.clearRect(0, 0, W, H);
+		const now = this.opts.serverNow();
+		const cfg = sanitizeConfig(this.opts.getConfig());
+		const bad = cfg.badThreshold ?? 100, worse = cfg.worseThreshold ?? 200;
+		for (const row of this.rows)
+		{
+			const s = row.session;
+			const probed = s.meta.running && !(s.meta.mode === 'trace' && s.meta.destTtl > 0 && row.ttl > s.meta.destTtl);
+			if (row.collapsed || !probed) continue;
+			const top = row.y0 + row.strip, bottom = row.y0 + row.plotH, h = bottom - top;
+			if (h <= 0) continue;
+			const health = s.recentHealth(row.ttl, now);
+			if (!health || (health.n === 0 && health.replies === 0))
+			{
+				ctx.fillStyle = '#24242e';
+				ctx.fillRect(0, top, W, h);
+				continue;
+			}
+			let red = 0;
+			if (health.lost > 0) red = Math.min(h, Math.max(Math.round(2 * dpr), Math.round(health.lost / health.n * h)));
+			if (red < h)
+			{
+				ctx.fillStyle = health.overdue || health.avg == null ? '#4a4a58'
+					: cssOf(health.avg >= worse ? C.worse : health.avg >= bad ? C.bad : C.good);
+				ctx.fillRect(0, top + red, W, h - red);
+			}
+			if (red > 0)
+			{
+				ctx.fillStyle = cssOf(C.lost);
+				ctx.fillRect(0, top, W, red);
+			}
+		}
+	}
+
 	// ------------------------------------------------------------------ hit testing
 
 	rowAt(yDev)
@@ -1676,9 +2147,22 @@ export class GraphRenderer
 		const row = this.rowAt(yDev);
 		if (!row) return null;
 		const rc = this.drawnRightCol != null ? this.drawnRightCol : this.currentRightCol();
-		const lc = rc - this.W + 1;
+		return this._cellInfo(row, rc - this.W + 1 + xDev, rc - this.W + 1);
+	}
+
+	/** What one row shows at the column containing time `t` (for the focus marker's tooltip): see hitTest. */
+	columnInfo(t)
+	{
+		const rc = this.drawnRightCol != null ? this.drawnRightCol : this.currentRightCol();
+		const c = Math.floor(t / this.msPerCol);
+		return this.rows.filter(row => !row.collapsed).map(row => this._cellInfo(row, c, rc - this.W + 1));
+	}
+
+	/** Describes absolute column `c` of a row, in a view whose leftmost column is `lc`. */
+	_cellInfo(row, c, lc)
+	{
+		const xDev = c - lc;
 		const ms = this.msPerCol;
-		let c = lc + xDev;
 		const s = row.session;
 		let d = this._col(s, ms, row.ttl, c);
 		let filled = false;
@@ -1738,6 +2222,43 @@ export class GraphRenderer
 					: `Now answering from ${(s.addresses.get(e.value) || {}).ip || '?'}`);
 		return info;
 	}
+}
+
+/**
+ * A row as displayed (see GraphRenderer._layoutFrame): the data of target row `src` and room for this frame's geometry.
+ * A plain object of one shape: deriving it with Object.create(src) would turn every freshly computed target row into
+ * a prototype, which makes V8 invalidate inline caches all over the renderer.
+ */
+function displayRow(src)
+{
+	return {
+		key: src.key, session: src.session, ttl: src.ttl, stats: src.stats, votes: src.votes, dominantAddr: src.dominantAddr,
+		labelAddr: src.labelAddr, silent: !!src.silent, unreached: !!src.unreached,
+		collapsed: false, y0: 0, h: 0, plotH: 0, strip: 0, stripF: 0, lo: 0, hi: 1, yWorse: 0, yBad: 0, texRow: 0, pendX0: 0, pendX1: -1,
+	};
+}
+
+/** Easing of layout animations: fast at first, like the zoom animation they usually accompany. */
+function layoutEase(p) { return 1 - Math.pow(1 - p, 3); }
+
+/**
+ * Row geometry between two layouts (see GraphRenderer._setLayoutTarget).  A row missing from one side has zero height
+ * there and otherwise the same geometry, so it grows or shrinks in place.
+ */
+function lerpGeo(f, g, e)
+{
+	if (!f) f = { ...g, tot: 0 };
+	if (!g) g = { ...f, tot: 0 };
+	if (e >= 1) return g;
+	return {
+		tot: f.tot + (g.tot - f.tot) * e,
+		strip: f.strip + (g.strip - f.strip) * e,
+		lo: f.lo + (g.lo - f.lo) * e,
+		hi: f.hi + (g.hi - f.hi) * e,
+		collapsed: g.tot > 0 ? g.collapsed : f.collapsed,
+		sid: g.sid,
+		ord: g.ord,
+	};
 }
 
 function newStats()
