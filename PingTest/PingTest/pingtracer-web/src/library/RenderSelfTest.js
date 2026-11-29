@@ -101,7 +101,7 @@ async function runSelfTestOnce(renderer, GraphRenderer, options)
 	const fail = (name, detail) => { report.ok = false; report.checks.push({ name, ok: false, detail }); log(`FAIL ${name} ${JSON.stringify(detail)}`); };
 	const pass = (name) => { report.checks.push({ name, ok: true }); log(`ok   ${name}`); };
 
-	const sessions = dataStore.getSessions();
+	const sessions = dataStore.getSessions(renderer.channel);
 	if (sessions.length === 0) return { ok: false, error: 'No session is displayed.' };
 	if (!renderer.backend.isGl) return { ok: false, error: 'WebGL2 is not active, so there is nothing to compare against.' };
 	let start = Infinity, end = -Infinity;

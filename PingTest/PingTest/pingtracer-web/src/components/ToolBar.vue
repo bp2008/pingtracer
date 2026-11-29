@@ -2,17 +2,16 @@
 	<div class="toolbar">
 		<div class="group">
 			<select :value="selectedConfigGuid || ''" @change="$emit('selectConfig', $event.target.value)"
-				:disabled="isRunning || !connected" class="config-select"
-				:title="isRunning ? 'Stop monitoring to choose another configuration' : 'Configuration'">
+				:disabled="!connected" class="config-select" title="Configuration shown in this pane">
 				<option value="" disabled>Select a configuration…</option>
-				<option v-for="cfg in configurations" :key="cfg.guid" :value="cfg.guid">{{ cfg.displayName }}</option>
+				<option v-for="cfg in configurations" :key="cfg.guid" :value="cfg.guid">{{ isConfigRunning(cfg.guid) ? '● ' : '' }}{{ cfg.displayName }}</option>
 			</select>
 			<button class="btn icon" @click="$emit('editConfig')" :disabled="!selectedConfigGuid" title="Edit configuration">✎</button>
 			<button class="btn icon" @click="$emit('newConfig')" title="New configuration">＋</button>
 		</div>
 
 		<div class="group">
-			<button v-if="!isRunning" @click="$emit('start')" :disabled="!selectedConfigGuid || !connected || viewingHistory"
+			<button v-if="!isRunning" @click="$emit('start')" :disabled="!selectedConfigGuid || !connected || viewingHistory || starting"
 				class="btn start" :title="viewingHistory ? 'Close the saved session first' : 'Start monitoring'">▶ Start</button>
 			<button v-else @click="$emit('stop')" class="btn stop" title="Stop monitoring">■ Stop</button>
 		</div>
@@ -30,7 +29,7 @@
 			<span class="zoom-label" :title="zoomTitle">{{ spanLabel }}</span>
 			<button class="btn icon" @click="$emit('zoomIn')" :disabled="view.msPerCol <= minZoomMs" title="Zoom in (+, mouse wheel)">+</button>
 			<button class="btn" @click="$emit('fitAll')" title="Show everything (F)">Fit</button>
-			<button v-if="isRunning" class="btn live-btn" :class="{ on: view.live, flash: !view.live && view.blink }" @click="$emit('goLive')"
+			<button v-if="isRunning && !viewingHistory" class="btn live-btn" :class="{ on: view.live, flash: !view.live && view.blink }" @click="$emit('goLive')"
 				:title="view.live ? 'Showing the latest data' : 'Jump to the latest data (End)'">
 				<span class="live-dot"></span>{{ view.live ? 'Live' : 'Go live' }}
 			</button>
@@ -38,11 +37,10 @@
 		</div>
 
 		<div class="group right">
-			<button class="btn" @click="$emit('showHistory')" title="Open a saved session">History</button>
-			<button class="btn" @click="$emit('showLog')" title="Show or hide the event log (L)">Log<span v-if="unreadLog" class="badge">{{ unreadLog }}</span></button>
-			<button class="btn icon" @click="$emit('showSettings')" title="Settings">⚙</button>
-			<button class="btn icon" @click="$emit('showHelp')" title="Graph controls and legend (?)">?</button>
-			<span class="conn" :class="{ ok: connected }" :title="connected ? 'Connected to PingTracer' : 'Not connected — retrying…'"></span>
+			<button class="btn" @click="$emit('showHistory')" title="Open a saved session in this pane">History</button>
+			<button class="btn icon" @click="$emit('splitRight')" title="Split: add a pane to the right">◫</button>
+			<button class="btn icon" @click="$emit('splitDown')" title="Split: add a pane below">⊟</button>
+			<button v-if="canClose" class="btn icon" @click="$emit('close')" title="Close this pane">✕</button>
 		</div>
 	</div>
 </template>
@@ -51,21 +49,25 @@
 import { formatSpan } from '@/library/format';
 import { ZOOM_LEVELS } from '@/library/GraphRenderer';
 
+/** The controls of one pane: which configuration it shows, run control, zoom, and the pane's own layout buttons. */
 export default {
 	name: 'ToolBar',
 	props: {
 		configurations: { type: Array, default: () => [] },
+		/** guid -> run status of every configuration (to mark the running ones in the list). */
+		statuses: { type: Object, default: () => ({}) },
 		selectedConfigGuid: { type: String, default: null },
 		isRunning: Boolean,
+		starting: Boolean,
 		status: { type: String, default: 'Idle' },
 		sentCount: { type: Number, default: 0 },
 		lostCount: { type: Number, default: 0 },
 		connected: Boolean,
 		viewingHistory: Boolean,
-		unreadLog: { type: Number, default: 0 },
+		canClose: Boolean,
 		view: { type: Object, default: () => ({ live: true, msPerCol: 500, widthPx: 1000, dpr: 1, startMs: 0, endMs: 0 }) },
 	},
-	emits: ['selectConfig', 'editConfig', 'newConfig', 'start', 'stop', 'zoomIn', 'zoomOut', 'fitAll', 'goLive', 'showHistory', 'showLog', 'showSettings', 'showHelp'],
+	emits: ['selectConfig', 'editConfig', 'newConfig', 'start', 'stop', 'zoomIn', 'zoomOut', 'fitAll', 'goLive', 'showHistory', 'splitRight', 'splitDown', 'close'],
 	computed: {
 		minZoomMs() { return ZOOM_LEVELS[0]; },
 		maxZoomMs() { return ZOOM_LEVELS[ZOOM_LEVELS.length - 1]; },
@@ -79,6 +81,9 @@ export default {
 			return `Visible span. Each pixel is ${formatSpan(perCssPx)}.`;
 		},
 	},
+	methods: {
+		isConfigRunning(guid) { const s = this.statuses[guid]; return !!(s && s.isRunning); },
+	},
 };
 </script>
 
@@ -86,8 +91,8 @@ export default {
 .toolbar {
 	display: flex;
 	align-items: baseline;
-	gap: 10px;
-	padding: 5px 10px;
+	gap: 6px 10px;
+	padding: 4px 8px;
 	background: #17171f;
 	border-bottom: 1px solid #2c2c3a;
 	flex-shrink: 0;
@@ -103,7 +108,7 @@ export default {
 	border-radius: 3px;
 	padding: 4px 6px;
 	font-size: 13px;
-	min-width: 200px;
+	min-width: 140px;
 	max-width: 320px;
 }
 .btn {
@@ -153,6 +158,4 @@ export default {
 	font-size: 10px;
 	line-height: 14px;
 }
-.conn { width: 9px; height: 9px; border-radius: 50%; background: #a33; margin-left: 4px; align-self: center; }
-.conn.ok { background: #4c4; }
 </style>

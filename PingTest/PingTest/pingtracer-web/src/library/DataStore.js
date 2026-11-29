@@ -177,6 +177,8 @@ export class SessionData
 	{
 		this.id = meta.id;
 		this.meta = meta;
+		/** The subscription channel the session belongs to ('cfg:<guid>' or 'file:<path>'; see PingWebSocketHandler). */
+		this.channel = meta.channel || '';
 		/** @type {Map<number, {ip: string, host: string}>} */
 		this.addresses = new Map();
 		/** Route events sorted by time: { t, kind: 'addr'|'dest'|'target', ttl, value, initial } */
@@ -193,6 +195,8 @@ export class SessionData
 		 * the ping has timed out, after the replies to later pings.
 		 */
 		this.recent = new Map();
+		/** viewer -> the touch counter of its latest ensure call (see DataStore.ensure). */
+		this.wants = new Map();
 	}
 
 	_noteRecent(ttl, kind, t, rtt)
@@ -297,17 +301,18 @@ class DataStore
 		this.sessions = new Map();
 		/** Session ids in display order. */
 		this.order = [];
-		this.view = { source: 'live', fileName: null };
 		this.listeners = new Set();
 		this.activeQueries = 0;
 		this.queryQueue = [];
 		this.touchCounter = 0;
 		/** Incremented whenever metadata changes (sessions, addresses, route events). */
 		this.metaVersion = 0;
+		/** channel -> its own metadata version, so that a change in one channel does not redraw the graphs of others. */
+		this.channelMeta = new Map();
 		/** Incremented whenever any cached column changes; provisional data built before then is rebuilt. */
 		this.dataVersion = 0;
 
-		socket.on('view', (m) => this._onView(m));
+		socket.on('channelReset', (m) => this._onChannelReset(m.channel));
 		socket.on('session', (m) => this._onSession(m));
 		socket.on('addresses', (m) => this._onAddresses(m));
 		socket.on('routeEvents', (m) => this._onRouteEvents(m));
@@ -317,7 +322,7 @@ class DataStore
 
 	/**
 	 * Subscribes to changes. The callback receives one of:
-	 *   { type: 'meta' }
+	 *   { type: 'meta', channel }  (channel null: every channel)
 	 *   { type: 'columns', sessionId, msPerCol, c0, c1 }  (columns [c0, c1) changed)
 	 */
 	subscribe(cb)
@@ -331,10 +336,23 @@ class DataStore
 		for (const cb of this.listeners) cb(change);
 	}
 
-	_meta()
+	/** Notes a metadata change in a channel (null: in every channel). */
+	_meta(channel)
 	{
 		this.metaVersion++;
-		this._notify({ type: 'meta' });
+		if (channel == null)
+			for (const k of this.channelMeta.keys()) this.channelMeta.set(k, this.metaVersion);
+		else
+			this.channelMeta.set(channel, this.metaVersion);
+		this._notify({ type: 'meta', channel: channel == null ? null : channel });
+	}
+
+	/** Changes whenever the metadata of a channel's sessions changes. */
+	metaVersionOf(channel)
+	{
+		let v = this.channelMeta.get(channel);
+		if (v === undefined) this.channelMeta.set(channel, v = this.metaVersion);
+		return v;
 	}
 
 	clear()
@@ -342,29 +360,36 @@ class DataStore
 		this.sessions.clear();
 		this.order = [];
 		this.queryQueue = [];
-		this._meta();
+		this._meta(null);
 	}
 
-	getSessions()
+	/** The sessions of a channel, in display order. */
+	getSessions(channel)
 	{
 		const list = [];
 		for (const id of this.order)
 		{
 			const s = this.sessions.get(id);
-			if (s) list.push(s);
+			if (s && s.channel === channel) list.push(s);
 		}
 		return list;
 	}
 
 	// ----- Control-plane messages -----
 
-	_onView(m)
+	_onChannelReset(channel)
 	{
-		this.view = { source: m.source, fileName: m.fileName };
-		this.sessions.clear();
-		this.order = [];
-		this.queryQueue = [];
-		this._meta();
+		for (const [id, s] of this.sessions)
+			if (s.channel === channel) this.sessions.delete(id);
+		this.order = this.order.filter(id => this.sessions.has(id));
+		this.queryQueue = this.queryQueue.filter(q => q.s.channel !== channel);
+		this._meta(channel);
+	}
+
+	/** Forgets what a viewer (a graph that is going away) wanted loaded; see ensure. */
+	forgetViewer(viewer)
+	{
+		for (const s of this.sessions.values()) s.wants.delete(viewer);
 	}
 
 	_onSession(m)
@@ -391,7 +416,7 @@ class DataStore
 				this.dataVersion++;
 			}
 		}
-		this._meta();
+		this._meta(s.channel);
 	}
 
 	_onAddresses(m)
@@ -404,7 +429,7 @@ class DataStore
 			s.addresses.set(a.id, { ip: a.ip || (prev && prev.ip) || '', host: a.host || (prev && prev.host) || '' });
 		}
 		s._updateTargets();
-		this._meta();
+		this._meta(s.channel);
 	}
 
 	_onRouteEvents(m)
@@ -426,7 +451,7 @@ class DataStore
 				break;
 			}
 		}
-		this._meta();
+		this._meta(s.channel);
 	}
 
 	// ----- Live data -----
@@ -451,7 +476,7 @@ class DataStore
 			if (kind === 0 && rtt !== RTT_LOST && !s.repliedTtls.has(ttl))
 			{
 				s.repliedTtls.add(ttl);
-				this._meta();
+				this._meta(s.channel);
 			}
 			for (const z of s.zooms.values())
 			{
@@ -503,17 +528,18 @@ class DataStore
 	/**
 	 * Makes sure columns [c0, c1] of a session at a zoom level are loaded or loading.  Returns true if all are loaded.
 	 *
-	 * The chunks named by the latest call for a session (the view plus one chunk on each side) are the ones it wants.
-	 * Queries still waiting to be sent for any other chunks of the session are dropped, so after a quick series of zoom
-	 * steps or a jump the server works only on what is on screen now.
+	 * The chunks named by a viewer's latest call for a session (the view plus one chunk on each side) are the ones it
+	 * wants.  Queries still waiting to be sent for chunks that no viewer wants any more are dropped, so after a quick
+	 * series of zoom steps or a jump the server works only on what is on screen now.  (Several graphs can show the same
+	 * session; `viewer` tells them apart.)
 	 */
-	ensure(sessionId, msPerCol, c0, c1, serverNow)
+	ensure(sessionId, msPerCol, c0, c1, serverNow, viewer = null)
 	{
 		const s = this.sessions.get(sessionId);
 		if (!s) return true;
 		const z = this._zoom(s, msPerCol);
 		const touch = ++this.touchCounter;
-		s.wantTouch = touch;
+		s.wants.set(viewer, touch);
 		const first = Math.floor(c0 / CHUNK_COLS), last = Math.floor(c1 / CHUNK_COLS);
 		const sessionEnd = s.meta.endMs != null ? s.meta.endMs : serverNow + 60000;
 		let allLoaded = true;
@@ -590,7 +616,9 @@ class DataStore
 			const current = this.sessions.get(s.id) === s && s.zooms.get(z.msPerCol) === z;
 			// Not wanted any more (the view moved on, or the data was discarded while the query waited): drop it.  Chunks
 			// left in the LOADING state go back to EMPTY so that they are requested again if they come back into view.
-			if (!current || !chunks.some(c => c.touched === s.wantTouch && z.chunks.get(c.index) === c))
+			// (A chunk touched by several viewers has the latest one's touch, so it is wanted if it has any viewer's.)
+			const wanted = new Set(s.wants.values());
+			if (!current || !chunks.some(c => wanted.has(c.touched) && z.chunks.get(c.index) === c))
 			{
 				for (const c of chunks) if (c.state === LOADING) c.state = EMPTY;
 				continue;
@@ -756,7 +784,7 @@ class DataStore
 	invalidateAll()
 	{
 		for (const s of this.sessions.values()) s.zooms.clear();
-		this._meta();
+		this._meta(null);
 	}
 }
 

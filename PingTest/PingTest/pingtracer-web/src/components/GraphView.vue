@@ -93,6 +93,8 @@ function storageSet(key, value) { try { localStorage.setItem(key, value); } catc
 export default {
 	name: 'GraphView',
 	props: {
+		/** The channel whose sessions are drawn (see DataStore.getSessions).  Fixed: give the component a new key to change it. */
+		channel: { type: String, default: '' },
 		config: { type: Object, default: null },
 		/** While viewing a saved session, zoom changes are not remembered as the user's preferred live zoom. */
 		historyMode: { type: Boolean, default: false },
@@ -178,17 +180,12 @@ export default {
 	mounted()
 	{
 		this.renderer = new GraphRenderer(this.$refs.plot, {
+			channel: this.channel,
 			getConfig: () => this.config,
 			serverNow: () => socket.serverNow(),
 			onViewChanged: () => this.emitView(true),
 		});
-		// Diagnostics hook for the browser console (see RenderSelfTest.js).
-		window.__pingtracer = {
-			renderer: this.renderer,
-			socket,
-			view: this,
-			selfTest: async (options) => (await import('@/library/RenderSelfTest')).runSelfTest(this.renderer, GraphRenderer, options),
-		};
+		this.exposeDiagnostics();
 		const saved = parseInt(storageGet(ZOOM_STORAGE_KEY), 10);
 		if (isValidZoom(saved)) this.renderer.msPerCol = saved;
 		const loop = () =>
@@ -220,8 +217,19 @@ export default {
 		clearTimeout(this.wheelPullTimer);
 		clearTimeout(this.pullUi.endTimer);
 		this.renderer.destroy();
+		if (window.__pingtracer && window.__pingtracer.view === this) window.__pingtracer = null;
 	},
 	methods: {
+		/** Points the browser console's diagnostics hook at this graph (see RenderSelfTest.js); the active pane calls it. */
+		exposeDiagnostics()
+		{
+			window.__pingtracer = {
+				renderer: this.renderer,
+				socket,
+				view: this,
+				selfTest: async (options) => (await import('@/library/RenderSelfTest')).runSelfTest(this.renderer, GraphRenderer, options),
+			};
+		},
 		// ----- API for the toolbar -----
 		zoomIn() { this.renderer.zoomStep(-1, null, true); this.saveZoom(); },
 		zoomOut() { this.renderer.zoomStep(1, null, true); this.saveZoom(); },

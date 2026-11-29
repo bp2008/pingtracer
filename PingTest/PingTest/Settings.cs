@@ -41,6 +41,11 @@ namespace PingTracer
 		/// The Guid of the most recently loaded PingConfiguration, used to auto-load on next launch.
 		/// </summary>
 		public string lastLoadedConfigurationGuid = null;
+		/// <summary>
+		/// Guids of the configurations that are running.  When PingTracer starts, it starts them again.  A configuration is
+		/// removed when the user stops it, but not when PingTracer closes.
+		/// </summary>
+		public List<string> runningConfigurations = new List<string>();
 
 		// --- PingTracer 3 monitoring/retention/persistence settings ---
 

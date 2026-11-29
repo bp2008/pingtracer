@@ -5,6 +5,11 @@
  * Data plane: binary frames.  Live ping batches are handed to the `live` listeners as a DataView (parsed by the
  * DataStore without intermediate allocations); query responses resolve the promise returned by `query()`.
  *
+ * Channels: every graph on the page shares this one socket (browsers allow only a few HTTP/1.1 connections per host,
+ * and each WebSocket holds one).  A graph subscribes to the channel it shows ('cfg:<guid>' or 'file:<path>');
+ * subscriptions are reference-counted, so graphs showing the same channel share one, and they are renewed after a
+ * reconnect.
+ *
  * Also keeps an estimate of the server's clock (see `serverNow()`), because every timestamp in the data plane comes
  * from the server's monotonic clock and the live edge of the graph must agree with it exactly.
  */
@@ -15,6 +20,8 @@ export const FrameType = Object.freeze({
 });
 
 const QUERY_TIMEOUT_MS = 30000;
+/** How long the last subscription to a channel lingers after it ends (see subscribe). */
+const UNSUBSCRIBE_DELAY_MS = 1000;
 
 function clientClock()
 {
@@ -33,6 +40,10 @@ class PingTracerSocket
 		this.pendingQueries = new Map();
 		this.connected = false;
 		this.shouldConnect = false;
+		/** channel -> number of subscribers on this page */
+		this.channels = new Map();
+		/** channel -> timer of an unsubscription about to be sent (see subscribe) */
+		this.pendingUnsubscribes = new Map();
 
 		// Clock synchronization: offset = serverClock - clientClock.
 		this.clockOffset = 0;
@@ -55,6 +66,7 @@ class PingTracerSocket
 			this.connected = true;
 			this.reconnectDelay = 500;
 			this.clockSamples = [];
+			for (const channel of this.channels.keys()) this.send({ action: 'subscribe', channel });
 			this._emit('connected');
 			this._startClockSync();
 		};
@@ -122,6 +134,45 @@ class PingTracerSocket
 			return true;
 		}
 		return false;
+	}
+
+	/**
+	 * Subscribes to a channel's sessions; returns a function that ends the subscription.  The last subscription to a
+	 * channel ends a moment later (a pane that is re-created subscribes again at once), and then the channel's data is
+	 * dropped here too (a 'channelReset' to the local listeners), since the server sends everything again on the next
+	 * subscription.
+	 */
+	subscribe(channel)
+	{
+		const n = this.channels.get(channel) || 0;
+		this.channels.set(channel, n + 1);
+		const pending = this.pendingUnsubscribes.get(channel);
+		if (pending)
+		{
+			clearTimeout(pending);
+			this.pendingUnsubscribes.delete(channel);
+		}
+		else if (n === 0) this.send({ action: 'subscribe', channel });
+		let done = false;
+		return () =>
+		{
+			if (done) return;
+			done = true;
+			const left = (this.channels.get(channel) || 1) - 1;
+			if (left > 0)
+			{
+				this.channels.set(channel, left);
+				return;
+			}
+			this.channels.delete(channel);
+			this.pendingUnsubscribes.set(channel, setTimeout(() =>
+			{
+				this.pendingUnsubscribes.delete(channel);
+				if (this.channels.has(channel)) return;
+				this.send({ action: 'unsubscribe', channel });
+				this._emit('channelReset', { type: 'channelReset', channel });
+			}, UNSUBSCRIBE_DELAY_MS));
+		};
 	}
 
 	on(type, cb)

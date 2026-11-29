@@ -6,31 +6,37 @@ import dataStore from '@/library/DataStore';
 /** How long an error notice stays on screen. */
 const ERROR_TOAST_MS = 8000;
 
+const IDLE_STATUS = Object.freeze({ status: 'Idle', isRunning: false, starting: false, loading: false, sent: 0, lost: 0 });
+
 /**
- * Reactive control-plane state: connection, configurations, run status, logs, and light session metadata.
- * Ping data itself lives in the non-reactive DataStore.
+ * Reactive control-plane state shared by every pane: connection, configurations, the run status of each configuration,
+ * logs, and light session metadata per channel.  Ping data itself lives in the non-reactive DataStore.
  */
 export const usePingStore = defineStore('ping', () =>
 {
 	const connected = ref(false);
+	/** Every configuration, with all of its settings. */
 	const configurations = ref([]);
-	const selectedConfigGuid = ref(null);
-	const configDetails = ref(null);
-	const isRunning = ref(false);
-	/** True while the selected configuration's saved data is being read. */
-	const loading = ref(false);
-	const status = ref('Idle');
-	const sentCount = ref(0);
-	const lostCount = ref(0);
+	/** True once the configuration list has arrived (until then, a pane's configuration may simply not be known yet). */
+	const configurationsLoaded = ref(false);
+	/** The configuration the server suggests showing first (the last one started). */
+	const defaultGuid = ref(null);
+	/** guid -> { status, isRunning, starting, loading, sent, lost } */
+	const statuses = ref({});
 	const logMessages = shallowRef([]);
 	const errors = ref([]);
 	const settings = ref(null);
 	const history = ref(null);
-	const view = ref({ source: 'live', fileName: null });
-	/** Light, reactive copy of session metadata for the UI chrome (not used for rendering graphs). */
-	const sessions = ref([]);
+	/** channel -> light, reactive copies of its session metadata for the UI chrome (not used for rendering graphs). */
+	const sessionsByChannel = ref({});
+	/** channel -> message, for channels the server could not open. */
+	const channelErrors = ref({});
 
-	const selectedConfig = computed(() => configurations.value.find(c => c.guid === selectedConfigGuid.value) || null);
+	const runningCount = computed(() => Object.values(statuses.value).filter(s => s.isRunning).length);
+
+	/** Requests waiting for the server's configSaved: rid -> resolve(guid). */
+	const pendingSaves = new Map();
+	let nextRid = 1;
 
 	let wired = false;
 	function connect()
@@ -39,35 +45,58 @@ export const usePingStore = defineStore('ping', () =>
 		{
 			wired = true;
 			socket.on('connected', () => { connected.value = true; });
-			socket.on('disconnected', () => { connected.value = false; });
+			socket.on('disconnected', () =>
+			{
+				connected.value = false;
+				sessionsByChannel.value = {};
+				// The server sends every status again; one that restarted knows nothing of runs it has not resumed.
+				statuses.value = {};
+			});
 			socket.on('configurations', (m) =>
 			{
 				configurations.value = m.configurations;
-				selectedConfigGuid.value = m.selectedGuid || null;
+				defaultGuid.value = m.defaultGuid || null;
+				configurationsLoaded.value = true;
 			});
-			socket.on('configSelected', (m) => { selectedConfigGuid.value = m.guid; });
-			socket.on('configDetails', (m) => { configDetails.value = m.config; });
+			socket.on('configSaved', (m) =>
+			{
+				const resolve = m.rid && pendingSaves.get(m.rid);
+				if (resolve)
+				{
+					pendingSaves.delete(m.rid);
+					resolve(m.guid);
+				}
+			});
 			socket.on('configDeleted', (m) =>
 			{
-				if (configDetails.value && configDetails.value.guid === m.guid) configDetails.value = null;
+				const next = { ...statuses.value };
+				delete next[m.guid];
+				statuses.value = next;
 			});
 			socket.on('status', (m) =>
 			{
-				status.value = m.status;
-				isRunning.value = m.isRunning;
-				loading.value = !!m.loading;
-				sentCount.value = m.sent;
-				lostCount.value = m.lost;
+				statuses.value = {
+					...statuses.value,
+					[m.guid]: { status: m.status, isRunning: m.isRunning, starting: !!m.starting, loading: !!m.loading, sent: m.sent, lost: m.lost },
+				};
 			});
 			socket.on('settings', (m) => { settings.value = m; });
 			socket.on('history', (m) => { history.value = m; });
-			socket.on('view', (m) => { view.value = { source: m.source, fileName: m.fileName }; sessions.value = []; });
+			socket.on('channelReset', (m) =>
+			{
+				sessionsByChannel.value = { ...sessionsByChannel.value, [m.channel]: [] };
+			});
+			socket.on('channelError', (m) =>
+			{
+				channelErrors.value = { ...channelErrors.value, [m.channel]: m.message };
+			});
 			socket.on('session', (m) =>
 			{
-				const list = sessions.value.slice();
+				const ch = m.channel || '';
+				const list = (sessionsByChannel.value[ch] || []).slice();
 				const i = list.findIndex(s => s.id === m.id);
 				if (i >= 0) list[i] = m; else list.push(m);
-				sessions.value = list;
+				sessionsByChannel.value = { ...sessionsByChannel.value, [ch]: list };
 			});
 			socket.on('logHistory', (m) => { logMessages.value = m.messages.slice(); });
 			socket.on('log', (m) =>
@@ -76,40 +105,69 @@ export const usePingStore = defineStore('ping', () =>
 				arr.push(m.message);
 				logMessages.value = arr;
 			});
-			socket.on('error', (m) =>
-			{
-				const id = Date.now() + Math.random();
-				errors.value = [...errors.value.slice(-20), { id, message: m.message }];
-				// Error notices go away on their own (or when clicked); the event log keeps a record of problems.
-				setTimeout(() => dismissError(id), ERROR_TOAST_MS);
-			});
+			socket.on('error', (m) => showError(m.message));
 			// Make sure the data store is instantiated so it hears session messages.
 			void dataStore;
 		}
 		socket.connect();
 	}
 
-	function disconnect() { socket.disconnect(); }
-	function selectConfig(guid) { socket.send({ action: 'selectConfig', guid }); }
-	function start() { socket.send({ action: 'start' }); }
-	function stop()
+	function showError(message)
 	{
-		status.value = 'Stopping...';
-		socket.send({ action: 'stop' });
+		const id = Date.now() + Math.random();
+		errors.value = [...errors.value.slice(-20), { id, message }];
+		// Error notices go away on their own (or when clicked); the event log keeps a record of problems.
+		setTimeout(() => dismissError(id), ERROR_TOAST_MS);
 	}
-	function saveConfig(config) { socket.send({ action: 'saveConfig', config }); }
+
+	/** Subscribes to a channel's sessions; returns the function that ends the subscription. */
+	function subscribe(channel)
+	{
+		if (channelErrors.value[channel])
+		{
+			const next = { ...channelErrors.value };
+			delete next[channel];
+			channelErrors.value = next;
+		}
+		return socket.subscribe(channel);
+	}
+
+	function statusOf(guid) { return (guid && statuses.value[guid]) || IDLE_STATUS; }
+	function configOf(guid) { return configurations.value.find(c => c.guid === guid) || null; }
+	function sessionsOf(channel) { return sessionsByChannel.value[channel] || []; }
+
+	function disconnect() { socket.disconnect(); }
+	function start(guid) { socket.send({ action: 'start', guid }); }
+	function stop(guid)
+	{
+		if (statuses.value[guid]) statuses.value = { ...statuses.value, [guid]: { ...statuses.value[guid], status: 'Stopping...' } };
+		socket.send({ action: 'stop', guid });
+	}
+	/** Saves a configuration; resolves with its guid once the server has saved it (a new one gets its guid then). */
+	function saveConfig(config)
+	{
+		const rid = 'r' + nextRid++;
+		return new Promise((resolve) =>
+		{
+			pendingSaves.set(rid, resolve);
+			if (!socket.send({ action: 'saveConfig', config, rid }))
+			{
+				pendingSaves.delete(rid);
+				showError('Not connected to PingTracer; the configuration was not saved.');
+				resolve(null);
+			}
+		});
+	}
 	function deleteConfig(guid) { socket.send({ action: 'deleteConfig', guid }); }
-	function setPingRate(rate, pingsPerSecond) { socket.send({ action: 'setPingRate', rate, pingsPerSecond }); }
+	function setPingRate(guid, rate, pingsPerSecond) { socket.send({ action: 'setPingRate', guid, rate, pingsPerSecond }); }
 	function saveSettings(s) { socket.send({ action: 'saveSettings', settings: s }); }
 	function listHistory() { socket.send({ action: 'listHistory' }); }
-	function openHistory(fileName) { socket.send({ action: 'openHistory', fileName }); }
-	function closeHistory() { socket.send({ action: 'closeHistory' }); }
 	function dismissError(id) { errors.value = errors.value.filter(e => e.id !== id); }
 
 	return {
-		connected, configurations, selectedConfigGuid, configDetails, isRunning, loading, status, sentCount, lostCount,
-		logMessages, errors, settings, history, view, sessions, selectedConfig,
-		connect, disconnect, selectConfig, start, stop, saveConfig, deleteConfig, setPingRate, saveSettings,
-		listHistory, openHistory, closeHistory, dismissError,
+		connected, configurations, configurationsLoaded, defaultGuid, statuses, logMessages, errors, settings, history,
+		sessionsByChannel, channelErrors, runningCount,
+		connect, disconnect, subscribe, statusOf, configOf, sessionsOf, start, stop, saveConfig, deleteConfig, setPingRate,
+		saveSettings, listHistory, dismissError, showError,
 	};
 });

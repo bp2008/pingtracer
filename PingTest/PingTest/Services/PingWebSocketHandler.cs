@@ -17,80 +17,124 @@ using System.Threading.Tasks;
 namespace PingTracer.Services
 {
 	/// <summary>
-	/// Serves the web interface over a single WebSocket per browser tab.
+	/// Runs any number of configurations at once and serves the web interface over a single WebSocket per browser tab.
 	/// <para><b>Control plane</b> (JSON text frames): configurations, run control, status, logs, session metadata, addresses and route events.</para>
 	/// <para><b>Data plane</b> (binary frames, see <see cref="BinaryFrameType"/>): live ping results and responses to column queries.</para>
+	/// <para>
+	/// <b>Channels:</b> a browser tab may show several configurations (and saved sessions) at once, all over its one socket.
+	/// It subscribes to a channel for each: <c>cfg:{guid}</c> is a configuration's live and saved data, <c>file:{path}</c> a
+	/// saved session file.  Session metadata names its channel; session ids are unique in the process, so queries and live
+	/// batches need no channel.
+	/// </para>
 	/// <para>
 	/// Consistency: live results and query responses for a session are both queued while holding that session's
 	/// <see cref="MonitoringSession.DataLock"/>, and each client's queue is delivered in order.  A query response therefore
 	/// contains exactly the samples completed before every live item that follows it, so the browser can replace a cached
 	/// range with a query response and then apply subsequent live items without double counting or gaps.
 	/// </para>
+	/// <para>
+	/// Running configurations are recorded in <see cref="Settings.runningConfigurations"/> and started again when PingTracer
+	/// starts.  Only a stop requested from the web interface removes one; <see cref="Shutdown"/> leaves the list alone.
+	/// </para>
 	/// </summary>
 	public class PingWebSocketHandler
 	{
 		private const int MaxLogLines = 1000;
 		private const int MaxQueryColumns = 4096;
+		/// <summary>A configuration's saved data stays in memory this long after nothing uses it (no run, no subscriber).</summary>
+		private static readonly TimeSpan UnloadDelay = TimeSpan.FromMinutes(2);
+
+		public const string ConfigChannelPrefix = "cfg:";
+		public const string FileChannelPrefix = "file:";
 
 		private readonly Settings settings;
+		/// <summary>Guards changes to <see cref="settings"/> and saving it (several configurations start and stop independently).</summary>
+		private readonly object settingsLock = new object();
 		private readonly ConcurrentDictionary<string, ClientConnection> clients = new ConcurrentDictionary<string, ClientConnection>();
+		private readonly ConcurrentDictionary<string, ConfigRuntime> runtimes = new ConcurrentDictionary<string, ConfigRuntime>();
+		/// <summary>Guards <see cref="channels"/>, <see cref="feedsById"/> and every channel's feeds and subscribers.  Taken after a runtime's lock.</summary>
 		private readonly object hubLock = new object();
-		private readonly List<SessionFeed> feeds = new List<SessionFeed>();
+		private readonly Dictionary<string, Channel> channels = new Dictionary<string, Channel>();
+		private readonly Dictionary<int, SessionFeed> feedsById = new Dictionary<int, SessionFeed>();
 		private readonly List<string> logBuffer = new List<string>();
 		private readonly object logLock = new object();
 		private readonly Timer statusTimer;
 
-		private PingSession currentRun;
-		private string currentConfigGuid;
-		private string status = "Idle";
-
-		/// <summary>Guards <see cref="data"/>, <see cref="dataLoad"/>, <see cref="loadGeneration"/> and <see cref="starting"/>.  Taken before hubLock.</summary>
-		private readonly object dataLock = new object();
-		/// <summary>The selected configuration's graph data (kept across runs), or null while it loads.</summary>
-		private ConfigDataSet data;
-		private Task<ConfigDataSet> dataLoad;
-		private string dataLoadGuid;
-		private int loadGeneration;
-		private bool loading;
-		/// <summary>True from a Start request until the run has been created.</summary>
-		private bool starting;
-		/// <summary>Describes what the graphs show: "live" (current/last run) or "history" (a loaded file).</summary>
-		private string viewSource = "live";
-		private string viewFileName = null;
-
 		public PingWebSocketHandler(Settings settings)
 		{
 			this.settings = settings;
-			currentConfigGuid = settings.lastLoadedConfigurationGuid;
-			statusTimer = new Timer(_ => { if (currentRun?.IsRunning == true) BroadcastStatus(); }, null, 1000, 1000);
-			PingConfiguration cfg = LoadConfig(currentConfigGuid);
-			if (cfg != null)
-				BeginLoad(cfg);
+			settings.runningConfigurations ??= new List<string>();
+			statusTimer = new Timer(_ =>
+			{
+				foreach (ConfigRuntime rt in runtimes.Values)
+					if (rt.Run?.IsRunning == true)
+						BroadcastStatus(rt);
+			}, null, 1000, 1000);
+			ResumeRunningConfigurations();
 		}
 
-		private bool IsBusy => currentRun?.IsRunning == true || starting;
+		#region Configuration runtimes
 
-		#region Configuration data
+		/// <summary>The state of one configuration: its saved data, its run (if any) and its channel.</summary>
+		private sealed class ConfigRuntime
+		{
+			public readonly string Guid;
+			public readonly Channel Channel;
+			/// <summary>Guards the fields below.  Taken before hubLock.</summary>
+			public readonly object Lock = new object();
+			/// <summary>The configuration's graph data (kept across runs), or null while it loads or when unloaded.</summary>
+			public ConfigDataSet Data;
+			public Task<ConfigDataSet> DataLoad;
+			public int LoadGeneration;
+			public bool Loading;
+			/// <summary>True from a Start request until the run has been created.</summary>
+			public bool Starting;
+			public PingSession Run;
+			public string Status = "Idle";
+			public Timer UnloadTimer;
+
+			public ConfigRuntime(string guid, Channel channel)
+			{
+				Guid = guid;
+				Channel = channel;
+			}
+
+			public bool IsBusy => Run?.IsRunning == true || Starting;
+		}
+
+		private ConfigRuntime GetRuntime(string guid)
+		{
+			return runtimes.GetOrAdd(guid, g =>
+			{
+				// GetOrAdd may run this twice at once; both get the same channel.
+				string key = ConfigChannelPrefix + g;
+				lock (hubLock)
+				{
+					if (!channels.TryGetValue(key, out Channel ch))
+						ch = channels[key] = new Channel(key);
+					return new ConfigRuntime(g, ch);
+				}
+			});
+		}
 
 		/// <summary>
 		/// Starts loading a configuration's saved graph data in the background, replacing the data shown.  The returned task
 		/// completes with the loaded data (or an empty set if saving is disabled or loading failed).
 		/// </summary>
-		private Task<ConfigDataSet> BeginLoad(PingConfiguration cfg)
+		private Task<ConfigDataSet> BeginLoad(ConfigRuntime rt, PingConfiguration cfg)
 		{
 			string guid = cfg.guid;
 			List<(string, SessionMode)> keys = PingSession.GetSessionKeys(cfg);
 			long retentionMs = Math.Max(60, cfg.dataRetentionSeconds) * 1000L;
 			string displayName = cfg.displayName;
-			int gen;
-			lock (dataLock)
+			Task<ConfigDataSet> load;
+			lock (rt.Lock)
 			{
-				gen = ++loadGeneration;
-				data = null;
-				loading = true;
-				if (viewSource == "live")
-					ClearView("live", null);
-				dataLoad = Task.Run(() =>
+				int gen = ++rt.LoadGeneration;
+				rt.Data = null;
+				rt.Loading = true;
+				ResetChannel(rt.Channel);
+				load = rt.DataLoad = Task.Run(() =>
 				{
 					ConfigDataSet d;
 					System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
@@ -106,15 +150,14 @@ namespace PingTracer.Services
 						Logger.Debug(ex, "ConfigDataSet.Load");
 						d = new ConfigDataSet(settings.DataRoot, guid);
 					}
-					lock (dataLock)
+					lock (rt.Lock)
 					{
-						if (gen != loadGeneration)
+						if (gen != rt.LoadGeneration)
 							return d;
-						data = d;
-						loading = false;
-						if (viewSource == "live")
-							foreach (MonitoringSession s in d.Sessions)
-								AddToView(s);
+						rt.Data = d;
+						rt.Loading = false;
+						foreach (MonitoringSession s in d.Sessions)
+							AddToChannel(rt.Channel, s);
 					}
 					IReadOnlyList<MonitoringSession> loaded = d.Sessions;
 					if (loaded.Count > 0)
@@ -125,24 +168,95 @@ namespace PingTracer.Services
 								records += h.Count;
 						OnLog("Loaded the saved data for " + displayName + " (" + records.ToString("N0") + " pings) in " + sw.ElapsedMilliseconds + " ms.");
 					}
-					BroadcastStatus();
+					BroadcastStatus(rt);
+					MaybeScheduleUnload(rt);
 					return d;
 				});
-				dataLoadGuid = guid;
 			}
-			BroadcastStatus();
-			return dataLoad;
+			BroadcastStatus(rt);
+			return load;
 		}
 
 		/// <summary>The data of a configuration: the data being loaded or already loaded for it, or a new load.</summary>
-		private Task<ConfigDataSet> GetData(PingConfiguration cfg)
+		private Task<ConfigDataSet> GetData(ConfigRuntime rt, PingConfiguration cfg)
 		{
-			lock (dataLock)
+			lock (rt.Lock)
 			{
-				if (dataLoad != null && dataLoadGuid == cfg.guid)
-					return dataLoad;
+				rt.UnloadTimer?.Dispose();
+				rt.UnloadTimer = null;
+				if (rt.DataLoad != null)
+					return rt.DataLoad;
 			}
-			return BeginLoad(cfg);
+			return BeginLoad(rt, cfg);
+		}
+
+		/// <summary>Frees a configuration's saved data some time after nothing uses it any more.</summary>
+		private void MaybeScheduleUnload(ConfigRuntime rt)
+		{
+			lock (rt.Lock)
+			{
+				if (!IsUnused(rt) || rt.UnloadTimer != null)
+					return;
+				rt.UnloadTimer = new Timer(_ =>
+				{
+					lock (rt.Lock)
+					{
+						rt.UnloadTimer?.Dispose();
+						rt.UnloadTimer = null;
+						if (!IsUnused(rt))
+							return;
+						rt.LoadGeneration++;
+						rt.Data = null;
+						rt.DataLoad = null;
+						rt.Loading = false;
+						ResetChannel(rt.Channel);
+					}
+				}, null, UnloadDelay, Timeout.InfiniteTimeSpan);
+			}
+		}
+
+		/// <summary>Whether a configuration's data is loaded (or loading) but not needed.  Call while holding the runtime's lock.</summary>
+		private bool IsUnused(ConfigRuntime rt)
+		{
+			if (rt.IsBusy || rt.DataLoad == null || rt.Loading)
+				return false;
+			lock (hubLock)
+				return rt.Channel.Subscribers.Count == 0;
+		}
+
+		/// <summary>Starts the configurations that were running when PingTracer last closed.</summary>
+		private void ResumeRunningConfigurations()
+		{
+			List<string> guids;
+			lock (settingsLock)
+				guids = settings.runningConfigurations.Distinct().ToList();
+			foreach (string guid in guids)
+			{
+				PingConfiguration cfg = LoadConfig(guid);
+				if (cfg == null)
+				{
+					SetRemembered(guid, false);
+					continue;
+				}
+				OnLog("Resuming " + cfg.displayName + ", which was running when PingTracer closed.");
+				HandleStart(guid);
+			}
+		}
+
+		/// <summary>Adds or removes a configuration from the list of those started again when PingTracer starts.</summary>
+		private void SetRemembered(string guid, bool running)
+		{
+			lock (settingsLock)
+			{
+				List<string> list = settings.runningConfigurations;
+				bool changed = running ? !list.Contains(guid) : list.RemoveAll(g => g == guid) > 0;
+				if (running && changed)
+					list.Add(guid);
+				if (running)
+					settings.lastLoadedConfigurationGuid = guid;
+				if (changed || running)
+					settings.Save();
+			}
 		}
 
 		#endregion
@@ -181,36 +295,40 @@ namespace PingTracer.Services
 			{
 				clients.TryRemove(clientId, out _);
 				client?.Close();
-				lock (hubLock)
+				if (client != null)
 				{
-					foreach (SessionFeed f in feeds)
-						f.Unsubscribe(client);
+					List<string> subscribed;
+					lock (hubLock)
+						subscribed = channels.Values.Where(c => c.Subscribers.Contains(client)).Select(c => c.Key).ToList();
+					foreach (string key in subscribed)
+						Unsubscribe(client, key);
 				}
 			}
 		}
 
 		private void SendInitialState(ClientConnection client)
 		{
-			client.EnqueueJson(Json(new { type = "hello", serverTime = ServerClock.NowUnixMs, version = 3 }));
+			client.EnqueueJson(Json(new { type = "hello", serverTime = ServerClock.NowUnixMs, version = 4 }));
 			client.EnqueueJson(BuildConfigurationsJson());
-			client.EnqueueJson(BuildStatusJson());
+			foreach (ConfigRuntime rt in runtimes.Values)
+				client.EnqueueJson(BuildStatusJson(rt));
 			client.EnqueueJson(BuildSettingsJson());
-			PingConfiguration cfg = LoadConfig(currentConfigGuid);
-			if (cfg != null)
-				client.EnqueueJson(BuildConfigDetailsJson(cfg));
 			lock (logLock)
 				client.EnqueueJson(Json(new { type = "logHistory", messages = logBuffer.ToArray() }));
-			lock (hubLock)
-			{
-				client.EnqueueJson(BuildViewJson());
-				foreach (SessionFeed f in feeds)
-					f.Subscribe(client);
-			}
 		}
 
 		#endregion
 
-		#region Session feeds
+		#region Channels and session feeds
+
+		/// <summary>A set of sessions shown together (a configuration's, or a saved file's) and the clients subscribed to it.  Guarded by hubLock.</summary>
+		private sealed class Channel
+		{
+			public readonly string Key;
+			public readonly List<SessionFeed> Feeds = new List<SessionFeed>();
+			public readonly HashSet<ClientConnection> Subscribers = new HashSet<ClientConnection>();
+			public Channel(string key) { Key = key; }
+		}
 
 		/// <summary>
 		/// Connects a <see cref="MonitoringSession"/> to the web clients.  Session events are forwarded to subscribed clients
@@ -219,12 +337,14 @@ namespace PingTracer.Services
 		private sealed class SessionFeed
 		{
 			public readonly MonitoringSession Session;
+			public readonly string ChannelKey;
 			private readonly HashSet<ClientConnection> subscribers = new HashSet<ClientConnection>();
 			private ClientConnection[] subscriberArray = Array.Empty<ClientConnection>();
 
-			public SessionFeed(MonitoringSession session)
+			public SessionFeed(MonitoringSession session, string channelKey)
 			{
 				Session = session;
+				ChannelKey = channelKey;
 				lock (session.DataLock)
 				{
 					session.SampleCompleted += OnSample;
@@ -259,7 +379,7 @@ namespace PingTracer.Services
 					if (!subscribers.Add(client))
 						return;
 					subscriberArray = subscribers.ToArray();
-					client.EnqueueJson(BuildSessionJson(Session));
+					client.EnqueueJson(BuildSessionJson(Session, ChannelKey));
 					client.EnqueueJson(Json(new
 					{
 						type = "addresses",
@@ -279,8 +399,6 @@ namespace PingTracer.Services
 						subscriberArray = subscribers.ToArray();
 				}
 			}
-
-			public ClientConnection[] Subscribers => subscriberArray;
 
 			private void OnSample(MonitoringSession s, int ttl, PingSample r)
 			{
@@ -313,7 +431,7 @@ namespace PingTracer.Services
 
 			private void OnStateChanged(MonitoringSession s)
 			{
-				SendAll(BuildSessionJson(s));
+				SendAll(BuildSessionJson(s, ChannelKey));
 			}
 
 			private void SendAll(string json)
@@ -323,11 +441,12 @@ namespace PingTracer.Services
 			}
 		}
 
-		private static string BuildSessionJson(MonitoringSession s)
+		private static string BuildSessionJson(MonitoringSession s, string channelKey)
 		{
 			return Json(new
 			{
 				type = "session",
+				channel = channelKey,
 				id = s.Id,
 				target = s.TargetAddress.ToString(),
 				// Every address the session has pinged as its destination (its host name may have resolved differently over time).
@@ -364,31 +483,38 @@ namespace PingTracer.Services
 			});
 		}
 
-		/// <summary>Removes all sessions from the view (clients are told to clear their data).</summary>
-		private void ClearView(string source, string fileName)
+		/// <summary>Removes all sessions from a channel (its subscribers are told to drop them).</summary>
+		private void ResetChannel(Channel ch)
 		{
 			lock (hubLock)
 			{
-				foreach (SessionFeed f in feeds)
+				foreach (SessionFeed f in ch.Feeds)
+				{
 					f.Detach();
-				feeds.Clear();
-				viewSource = source;
-				viewFileName = fileName;
-				string json = BuildViewJson();
-				foreach (ClientConnection c in clients.Values)
-					c.EnqueueJson(json);
+					feedsById.Remove(f.Session.Id);
+				}
+				bool hadFeeds = ch.Feeds.Count > 0;
+				ch.Feeds.Clear();
+				if (hadFeeds)
+				{
+					string json = Json(new { type = "channelReset", channel = ch.Key });
+					foreach (ClientConnection c in ch.Subscribers)
+						c.EnqueueJson(json);
+				}
 			}
 		}
 
-		private string BuildViewJson() => Json(new { type = "view", source = viewSource, fileName = viewFileName });
-
-		private void AddToView(MonitoringSession session)
+		/// <summary>Adds a session to a channel (unless it is there already) and sends it to the channel's subscribers.</summary>
+		private void AddToChannel(Channel ch, MonitoringSession session)
 		{
 			lock (hubLock)
 			{
-				SessionFeed feed = new SessionFeed(session);
-				feeds.Add(feed);
-				foreach (ClientConnection c in clients.Values)
+				if (feedsById.ContainsKey(session.Id))
+					return;
+				SessionFeed feed = new SessionFeed(session, ch.Key);
+				ch.Feeds.Add(feed);
+				feedsById[session.Id] = feed;
+				foreach (ClientConnection c in ch.Subscribers)
 					feed.Subscribe(c);
 			}
 		}
@@ -396,7 +522,116 @@ namespace PingTracer.Services
 		private SessionFeed FindFeed(int sessionId)
 		{
 			lock (hubLock)
-				return feeds.FirstOrDefault(f => f.Session.Id == sessionId);
+				return feedsById.TryGetValue(sessionId, out SessionFeed f) ? f : null;
+		}
+
+		/// <summary>The sessions currently in a configuration's channel.</summary>
+		private List<MonitoringSession> ChannelSessions(ConfigRuntime rt)
+		{
+			lock (hubLock)
+				return rt.Channel.Feeds.Select(f => f.Session).ToList();
+		}
+
+		private void Subscribe(ClientConnection client, string key)
+		{
+			if (string.IsNullOrEmpty(key))
+				return;
+			if (key.StartsWith(ConfigChannelPrefix, StringComparison.Ordinal))
+			{
+				string guid = key.Substring(ConfigChannelPrefix.Length);
+				PingConfiguration cfg = LoadConfig(guid);
+				if (cfg == null)
+				{
+					client.EnqueueJson(Json(new { type = "channelError", channel = key, message = "Configuration not found." }));
+					return;
+				}
+				ConfigRuntime rt = GetRuntime(guid);
+				lock (hubLock)
+				{
+					if (rt.Channel.Subscribers.Add(client))
+						foreach (SessionFeed f in rt.Channel.Feeds)
+							f.Subscribe(client);
+				}
+				client.EnqueueJson(BuildStatusJson(rt));
+				GetData(rt, cfg);
+			}
+			else if (key.StartsWith(FileChannelPrefix, StringComparison.Ordinal))
+			{
+				string fileName = key.Substring(FileChannelPrefix.Length);
+				string path = ResolveHistoryPath(fileName);
+				if (path == null)
+				{
+					client.EnqueueJson(Json(new { type = "channelError", channel = key, message = "Invalid file name." }));
+					return;
+				}
+				Channel ch;
+				bool created = false;
+				lock (hubLock)
+				{
+					if (!channels.TryGetValue(key, out ch))
+					{
+						ch = channels[key] = new Channel(key);
+						created = true;
+					}
+					if (ch.Subscribers.Add(client))
+						foreach (SessionFeed f in ch.Feeds)
+							f.Subscribe(client);
+				}
+				if (created)
+					Task.Run(() => LoadFileChannel(ch, path, fileName));
+			}
+		}
+
+		private void LoadFileChannel(Channel ch, string path, string fileName)
+		{
+			try
+			{
+				PingDataReader.Result result = PingDataReader.Load(path);
+				lock (hubLock)
+				{
+					// Everyone may have left while it loaded.
+					if (!channels.TryGetValue(ch.Key, out Channel current) || current != ch)
+						return;
+					AddToChannel(ch, result.Session);
+				}
+				OnLog("Opened saved session " + fileName + (result.Truncated ? " (the file ends with an incomplete block, which was ignored)" : ""));
+			}
+			catch (Exception ex)
+			{
+				string json = Json(new { type = "channelError", channel = ch.Key, message = "Unable to open " + fileName + ": " + ex.Message });
+				lock (hubLock)
+				{
+					foreach (ClientConnection c in ch.Subscribers)
+						c.EnqueueJson(json);
+					if (channels.TryGetValue(ch.Key, out Channel current) && current == ch)
+						channels.Remove(ch.Key);
+				}
+			}
+		}
+
+		private void Unsubscribe(ClientConnection client, string key)
+		{
+			if (string.IsNullOrEmpty(key))
+				return;
+			lock (hubLock)
+			{
+				if (!channels.TryGetValue(key, out Channel ch) || !ch.Subscribers.Remove(client))
+					return;
+				foreach (SessionFeed f in ch.Feeds)
+					f.Unsubscribe(client);
+				if (key.StartsWith(FileChannelPrefix, StringComparison.Ordinal) && ch.Subscribers.Count == 0)
+				{
+					foreach (SessionFeed f in ch.Feeds)
+					{
+						f.Detach();
+						feedsById.Remove(f.Session.Id);
+					}
+					ch.Feeds.Clear();
+					channels.Remove(key);
+				}
+			}
+			if (key.StartsWith(ConfigChannelPrefix, StringComparison.Ordinal) && runtimes.TryGetValue(key.Substring(ConfigChannelPrefix.Length), out ConfigRuntime rt))
+				MaybeScheduleUnload(rt);
 		}
 
 		#endregion
@@ -417,38 +652,39 @@ namespace PingTracer.Services
 					case "query":
 						HandleQuery(client, msg);
 						break;
-					case "selectConfig":
-						HandleSelectConfig(msg.Value<string>("guid"));
+					case "subscribe":
+						Subscribe(client, msg.Value<string>("channel"));
+						break;
+					case "unsubscribe":
+						Unsubscribe(client, msg.Value<string>("channel"));
 						break;
 					case "start":
-						HandleStart();
+						HandleStart(msg.Value<string>("guid"));
 						break;
 					case "stop":
-						HandleStop();
+						HandleStop(msg.Value<string>("guid"));
 						break;
 					case "getConfigurations":
 						client.EnqueueJson(BuildConfigurationsJson());
 						break;
 					case "saveConfig":
-						HandleSaveConfig(msg["config"]);
+						HandleSaveConfig(client, msg["config"], msg.Value<string>("rid"));
 						break;
 					case "deleteConfig":
 						HandleDeleteConfig(msg.Value<string>("guid"));
 						break;
 					case "setPingRate":
-						currentRun?.SetPingDelay(msg.Value<int>("rate"), msg.Value<bool>("pingsPerSecond"));
+						{
+							string guid = msg.Value<string>("guid");
+							if (guid != null && runtimes.TryGetValue(guid, out ConfigRuntime rt))
+								rt.Run?.SetPingDelay(msg.Value<int>("rate"), msg.Value<bool>("pingsPerSecond"));
+						}
 						break;
 					case "saveSettings":
 						HandleSaveSettings(msg["settings"]);
 						break;
 					case "listHistory":
 						client.EnqueueJson(BuildHistoryJson());
-						break;
-					case "openHistory":
-						HandleOpenHistory(msg.Value<string>("fileName"));
-						break;
-					case "closeHistory":
-						HandleCloseHistory();
 						break;
 				}
 			}
@@ -512,64 +748,47 @@ namespace PingTracer.Services
 			return w.ToArray();
 		}
 
-		private void HandleSelectConfig(string guid)
+		private void HandleStart(string guid)
 		{
-			if (IsBusy)
-			{
-				BroadcastError("Stop the current session before choosing a different configuration.");
-				return;
-			}
 			PingConfiguration cfg = LoadConfig(guid);
 			if (cfg == null)
 			{
-				BroadcastError("Configuration not found.");
+				BroadcastError(string.IsNullOrEmpty(guid) ? "No configuration selected." : "Configuration not found.");
 				return;
 			}
-			currentConfigGuid = guid;
-			settings.lastLoadedConfigurationGuid = guid;
-			settings.Save();
-			Broadcast(Json(new { type = "configSelected", guid }));
-			Broadcast(BuildConfigDetailsJson(cfg));
-			BeginLoad(cfg);
-		}
-
-		private void HandleStart()
-		{
-			PingConfiguration cfg;
-			lock (dataLock)
+			ConfigRuntime rt = GetRuntime(guid);
+			lock (rt.Lock)
 			{
-				if (IsBusy)
+				if (rt.IsBusy)
 					return;
-				cfg = LoadConfig(currentConfigGuid);
-				if (cfg == null)
-				{
-					BroadcastError(currentConfigGuid == null ? "No configuration selected." : "Configuration not found.");
-					return;
-				}
-				starting = true;
+				rt.Starting = true;
+				rt.UnloadTimer?.Dispose();
+				rt.UnloadTimer = null;
 			}
+			BroadcastStatus(rt);
 			Task.Run(async () =>
 			{
 				try
 				{
-					await StartAsync(cfg).ConfigureAwait(false);
+					await StartAsync(rt, cfg).ConfigureAwait(false);
 				}
 				catch (Exception ex)
 				{
-					OnLog("Failed to start: " + ex.Message);
+					OnLog(cfg.displayName + ": failed to start: " + ex.Message);
 					Logger.Debug(ex, "PingSession.Start");
 				}
 				finally
 				{
-					lock (dataLock) starting = false;
-					BroadcastStatus();
+					lock (rt.Lock) rt.Starting = false;
+					BroadcastStatus(rt);
+					MaybeScheduleUnload(rt);
 				}
 			});
 		}
 
-		private async Task StartAsync(PingConfiguration cfg)
+		private async Task StartAsync(ConfigRuntime rt, PingConfiguration cfg)
 		{
-			ConfigDataSet d = await GetData(cfg).ConfigureAwait(false);
+			ConfigDataSet d = await GetData(rt, cfg).ConfigureAwait(false);
 			ConfigDataSet.RunLock runLock;
 			try
 			{
@@ -590,7 +809,7 @@ namespace PingTracer.Services
 				if (settings.saveSessionData && d.IsStale())
 				{
 					OnLog("Reloading the saved data for " + cfg.displayName + ": another PingTracer instance has run it since it was loaded.");
-					d = await BeginLoad(cfg).ConfigureAwait(false);
+					d = await BeginLoad(rt, cfg).ConfigureAwait(false);
 				}
 			}
 			catch
@@ -598,42 +817,43 @@ namespace PingTracer.Services
 				runLock.Dispose();
 				throw;
 			}
+			string name = cfg.displayName;
 			PingSession run = new PingSession(cfg, settings, d, runLock);
-			lock (dataLock)
+			lock (rt.Lock)
 			{
-				currentRun = run;
-				if (viewSource != "live")
-				{
-					ClearView("live", null);
-					foreach (MonitoringSession s in d.Sessions)
-						AddToView(s);
-				}
+				rt.Run = run;
+				// The sessions being continued must be on the channel (they are, unless the data was replaced meanwhile).
+				foreach (MonitoringSession s in d.Sessions)
+					AddToChannel(rt.Channel, s);
 			}
-			run.SessionCreated += AddToView;
-			run.Log += OnLog;
+			run.SessionCreated += s => AddToChannel(rt.Channel, s);
+			run.Log += m => OnLog(name + ": " + m);
 			run.StatusChanged += s =>
 			{
-				status = s;
-				BroadcastStatus();
+				rt.Status = s;
+				BroadcastStatus(rt);
 			};
 			run.Stopped += () =>
 			{
-				BroadcastStatus();
+				BroadcastStatus(rt);
 				// Re-send session metadata so clients learn each session's end time.
-				foreach (SessionFeed f in SnapshotFeeds())
-					f.Session.SetRunning(false);
+				foreach (MonitoringSession s in ChannelSessions(rt))
+					s.SetRunning(false);
+				MaybeScheduleUnload(rt);
 			};
+			SetRemembered(cfg.guid, true);
 			run.Start();
 		}
 
-		private List<SessionFeed> SnapshotFeeds()
+		private void HandleStop(string guid)
 		{
-			lock (hubLock) return new List<SessionFeed>(feeds);
-		}
-
-		private void HandleStop()
-		{
-			PingSession run = currentRun;
+			if (string.IsNullOrEmpty(guid))
+				return;
+			// Asked for by the user: do not start it again when PingTracer next starts.
+			SetRemembered(guid, false);
+			if (!runtimes.TryGetValue(guid, out ConfigRuntime rt))
+				return;
+			PingSession run = rt.Run;
 			if (run == null || !run.IsRunning)
 				return;
 			Task.Run(async () =>
@@ -643,17 +863,24 @@ namespace PingTracer.Services
 			});
 		}
 
-		/// <summary>Stops any active run. Called when the application exits.</summary>
+		/// <summary>
+		/// Stops every run.  Called when the application exits.  The list of running configurations is left as it is, so they
+		/// start again next time.
+		/// </summary>
 		public void Shutdown()
 		{
-			PingSession run = currentRun;
-			if (run != null && run.IsRunning)
+			statusTimer.Dispose();
+			List<Task> stopping = new List<Task>();
+			foreach (ConfigRuntime rt in runtimes.Values)
 			{
-				try { run.StopAsync().Wait(TimeSpan.FromSeconds(10)); } catch { }
+				PingSession run = rt.Run;
+				if (run != null && run.IsRunning)
+					stopping.Add(Task.Run(run.StopAsync));
 			}
+			try { Task.WaitAll(stopping.ToArray(), TimeSpan.FromSeconds(10)); } catch { }
 		}
 
-		private void HandleSaveConfig(JToken t)
+		private void HandleSaveConfig(ClientConnection client, JToken t, string requestId)
 		{
 			if (t == null)
 			{
@@ -662,8 +889,7 @@ namespace PingTracer.Services
 			}
 			string guid = t.Value<string>("guid");
 			PingConfiguration cfg = string.IsNullOrEmpty(guid) ? null : LoadConfig(guid);
-			bool isNew = cfg == null;
-			// What decides which saved data is shown; when it changes, the selected configuration's data is reloaded.
+			// What decides which saved data is shown; when it changes, the configuration's data is reloaded.
 			string dataIdentity = cfg == null ? null : DataIdentity(cfg);
 			if (cfg == null)
 			{
@@ -720,14 +946,17 @@ namespace PingTracer.Services
 
 			PingConfigurations.SaveSingleConfiguration(cfg);
 			Broadcast(BuildConfigurationsJson());
-			if (cfg.guid == currentConfigGuid)
-				Broadcast(BuildConfigDetailsJson(cfg));
-			Broadcast(Json(new { type = "configSaved", guid = cfg.guid }));
-			// A newly created configuration becomes the selected one (unless a session is running), so Start runs it.
-			if (currentConfigGuid == null || (isNew && !IsBusy))
-				HandleSelectConfig(cfg.guid);
-			else if (!isNew && cfg.guid == currentConfigGuid && !IsBusy && dataIdentity != DataIdentity(cfg))
-				BeginLoad(cfg);
+			// Only the client that saved it: a pane there may be waiting to show a new configuration.
+			client.EnqueueJson(Json(new { type = "configSaved", guid = cfg.guid, rid = requestId }));
+			// The saved data shown depends on the hosts and retention; reload it if they changed (and it is loaded, and not running).
+			if (dataIdentity != null && dataIdentity != DataIdentity(cfg) && runtimes.TryGetValue(cfg.guid, out ConfigRuntime rt))
+			{
+				bool reload;
+				lock (rt.Lock)
+					reload = !rt.IsBusy && rt.DataLoad != null;
+				if (reload)
+					BeginLoad(rt, cfg);
+			}
 		}
 
 		public const long MinRetentionSeconds = 600;
@@ -759,9 +988,10 @@ namespace PingTracer.Services
 				BroadcastError("Invalid configuration id.");
 				return;
 			}
-			if (IsBusy && currentConfigGuid == guid)
+			runtimes.TryGetValue(guid, out ConfigRuntime rt);
+			if (rt != null && rt.IsBusy)
 			{
-				BroadcastError("Cannot delete the configuration that is currently running.");
+				BroadcastError("Stop the configuration before deleting it.");
 				return;
 			}
 			try
@@ -777,25 +1007,27 @@ namespace PingTracer.Services
 				BroadcastError("Unable to delete the configuration's saved data: " + ex.Message);
 				return;
 			}
-			if (currentConfigGuid == guid)
+			if (rt != null)
 			{
-				lock (dataLock)
+				lock (rt.Lock)
 				{
-					loadGeneration++;
-					data = null;
-					dataLoad = null;
-					dataLoadGuid = null;
-					loading = false;
-					if (viewSource == "live")
-						ClearView("live", null);
+					rt.LoadGeneration++;
+					rt.Data = null;
+					rt.DataLoad = null;
+					rt.Loading = false;
+					rt.UnloadTimer?.Dispose();
+					rt.UnloadTimer = null;
+					ResetChannel(rt.Channel);
 				}
+				runtimes.TryRemove(guid, out _);
+				lock (hubLock)
+					channels.Remove(rt.Channel.Key);
 			}
+			SetRemembered(guid, false);
 			PingConfigurations all = new PingConfigurations();
 			all.Load();
 			all.configurations.RemoveAll(c => c.guid == guid);
 			all.Save();
-			if (currentConfigGuid == guid)
-				currentConfigGuid = null;
 			Broadcast(BuildConfigurationsJson());
 			Broadcast(Json(new { type = "configDeleted", guid }));
 		}
@@ -803,11 +1035,14 @@ namespace PingTracer.Services
 		private void HandleSaveSettings(JToken t)
 		{
 			if (t == null) return;
-			settings.pingTimeoutMs = Math.Clamp(IntOrNull(t, "pingTimeoutMs") ?? settings.pingTimeoutMs, 200, 30000);
-			settings.maxHopsDefault = Math.Clamp(IntOrNull(t, "maxHops") ?? settings.maxHopsDefault, 1, 255);
-			settings.pingPayloadSizeBytes = Math.Clamp(IntOrNull(t, "payloadBytes") ?? settings.pingPayloadSizeBytes, 0, 65500);
-			settings.saveSessionData = t.Value<bool?>("saveSessionData") ?? settings.saveSessionData;
-			settings.Save();
+			lock (settingsLock)
+			{
+				settings.pingTimeoutMs = Math.Clamp(IntOrNull(t, "pingTimeoutMs") ?? settings.pingTimeoutMs, 200, 30000);
+				settings.maxHopsDefault = Math.Clamp(IntOrNull(t, "maxHops") ?? settings.maxHopsDefault, 1, 255);
+				settings.pingPayloadSizeBytes = Math.Clamp(IntOrNull(t, "payloadBytes") ?? settings.pingPayloadSizeBytes, 0, 65500);
+				settings.saveSessionData = t.Value<bool?>("saveSessionData") ?? settings.saveSessionData;
+				settings.Save();
+			}
 			Broadcast(BuildSettingsJson());
 		}
 
@@ -834,35 +1069,6 @@ namespace PingTracer.Services
 			});
 		}
 
-		private void HandleOpenHistory(string fileName)
-		{
-			if (IsBusy)
-			{
-				BroadcastError("Stop the current session before opening a saved one.");
-				return;
-			}
-			string path = ResolveHistoryPath(fileName);
-			if (path == null)
-			{
-				BroadcastError("Invalid file name.");
-				return;
-			}
-			Task.Run(() =>
-			{
-				try
-				{
-					PingDataReader.Result result = PingDataReader.Load(path);
-					ClearView("history", fileName);
-					AddToView(result.Session);
-					OnLog("Opened saved session " + fileName + (result.Truncated ? " (the file ends with an incomplete block, which was ignored)" : ""));
-				}
-				catch (Exception ex)
-				{
-					BroadcastError("Unable to open " + fileName + ": " + ex.Message);
-				}
-			});
-		}
-
 		/// <summary>Resolves a history file name (a path relative to the data directory) to a full path inside it, or null.</summary>
 		private string ResolveHistoryPath(string fileName)
 		{
@@ -874,19 +1080,6 @@ namespace PingTracer.Services
 			string root = Path.GetFullPath(DataDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
 			string full = Path.GetFullPath(Path.Combine(root, fileName));
 			return full.StartsWith(root, StringComparison.OrdinalIgnoreCase) ? full : null;
-		}
-
-		private void HandleCloseHistory()
-		{
-			lock (dataLock)
-			{
-				if (viewSource != "history")
-					return;
-				ClearView("live", null);
-				if (data != null)
-					foreach (MonitoringSession s in data.Sessions)
-						AddToView(s);
-			}
 		}
 
 		#endregion
@@ -905,6 +1098,7 @@ namespace PingTracer.Services
 			return all.configurations.FirstOrDefault(c => c.guid == guid);
 		}
 
+		/// <summary>Every configuration, with all of its settings.</summary>
 		private string BuildConfigurationsJson()
 		{
 			PingConfigurations all = new PingConfigurations();
@@ -912,60 +1106,56 @@ namespace PingTracer.Services
 			return Json(new
 			{
 				type = "configurations",
-				configurations = all.configurations.Select(c => new
-				{
-					guid = c.guid,
-					displayName = c.displayName,
-					hosts = c.hosts?.Select(h => h.hostname).ToList() ?? new List<string>(),
-				}).ToList(),
-				selectedGuid = currentConfigGuid,
+				configurations = all.configurations.Select(ConfigJson).ToList(),
+				// The configuration a browser with no saved layout shows first.
+				defaultGuid = settings.lastLoadedConfigurationGuid,
 			});
 		}
 
-		private static string BuildConfigDetailsJson(PingConfiguration cfg)
+		private static object ConfigJson(PingConfiguration cfg)
 		{
-			return Json(new
+			return new
 			{
-				type = "configDetails",
-				config = new
-				{
-					guid = cfg.guid,
-					displayName = cfg.displayName,
-					hosts = cfg.hosts?.Select(h => h.hostname).ToList() ?? new List<string>(),
-					rate = cfg.rate,
-					pingsPerSecond = cfg.pingsPerSecond,
-					doTraceRoute = cfg.doTraceRoute,
-					reverseDnsLookup = cfg.reverseDnsLookup,
-					preferIPv4 = cfg.preferIPv4,
-					monitorUnresponsiveHops = cfg.monitorUnresponsiveHops,
-					drawServerNames = cfg.drawServerNames,
-					drawLastPing = cfg.drawLastPing,
-					drawAverage = cfg.drawAverage,
-					drawJitter = cfg.drawJitter,
-					drawMinMax = cfg.drawMinMax,
-					drawPacketLoss = cfg.drawPacketLoss,
-					drawLimitText = cfg.drawLimitText,
-					badThreshold = cfg.badThreshold,
-					worseThreshold = cfg.worseThreshold,
-					upperLimit = cfg.upperLimit,
-					lowerLimit = cfg.lowerLimit,
-					scalingMethodID = cfg.ScalingMethodID,
-					logFailures = cfg.logFailures,
-					logSuccesses = cfg.logSuccesses,
-					dataRetentionSeconds = cfg.dataRetentionSeconds,
-				},
-			});
+				guid = cfg.guid,
+				displayName = cfg.displayName,
+				hosts = cfg.hosts?.Select(h => h.hostname).ToList() ?? new List<string>(),
+				rate = cfg.rate,
+				pingsPerSecond = cfg.pingsPerSecond,
+				doTraceRoute = cfg.doTraceRoute,
+				reverseDnsLookup = cfg.reverseDnsLookup,
+				preferIPv4 = cfg.preferIPv4,
+				monitorUnresponsiveHops = cfg.monitorUnresponsiveHops,
+				drawServerNames = cfg.drawServerNames,
+				drawLastPing = cfg.drawLastPing,
+				drawAverage = cfg.drawAverage,
+				drawJitter = cfg.drawJitter,
+				drawMinMax = cfg.drawMinMax,
+				drawPacketLoss = cfg.drawPacketLoss,
+				drawLimitText = cfg.drawLimitText,
+				badThreshold = cfg.badThreshold,
+				worseThreshold = cfg.worseThreshold,
+				upperLimit = cfg.upperLimit,
+				lowerLimit = cfg.lowerLimit,
+				scalingMethodID = cfg.ScalingMethodID,
+				logFailures = cfg.logFailures,
+				logSuccesses = cfg.logSuccesses,
+				dataRetentionSeconds = cfg.dataRetentionSeconds,
+			};
 		}
 
-		private string BuildStatusJson()
+		private static string BuildStatusJson(ConfigRuntime rt)
 		{
-			PingSession run = currentRun;
+			PingSession run = rt.Run;
+			bool running = run?.IsRunning ?? false;
+			string status = rt.Starting && !running ? "Starting…" : rt.Loading && !running ? "Loading saved data…" : rt.Status;
 			return Json(new
 			{
 				type = "status",
-				status = loading && !(run?.IsRunning ?? false) ? "Loading saved data…" : status,
-				isRunning = run?.IsRunning ?? false,
-				loading,
+				guid = rt.Guid,
+				status,
+				isRunning = running,
+				starting = rt.Starting,
+				loading = rt.Loading,
 				sent = run?.SentCount ?? 0,
 				lost = run?.LostCount ?? 0,
 				serverTime = ServerClock.NowUnixMs,
@@ -989,7 +1179,7 @@ namespace PingTracer.Services
 
 		#region Broadcasting
 
-		private void BroadcastStatus() => Broadcast(BuildStatusJson());
+		private void BroadcastStatus(ConfigRuntime rt) => Broadcast(BuildStatusJson(rt));
 
 		private void OnLog(string message)
 		{

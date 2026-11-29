@@ -1,28 +1,18 @@
 <template>
 	<div class="app">
-		<ToolBar :configurations="store.configurations" :selectedConfigGuid="store.selectedConfigGuid"
-			:isRunning="store.isRunning" :status="store.status" :sentCount="store.sentCount" :lostCount="store.lostCount"
-			:connected="store.connected" :viewingHistory="viewingHistory" :unreadLog="unreadLog" :view="view"
-			@selectConfig="store.selectConfig" @start="store.start" @stop="store.stop"
-			@editConfig="editCurrentConfig" @newConfig="newConfig"
-			@zoomIn="graph('zoomIn')" @zoomOut="graph('zoomOut')" @fitAll="graph('fitAll')" @goLive="graph('goLive')"
-			@showHistory="showHistory = true" @showLog="toggleLog" @showSettings="showSettings = true" @showHelp="showHelp = true" />
-
-		<div v-if="viewingHistory" class="banner">
-			Viewing saved session <strong>{{ historyTitle }}</strong>
-			<button class="banner-btn" @click="store.closeHistory">Close</button>
+		<div class="header">
+			<span class="app-name">PingTracer</span>
+			<span class="running" :class="{ none: store.runningCount === 0 }" :title="runningTitle">
+				{{ store.runningCount === 0 ? 'Nothing running' : store.runningCount === 1 ? '1 configuration running' : `${store.runningCount} configurations running` }}
+			</span>
+			<span class="spacer"></span>
+			<button class="hbtn" @click="toggleLog" title="Show or hide the event log (L)">Log<span v-if="unreadLog" class="badge">{{ unreadLog }}</span></button>
+			<button class="hbtn" @click="showSettings = true" title="Settings">⚙ Settings</button>
+			<button class="hbtn" @click="showHelp = true" title="Graph controls and legend (?)">?</button>
+			<span class="conn" :class="{ ok: store.connected }" :title="store.connected ? 'Connected to PingTracer' : 'Not connected — retrying…'"></span>
 		</div>
 
-		<div class="main">
-			<GraphView ref="graph" :config="configForGraphs" :historyMode="viewingHistory" @viewChanged="v => view = v" />
-			<div v-if="placeholder" class="placeholder">
-				<div class="placeholder-box">
-					<div class="placeholder-title">{{ placeholder.title }}</div>
-					<div v-if="placeholder.text" class="placeholder-text">{{ placeholder.text }}</div>
-					<button v-if="placeholder.action" class="placeholder-btn" @click="placeholder.action.fn">{{ placeholder.action.label }}</button>
-				</div>
-			</div>
-		</div>
+		<LayoutView />
 
 		<LogViewer v-if="showLog" :messages="store.logMessages" @close="closeLog" />
 
@@ -40,6 +30,7 @@
 						<tr><td><kbd>Home</kbd></td><td>Jump to the start</td></tr>
 						<tr><td><kbd>F</kbd></td><td>Fit everything on screen</td></tr>
 						<tr><td><kbd>L</kbd></td><td>Show / hide the event log</td></tr>
+						<tr><td>◫ ⊟ ✕ in a pane's toolbar</td><td>Split the pane (a new pane to the right or below) or close it. Drag the borders between panes to resize them. Keys go to the pane last clicked.</td></tr>
 					</table>
 					<h4>Reading the graph</h4>
 					<ul class="legend">
@@ -57,11 +48,6 @@
 			</div>
 		</div>
 
-		<ConfigEditor v-if="showConfigEditor" :config="editingConfig" @save="onConfigSave" @delete="onConfigDelete"
-			@close="onConfigClose" @preview="onConfigPreview" />
-		<HistoryDialog v-if="showHistory" :history="store.history" :isRunning="store.isRunning"
-			:openFileName="store.view.fileName" @close="showHistory = false" @refresh="store.listHistory"
-			@open="onOpenHistory" />
 		<SettingsDialog v-if="showSettings" :settings="store.settings" @close="showSettings = false" @save="onSaveSettings" />
 
 		<div class="toasts">
@@ -73,99 +59,58 @@
 </template>
 
 <script>
-import ToolBar from '@/components/ToolBar.vue';
-import GraphView from '@/components/GraphView.vue';
-import ConfigEditor from '@/components/ConfigEditor.vue';
+import LayoutView from '@/components/LayoutView.vue';
 import LogViewer from '@/components/LogViewer.vue';
-import HistoryDialog from '@/components/HistoryDialog.vue';
 import SettingsDialog from '@/components/SettingsDialog.vue';
 import { usePingStore } from '@/stores/ping';
-import { formatDateTime } from '@/library/format';
+import { useLayoutStore } from '@/stores/layout';
 
+/**
+ * The page: a header with what is global (event log, settings, help, connection) and a layout of panes, each showing
+ * one configuration (see LayoutView and PingPane).
+ */
 export default {
 	name: 'App',
-	components: { ToolBar, GraphView, ConfigEditor, LogViewer, HistoryDialog, SettingsDialog },
+	components: { LayoutView, LogViewer, SettingsDialog },
 	setup()
 	{
-		return { store: usePingStore() };
+		return { store: usePingStore(), layout: useLayoutStore() };
 	},
 	data()
 	{
 		return {
-			showConfigEditor: false,
 			showLog: false,
-			showHistory: false,
 			showSettings: false,
 			showHelp: false,
-			editingConfig: null,
-			previewConfig: null,
-			savedConfigBackup: null,
-			view: { live: true, msPerCol: 500, widthPx: 1000, dpr: 1, startMs: 0, endMs: 60000 },
 			logSeen: 0,
-			fitPending: false,
 		};
 	},
 	computed: {
-		viewingHistory() { return this.store.view.source === 'history'; },
-		historyTitle()
-		{
-			const s = this.store.sessions[0];
-			if (!s) return this.store.view.fileName || '';
-			return `${s.displayName} — ${formatDateTime(s.startMs)}`;
-		},
-		configForGraphs() { return this.previewConfig || this.store.configDetails; },
 		unreadLog() { return this.showLog ? 0 : Math.max(0, Math.min(99, this.store.logMessages.length - this.logSeen)); },
-		placeholder()
+		runningTitle()
 		{
-			const st = this.store;
-			if (!st.connected)
-				return { title: 'Connecting to PingTracer…', text: 'The PingTracer application must be running on this computer.' };
-			if (st.sessions.length > 0)
-				return null;
-			if (st.configurations.length === 0)
-				return { title: 'Welcome to PingTracer', text: 'Create a configuration to choose which host to monitor.', action: { label: 'New configuration', fn: this.newConfig } };
-			if (!st.selectedConfigGuid)
-				return { title: 'Choose a configuration', text: 'Select a configuration from the list above.' };
-			if (st.isRunning)
-				return { title: 'Starting…' };
-			if (st.loading)
-				return { title: 'Loading saved data…' };
-			return { title: st.selectedConfig ? st.selectedConfig.displayName : 'Ready', text: 'Press Start to begin monitoring.', action: { label: '▶ Start', fn: st.start } };
+			const names = this.store.configurations.filter(c => this.store.statusOf(c.guid).isRunning).map(c => c.displayName);
+			return names.length ? 'Running: ' + names.join(', ') : 'No configuration is running';
 		},
 	},
 	watch: {
-		'store.view'(v, old)
+		'store.configurations'(list)
 		{
-			if (v.source === 'history')
+			const known = new Set(list.map(c => c.guid));
+			for (const p of this.layout.panes())
+				if (p.guid && !known.has(p.guid)) this.layout.setPane(p.id, { guid: null });
+			// A browser with no saved layout starts with the configuration the server suggests (the last one started).
+			if (this.layout.isNew)
 			{
-				this.fitPending = true;
-				this.showHistory = false;
-			}
-			else if (old && old.source === 'history')
-				this.$nextTick(() => this.graph('restoreSavedZoom'));
-		},
-		'store.sessions'(list)
-		{
-			if (list.length === 0) return;
-			if (this.fitPending)
-			{
-				this.fitPending = false;
-				this.$nextTick(() => this.graph('fitAll'));
-			}
-			// Live view: the first sessions to appear (a run starting, or saved data loading) choose a zoom that suits their interval.
-			else if (this.store.view.source === 'live' && list.length > 0)
-			{
-				const g = this.$refs.graph;
-				if (g && !this._zoomDefaulted)
+				this.layout.isNew = false;
+				const root = this.layout.root;
+				if (root.type === 'pane' && !root.guid)
 				{
-					this._zoomDefaulted = true;
-					g.setDefaultZoomForInterval(list[0].intervalMs);
+					const pick = (this.store.defaultGuid && known.has(this.store.defaultGuid) && this.store.defaultGuid)
+						|| (list.find(c => this.store.statusOf(c.guid).isRunning) || list[0] || {}).guid || null;
+					this.layout.setPane(root.id, { guid: pick });
 				}
 			}
-		},
-		'store.isRunning'(running)
-		{
-			if (running) this.graph('goLive');
 		},
 	},
 	mounted()
@@ -173,7 +118,6 @@ export default {
 		this.store.connect();
 		window.addEventListener('beforeunload', this.onUnload);
 		window.addEventListener('keydown', this.onGlobalKey);
-		this.$refs.graph.focus();
 	},
 	beforeUnmount()
 	{
@@ -182,25 +126,28 @@ export default {
 		this.store.disconnect();
 	},
 	methods: {
-		graph(method)
-		{
-			const g = this.$refs.graph;
-			if (g && g[method]) g[method]();
-		},
 		onUnload() { this.store.disconnect(); },
+		/** The pane that keys go to: the last one clicked, or the first. */
+		activePane()
+		{
+			const h = this.layout.handlers;
+			return h.get(this.layout.activePaneId) || h.values().next().value || null;
+		},
 		onGlobalKey(e)
 		{
-			// Route graph navigation keys to the graph even when it does not have focus (unless typing in a field or a dialog is open).
-			if (this.showConfigEditor || this.showHistory || this.showSettings) return;
+			// Route graph navigation keys to the active pane's graph even when it does not have focus (unless typing in a field or a dialog is open).
+			if (this.showSettings) return;
+			const pane = this.activePane();
+			if (pane && pane.dialogOpen()) return;
 			if (e.key === 'Escape' && this.showHelp) { this.showHelp = false; return; }
 			const t = e.target;
 			if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return;
 			if (e.ctrlKey || e.altKey || e.metaKey) return;
 			if (e.key === '?') { this.showHelp = !this.showHelp; return; }
 			if (e.key === 'l' || e.key === 'L') { this.toggleLog(); return; }
+			// A focused graph handles its own keys.
 			if (t && t.closest && t.closest('.graph-view')) return;
-			const g = this.$refs.graph;
-			if (g) g.onKeyDown(e);
+			if (pane) pane.onKeyDown(e);
 		},
 
 		toggleLog()
@@ -212,55 +159,6 @@ export default {
 		{
 			this.showLog = false;
 			this.logSeen = this.store.logMessages.length;
-		},
-
-		editCurrentConfig()
-		{
-			if (!this.store.configDetails) return;
-			this.editingConfig = { ...this.store.configDetails };
-			this.savedConfigBackup = { ...this.store.configDetails };
-			this.showConfigEditor = true;
-		},
-		newConfig()
-		{
-			this.editingConfig = null;
-			this.savedConfigBackup = null;
-			this.showConfigEditor = true;
-		},
-		onConfigSave(config)
-		{
-			this.store.saveConfig(config);
-			this.previewConfig = null;
-			this.savedConfigBackup = null;
-			this.showConfigEditor = false;
-		},
-		onConfigClose()
-		{
-			const b = this.savedConfigBackup, p = this.previewConfig;
-			if (b && p && this.store.isRunning && (p.rate !== b.rate || p.pingsPerSecond !== b.pingsPerSecond))
-				this.store.setPingRate(b.rate, b.pingsPerSecond);
-			this.previewConfig = null;
-			this.savedConfigBackup = null;
-			this.showConfigEditor = false;
-		},
-		onConfigPreview(config)
-		{
-			// Only preview edits to the configuration whose graphs are on screen.
-			if (!this.savedConfigBackup) return;
-			this.previewConfig = config;
-			const b = this.savedConfigBackup;
-			if (this.store.isRunning && (config.rate !== b.rate || config.pingsPerSecond !== b.pingsPerSecond))
-				this.store.setPingRate(config.rate, config.pingsPerSecond);
-		},
-		onConfigDelete(guid)
-		{
-			this.store.deleteConfig(guid);
-			this.previewConfig = null;
-			this.showConfigEditor = false;
-		},
-		onOpenHistory(fileName)
-		{
-			this.store.openHistory(fileName);
 		},
 		onSaveSettings(s)
 		{
@@ -278,58 +176,50 @@ export default {
 	height: 100%;
 }
 
-.banner {
-	background: #1d2a3e;
-	color: #cfe0ff;
-	padding: 4px 12px;
-	font-size: 12.5px;
-	border-bottom: 1px solid #2c3e5a;
+.header {
 	display: flex;
 	align-items: center;
 	gap: 10px;
+	padding: 2px 8px;
+	background: #111118;
+	border-bottom: 1px solid #2c2c3a;
 	flex-shrink: 0;
+	font-size: 12px;
+	min-height: 26px;
 }
-
-.banner-btn {
-	background: #2a3d5c;
-	color: #e6eeff;
-	border: 1px solid #3f5a85;
+.app-name { font-weight: 600; color: #b8bcd8; letter-spacing: 0.02em; }
+.running { color: #8fe38f; }
+.running.none { color: #7c7c8c; }
+.header .spacer { flex: 1; }
+.hbtn {
+	background: #22222e;
+	color: #d8d8e0;
+	border: 1px solid #3c3c50;
 	border-radius: 3px;
-	padding: 1px 10px;
+	padding: 1px 9px;
 	cursor: pointer;
 	font-size: 12px;
+	line-height: 18px;
+	white-space: nowrap;
 }
+.hbtn:hover { background: #33334a; }
+.badge {
+	display: inline-block;
+	margin-left: 5px;
+	background: #b03030;
+	color: #fff;
+	border-radius: 8px;
+	padding: 0 5px;
+	font-size: 10px;
+	line-height: 14px;
+}
+.conn { width: 9px; height: 9px; border-radius: 50%; background: #a33; }
+.conn.ok { background: #4c4; }
 
-.main {
-	flex: 1;
-	min-height: 0;
-	position: relative;
-	display: flex;
-}
 
-.placeholder {
-	position: absolute;
-	inset: 0;
-	display: flex;
-	align-items: center;
-	justify-content: center;
-	background: #000;
-	z-index: 5;
-}
 
-.placeholder-box { text-align: center; max-width: 420px; }
-.placeholder-title { font-size: 18px; color: #c8c8d4; margin-bottom: 8px; }
-.placeholder-text { color: #7c7c8c; margin-bottom: 14px; line-height: 1.5; }
-.placeholder-btn {
-	background: #24481c;
-	border: 1px solid #3a7030;
-	color: #e8ffe8;
-	padding: 6px 18px;
-	border-radius: 3px;
-	cursor: pointer;
-	font-size: 13px;
-}
-.placeholder-btn:hover { background: #2f5e25; }
+
+
 
 .help { width: 600px; }
 .keys { border-collapse: collapse; margin-bottom: 14px; }

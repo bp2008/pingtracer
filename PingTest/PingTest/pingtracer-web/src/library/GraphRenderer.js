@@ -158,16 +158,25 @@ const AXIS_INTERVALS = [
 	3600000, 7200000, 10800000, 21600000, 43200000, 86400000, 2 * 86400000, 7 * 86400000, 14 * 86400000, 28 * 86400000,
 ];
 
+/**
+ * Browsers keep only about 16 WebGL contexts per page and silently discard the oldest beyond that.  Each graph uses one
+ * or two (see _layer2), so graphs beyond this budget draw their bars with the Canvas 2D backend instead.
+ */
+const MAX_GL_CONTEXTS = 12;
+let glContexts = 0;
+
 export class GraphRenderer
 {
 	/**
 	 * @param {HTMLElement} root Container element. Its size determines the graph size.
-	 * @param {object} opts { getConfig(): object, serverNow(): number, onViewChanged(): void }
+	 * @param {object} opts { channel: string, getConfig(): object, serverNow(): number, onViewChanged(): void }
+	 *   channel: the sessions to draw (see DataStore.getSessions); fixed for the renderer's life.
 	 */
 	constructor(root, opts)
 	{
 		this.root = root;
 		this.opts = opts;
+		this.channel = opts.channel || '';
 		this.layer = document.createElement('div');
 		this.layer.style.cssText = 'position:absolute;left:0;top:0;';
 		root.appendChild(this.layer);
@@ -207,7 +216,7 @@ export class GraphRenderer
 		/** The sessions whose columns in view were all loaded at the last frame. */
 		this.loadedSessions = new Set();
 		/** Whether a displayed session was monitoring at the last metadata change (see _onData). */
-		this.wasRunning = dataStore.getSessions().some(s => s.meta.running);
+		this.wasRunning = dataStore.getSessions(this.channel).some(s => s.meta.running);
 		this.rightCol = 0;
 
 		/**
@@ -256,6 +265,9 @@ export class GraphRenderer
 	destroy()
 	{
 		this.unsubscribe();
+		dataStore.forgetViewer(this);
+		this._releaseBackend(this.backend);
+		if (this.layer2) this._releaseBackend(this.layer2.backend);
 		this.resizeObserver.disconnect();
 		if (this.dprQuery) this.dprQuery.removeEventListener('change', this.onDprChange);
 		this.layer.remove();
@@ -283,12 +295,24 @@ export class GraphRenderer
 	{
 		let pref = preference;
 		try { pref = pref || new URLSearchParams(location.search).get('renderer'); } catch { /* ignore */ }
-		if (pref !== 'cpu')
+		if (pref !== 'cpu' && glContexts < MAX_GL_CONTEXTS)
 		{
 			const gl = GlBars.create(this.bars, () => this.invalidateAll());
-			if (gl) return gl;
+			if (gl)
+			{
+				glContexts++;
+				return gl;
+			}
 		}
 		return new CpuBars(this.bars);
+	}
+
+	/** Gives back a bar backend's WebGL context at once (the browser would otherwise keep it until garbage collection). */
+	_releaseBackend(backend)
+	{
+		if (!backend || !backend.isGl) return;
+		glContexts--;
+		try { backend.gl.getExtension('WEBGL_lose_context')?.loseContext(); } catch { /* ignore */ }
 	}
 
 	/** Name of the active bar backend ('webgl2' or 'canvas2d'). */
@@ -432,7 +456,7 @@ export class GraphRenderer
 	/** 'live' while following a running session, 'behind' while monitoring with the view scrolled back, otherwise null. */
 	liveState()
 	{
-		if (!dataStore.getSessions().some(s => s.meta.running)) return null;
+		if (!dataStore.getSessions(this.channel).some(s => s.meta.running)) return null;
 		return this.live || this.slide?.live ? 'live' : 'behind';
 	}
 
@@ -561,7 +585,7 @@ export class GraphRenderer
 	/** True when sessions are displayed and none of them is still monitoring (a stopped run or a saved session). */
 	_allStopped()
 	{
-		const sessions = dataStore.getSessions();
+		const sessions = dataStore.getSessions(this.channel);
 		return sessions.length > 0 && !sessions.some(s => s.meta.running);
 	}
 
@@ -656,7 +680,7 @@ export class GraphRenderer
 	_earliestStart()
 	{
 		let min = null;
-		for (const s of dataStore.getSessions())
+		for (const s of dataStore.getSessions(this.channel))
 			if (min == null || s.meta.startMs < min) min = s.meta.startMs;
 		return min;
 	}
@@ -664,7 +688,7 @@ export class GraphRenderer
 	_latestEnd()
 	{
 		let max = null;
-		for (const s of dataStore.getSessions())
+		for (const s of dataStore.getSessions(this.channel))
 		{
 			const end = s.meta.endMs != null ? s.meta.endMs : this.opts.serverNow();
 			if (max == null || end > max) max = end;
@@ -772,12 +796,13 @@ export class GraphRenderer
 	{
 		if (ch.type === 'meta')
 		{
+			if (ch.channel != null && ch.channel !== this.channel) return;
 			// Session bounds, route events or address lists may have changed: recompute everything (cheap).
 			this.invalidateAll();
 			// When monitoring starts, follow it.  (The toolbar's Start also asks for live view, but its request can arrive
 			// while the previous, stopped run is still displayed.)  When monitoring stops, a live view stays on the end of
 			// the data rather than scrolling on into empty time.
-			const running = dataStore.getSessions().some(s => s.meta.running);
+			const running = dataStore.getSessions(this.channel).some(s => s.meta.running);
 			if (running && !this.wasRunning)
 			{
 				this.live = true;
@@ -788,6 +813,8 @@ export class GraphRenderer
 			this.wasRunning = running;
 			return;
 		}
+		const session = dataStore.sessions.get(ch.sessionId);
+		if (!session || session.channel !== this.channel) return;
 		if (ch.msPerCol !== this.msPerCol)
 		{
 			// Data of another zoom level arrived.  While the view still shows provisional data, it may be made from it.
@@ -818,7 +845,7 @@ export class GraphRenderer
 	_fillCols(ms = this.msPerCol)
 	{
 		let interval = 1000;
-		for (const s of dataStore.getSessions()) interval = s.meta.intervalMs || interval;
+		for (const s of dataStore.getSessions(this.channel)) interval = s.meta.intervalMs || interval;
 		// Each ping's bar extends until the next ping is due.  Pings are not sent exactly on schedule (timer resolution), so
 		// allow 10% slack; otherwise a ping a millisecond late leaves a one-column gap between bars.  Columns wider than
 		// the interval always contain a ping and need no filling.
@@ -857,16 +884,17 @@ export class GraphRenderer
 			this.configKey = configKey;
 			this.invalidateAll();
 		}
-		if (dataStore.metaVersion !== this.metaVersionSeen)
+		const metaVersion = dataStore.metaVersionOf(this.channel);
+		if (metaVersion !== this.metaVersionSeen)
 		{
-			this.metaVersionSeen = dataStore.metaVersion;
+			this.metaVersionSeen = metaVersion;
 			this.statsDirty = true;
 			this.overlayDirty = true;
 			this.axisDirty = true;
 			// Where each session has data (its start, end and the gaps between runs) decides which columns are drawn as
 			// "outside"; redraw everything when that changes.
 			let extentKey = '';
-			for (const s of dataStore.getSessions())
+			for (const s of dataStore.getSessions(this.channel))
 				extentKey += s.id + ':' + s.meta.startMs + ',' + s.meta.endMs + ',' + (s.meta.gaps ? s.meta.gaps.join(',') : '') + ';';
 			if (extentKey !== this.extentKey)
 			{
@@ -878,12 +906,12 @@ export class GraphRenderer
 		this._stepSlide();
 		const rc = this.live ? Math.floor(now / this.msPerCol) : this.rightCol;
 		const lc = rc - this.W + 1;
-		const sessions = dataStore.getSessions();
+		const sessions = dataStore.getSessions(this.channel);
 		let loaded = true;
 		this.loadedSessions.clear();
 		for (const s of sessions)
 		{
-			if (dataStore.ensure(s.id, this.msPerCol, lc, rc, now)) this.loadedSessions.add(s);
+			if (dataStore.ensure(s.id, this.msPerCol, lc, rc, now, this)) this.loadedSessions.add(s);
 			else loaded = false;
 		}
 		this.viewLoaded = loaded;
@@ -1177,7 +1205,7 @@ export class GraphRenderer
 	{
 		const L = this.layout;
 		const order = new Map();
-		dataStore.getSessions().forEach((s, i) => order.set(s.id, i));
+		dataStore.getSessions(this.channel).forEach((s, i) => order.set(s.id, i));
 		const to = new Map();
 		for (const r of rows)
 		{
@@ -1899,8 +1927,9 @@ export class GraphRenderer
 		{
 			let canvas = document.createElement('canvas');
 			canvas.style.cssText = this.bars.style.cssText;
-			let backend = this.backend.isGl ? GlBars.create(canvas, () => {}) : null;
-			if (!backend)
+			let backend = this.backend.isGl && glContexts < MAX_GL_CONTEXTS ? GlBars.create(canvas, () => {}) : null;
+			if (backend) glContexts++;
+			else
 			{
 				// A canvas that has tried WebGL cannot give a 2D context any more.
 				canvas = document.createElement('canvas');
@@ -2026,7 +2055,7 @@ export class GraphRenderer
 		{
 			// The loaded columns around the middle (data of this level is not requested any more, and a column without it
 			// would hide the main layer's).
-			for (const s of dataStore.getSessions())
+			for (const s of dataStore.getSessions(this.channel))
 			{
 				const first = Math.floor(lc2 / CHUNK_COLS), last = Math.floor((lc2 + W - 1) / CHUNK_COLS);
 				const mid = Math.floor((lc2 + Math.floor(W / 2)) / CHUNK_COLS);
@@ -2120,7 +2149,7 @@ export class GraphRenderer
 		}
 
 		// Route change ticks.
-		for (const s of dataStore.getSessions())
+		for (const s of dataStore.getSessions(this.channel))
 		{
 			for (const e of s.routeEvents)
 			{
