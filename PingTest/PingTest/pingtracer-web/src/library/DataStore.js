@@ -27,6 +27,8 @@ const MAX_CHUNKS_PER_QUERY = 16;
 const MAX_PROVISIONAL_RATIO = 64;
 
 const EMPTY = 0, LOADING = 1, LOADED = 2;
+/** How long individual live results are kept for SessionData.recentHealth. */
+const RECENT_KEEP_MS = 120000;
 
 export const ADDR_NONE = 0xFFFF;
 export const RTT_LOST = 0xFFFF;
@@ -186,6 +188,66 @@ export class SessionData
 		this.zooms = new Map();
 		/** Ids of every address the session has pinged as its destination (its host name can resolve differently over time). */
 		this.targetAddrIds = new Set();
+		/**
+		 * ttl -> recent live results { t: send time, rtt }, not necessarily in time order: a loss is only reported once
+		 * the ping has timed out, after the replies to later pings.
+		 */
+		this.recent = new Map();
+	}
+
+	_noteRecent(ttl, kind, t, rtt)
+	{
+		let list = this.recent.get(ttl);
+		if (kind !== 0)
+		{
+			// A result withdrawn by the server.
+			if (!list) return;
+			for (let i = list.length - 1; i >= 0; i--)
+				if (list[i].t === t && list[i].rtt === rtt) { list.splice(i, 1); break; }
+			return;
+		}
+		if (!list) this.recent.set(ttl, list = []);
+		list.push({ t, rtt });
+		if (list.length >= (list.pruneAt || 256))
+		{
+			const kept = list.filter(r => r.t >= t - RECENT_KEEP_MS);
+			kept.pruneAt = Math.max(256, kept.length * 2);
+			this.recent.set(ttl, kept);
+		}
+	}
+
+	/**
+	 * Summarizes a hop's recent live results at time `now`, for the live strip.  Showing only the newest result would hide
+	 * loss: a lost ping is reported a timeout after it was sent, while replies to later pings keep arriving.  So loss is
+	 * counted only among pings old enough that their outcome is final (sent more than the timeout, plus a margin, ago),
+	 * over a span of several intervals, while latency comes from all recent replies.  Returns null without results.
+	 *   n, lost: final pings in the span and how many of them were lost
+	 *   replies, avg: replies since the span began and their average round trip time
+	 *   overdue: no reply for a while although the hop was answering (the ping outcomes are not final yet)
+	 */
+	recentHealth(ttl, now)
+	{
+		const list = this.recent.get(ttl);
+		if (!list || list.length === 0) return null;
+		const interval = this.meta.intervalMs || 1000, timeout = this.meta.timeoutMs || 4000;
+		const finalTo = now - timeout - 1000, finalFrom = finalTo - Math.max(5000, interval * 5);
+		let n = 0, lost = 0, replies = 0, sum = 0, newestReply = -Infinity;
+		for (const r of list)
+		{
+			if (r.t < finalFrom) continue;
+			const final = r.t <= finalTo;
+			if (final) n++;
+			if (r.rtt === RTT_LOST)
+			{
+				if (final) lost++;
+				continue;
+			}
+			replies++;
+			sum += r.rtt;
+			if (r.t > newestReply) newestReply = r.t;
+		}
+		const overdue = replies >= 2 && now - newestReply > Math.max(2 * interval, 1500) + 500;
+		return { n, lost, replies, avg: replies > 0 ? sum / replies : null, overdue };
 	}
 
 	/** True if an address id is (or was) the session's destination. */
@@ -385,6 +447,7 @@ class DataStore
 			const addr = v.getUint16(o + 14, true);
 			const s = this.sessions.get(sessionId);
 			if (!s) continue;
+			s._noteRecent(ttl, kind, t, rtt);
 			if (kind === 0 && rtt !== RTT_LOST && !s.repliedTtls.has(ttl))
 			{
 				s.repliedTtls.add(ttl);

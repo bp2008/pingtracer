@@ -62,7 +62,9 @@ export const ADDRESS_PALETTE = [
 const ADDRESS_PALETTE_DIM = ADDRESS_PALETTE.map(c => mix(c, C.bg, 0.6));
 
 /*
- * Per-frame parameters shared by all rows: { W, H, lcMod, dash }
+ * Per-frame parameters shared by all rows: { W, H, lcMod, dash, voidL, voidR }
+ * View columns x < voidL or x > voidR lie before the oldest or after the newest data: both backends leave them
+ * transparent, so that the starfield canvas behind the bars shows through.
  * Per-row parameters (fields of each row object):
  *   { texRow, y0, h, plotH, strip, collapsed, yWorse, yBad, pendX0, pendX1 }
  * yWorse / yBad are the rows (relative to the row top) where the threshold background zones end.
@@ -88,7 +90,7 @@ precision highp float;
 precision highp int;
 precision highp usampler2D;
 uniform usampler2D uCols;
-uniform int uW, uH, uLcMod, uDash;
+uniform int uW, uH, uLcMod, uDash, uVoidL, uVoidR;
 uniform int uTexRow, uY0, uPlotH, uStrip, uCollapsed, uYWorse, uYBad, uPendX0, uPendX1;
 out vec4 o;
 ${glArray('PALETTE', ADDRESS_PALETTE)}
@@ -99,6 +101,7 @@ ${glArray('RANGE', RANGE_COLORS)}
 void main()
 {
 	int x = int(gl_FragCoord.x);
+	if (x < uVoidL || x > uVoidR) { o = vec4(0.0); return; }
 	int y = uH - 1 - int(gl_FragCoord.y) - uY0; // device row relative to the top of this graph row
 	if (y >= uPlotH) { o = ${glColor(C.separator)}; return; }
 	if (uCollapsed != 0) { o = ${glColor(C.collapsed)}; return; }
@@ -127,7 +130,7 @@ void main()
 	else o = zone;
 }`;
 
-const UNIFORMS = ['uCols', 'uW', 'uH', 'uLcMod', 'uDash', 'uTexRow', 'uY0', 'uPlotH', 'uStrip', 'uCollapsed',
+const UNIFORMS = ['uCols', 'uW', 'uH', 'uLcMod', 'uDash', 'uVoidL', 'uVoidR', 'uTexRow', 'uY0', 'uPlotH', 'uStrip', 'uCollapsed',
 	'uYWorse', 'uYBad', 'uPendX0', 'uPendX1', 'uRect', 'uSize'];
 
 export class GlBars
@@ -139,7 +142,7 @@ export class GlBars
 		try
 		{
 			gl = canvas.getContext('webgl2', {
-				alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: false,
+				alpha: true, antialias: false, depth: false, stencil: false, premultipliedAlpha: true,
 				preserveDrawingBuffer: false, powerPreference: 'low-power',
 			});
 		}
@@ -269,6 +272,8 @@ export class GlBars
 		gl.uniform1i(u.uH, fp.H);
 		gl.uniform1i(u.uLcMod, fp.lcMod);
 		gl.uniform1i(u.uDash, fp.dash);
+		gl.uniform1i(u.uVoidL, fp.voidL);
+		gl.uniform1i(u.uVoidR, fp.voidR);
 		gl.uniform2f(u.uSize, fp.W, fp.H);
 		for (const row of rows)
 		{
@@ -315,7 +320,7 @@ export class CpuBars
 	{
 		this.isGl = false;
 		this.canvas = canvas;
-		this.ctx = canvas.getContext('2d', { alpha: false });
+		this.ctx = canvas.getContext('2d');
 		this.imgCache = new Map();
 		this.W = 0;
 		this.H = 0;
@@ -377,6 +382,12 @@ export class CpuBars
 		px.fill(C.bg);
 		for (const row of rows)
 			this._renderRow(fp, buf, px, w, x0, yTop, row);
+		// Columns before the oldest and after the newest data are transparent (see the frame parameters).
+		for (const [a, b] of [[x0, Math.min(x1, fp.voidL)], [Math.max(x0, fp.voidR + 1), x1]])
+		{
+			if (b <= a) continue;
+			for (let y = 0; y < h; y++) px.fill(0, y * w + a - x0, y * w + b - x0);
+		}
 		this.ctx.putImageData(img, x0, yTop);
 	}
 

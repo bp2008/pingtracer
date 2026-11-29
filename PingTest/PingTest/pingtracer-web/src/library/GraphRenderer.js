@@ -50,6 +50,13 @@ const ZOOM_ANIM_MS = 200;
  * or disappearing).  The same as a zoom step, whose layout change it usually accompanies.
  */
 const LAYOUT_ANIM_MS = 200;
+/**
+ * Duration of a slide of the view to a new position (going live, Home, the end of a stopped run), for a slide of one
+ * screen width or more; shorter slides are a little quicker.
+ */
+const SLIDE_MS = 260;
+/** Slides longer than this many screen widths jump instead: the view on the way would show mostly data not yet loaded. */
+const SLIDE_MAX_SCREENS = 3;
 /** In a zoom animation, the finer image on top fades out over this last part of the animation. */
 const ZOOM_FADE_FROM = 0.6;
 const FONT_MAIN = '12px "Segoe UI", system-ui, sans-serif';
@@ -187,6 +194,10 @@ export class GraphRenderer
 		this.zoomAnimMs = ZOOM_ANIM_MS;
 		/** Duration of row layout animations (0 = change at once); see _setLayoutTarget. */
 		this.layoutAnimMs = LAYOUT_ANIM_MS;
+		/** The slide of the view being animated (see _slideTo), or null. */
+		this.slide = null;
+		/** Duration of slides (0 = jump at once). */
+		this.slideMs = SLIDE_MS;
 		/** The second bar layer that shows another zoom level during a zoom animation (see _applyZoomAnim), created when first needed. */
 		this.layer2 = null;
 		/** The time (ms) of the focus marker, which zooming keeps in place while the view is paused; null when there is none. */
@@ -422,12 +433,13 @@ export class GraphRenderer
 	liveState()
 	{
 		if (!dataStore.getSessions().some(s => s.meta.running)) return null;
-		return this.live ? 'live' : 'behind';
+		return this.live || this.slide?.live ? 'live' : 'behind';
 	}
 
 	/**
-	 * Jumps to the newest data: the live edge while monitoring, otherwise the end of the displayed sessions.  Clears the
-	 * focus marker: following the clock and holding a point in view are mutually exclusive.
+	 * Goes to the newest data: the live edge while monitoring, otherwise the end of the displayed sessions, sliding there
+	 * when it is near (see _slideTo).  Clears the focus marker: following the clock and holding a point in view are
+	 * mutually exclusive.
 	 *
 	 * Live view starts and ends only on request (this, a click, or panning); zooming never changes it.
 	 */
@@ -436,17 +448,74 @@ export class GraphRenderer
 		this.focusMs = null;
 		if (this._allStopped())
 		{
-			this._setRightCol(this._endCol());
+			this._setRightCol(this._endCol(), true);
 			return;
 		}
-		if (this.live) return;
-		this.live = true;
+		if (this.live || this.slide?.live) return;
+		this._slideTo(this.nowCol, true);
+	}
+
+	/**
+	 * Moves the view to a right edge column, sliding there quickly so that the eye can follow where it went (a jump would
+	 * lose track of what is on screen).  With `live`, the slide ends at the present and then follows the clock.  Far
+	 * moves jump at once, as do moves during a zoom animation.  Any other view change ends the slide (see _endSlide).
+	 */
+	_slideTo(rc, live = false)
+	{
+		const from = this.currentRightCol();
+		this.slide = null;
+		const dist = Math.abs(rc - from);
+		if (dist === 0 || this.slideMs <= 0 || this.zoomAnim || dist > this.W * SLIDE_MAX_SCREENS)
+		{
+			this.live = live;
+			if (!live) this.rightCol = rc;
+			this._viewChanged();
+			return;
+		}
+		this.live = false;
+		this.rightCol = from;
+		const dur = this.slideMs * (0.6 + 0.4 * Math.min(1, dist / this.W));
+		this.slide = { from, to: rc, live, start: performance.now(), dur };
+		this._viewChanged();
+	}
+
+	/** Moves a slide on (called at the start of each frame). */
+	_stepSlide()
+	{
+		const s = this.slide;
+		if (!s) return;
+		const to = s.live ? this.nowCol : s.to;
+		const p = Math.min(1, (performance.now() - s.start) / s.dur);
+		if (p >= 1)
+		{
+			this._endSlide(true);
+			return;
+		}
+		const e = 1 - Math.pow(1 - p, 3); // ease out: quick start, gentle arrival
+		const rc = Math.round(s.from + (to - s.from) * e);
+		if (rc !== this.rightCol)
+		{
+			this.rightCol = rc;
+			this._viewChanged();
+		}
+	}
+
+	/** Ends a slide: at its destination (`finish`), or where it has got to (when something else moves the view). */
+	_endSlide(finish)
+	{
+		const s = this.slide;
+		if (!s) return;
+		this.slide = null;
+		if (!finish) return;
+		if (s.live) this.live = true;
+		else this.rightCol = s.to;
 		this._viewChanged();
 	}
 
 	/** Stops following the clock, keeping the view where it is. */
 	pause()
 	{
+		this._endSlide(false);
 		if (!this.live) return;
 		this.rightCol = this.nowCol;
 		this.live = false;
@@ -509,6 +578,7 @@ export class GraphRenderer
 	{
 		const d = Math.round(dxDevice);
 		if (d === 0 || (this.live && d < 0)) return 0;
+		this._endSlide(false);
 		const cur = this.currentRightCol();
 		let rc = cur - d;
 		const { min, max } = this._panLimits();
@@ -531,6 +601,21 @@ export class GraphRenderer
 	}
 
 	/**
+	 * Keeps a paused view that is at (or past) the newest data there as time goes on, while a pull towards live view is
+	 * held (see GraphView.showPull): otherwise new data would come in ahead of the pull and a further pull would pan.
+	 */
+	holdAtNewest()
+	{
+		if (this.live || this.slide || this._allStopped() || this.liveState() == null) return;
+		const now = this.nowCol;
+		if (this.rightCol < now)
+		{
+			this.rightCol = now;
+			this._viewChanged();
+		}
+	}
+
+	/**
 	 * The range of right edge columns that panning may reach: from keeping a quarter of the view on the oldest data (or,
 	 * when all the data is narrower than that, its end in view) to the newest data (now while monitoring, otherwise the
 	 * end of the data with a small margin).
@@ -549,12 +634,22 @@ export class GraphRenderer
 		return { min: Math.min(min, max), max };
 	}
 
-	/** Moves the right edge of the view to a column, within the pan limits.  The view is paused there. */
-	_setRightCol(rc)
+	/**
+	 * Moves the right edge of the view to a column, within the pan limits; with `slide`, quickly slides there (see
+	 * _slideTo).  The view is paused there.
+	 */
+	_setRightCol(rc, slide = false)
 	{
 		const { min, max } = this._panLimits();
+		rc = Math.max(min, Math.min(max, rc));
+		if (slide)
+		{
+			this._slideTo(rc);
+			return;
+		}
+		this._endSlide(false);
 		this.live = false;
-		this.rightCol = Math.max(min, Math.min(max, rc));
+		this.rightCol = rc;
 		this._viewChanged();
 	}
 
@@ -577,10 +672,10 @@ export class GraphRenderer
 		return max;
 	}
 
-	/** Moves the right edge of the view to a time. */
+	/** Moves the right edge of the view to a time, sliding there when it is near. */
 	goTo(endMs)
 	{
-		this._setRightCol(Math.floor(endMs / this.msPerCol));
+		this._setRightCol(Math.floor(endMs / this.msPerCol), true);
 	}
 
 	/**
@@ -593,6 +688,7 @@ export class GraphRenderer
 	setZoom(msPerCol, anchorX = null, animate = false)
 	{
 		if (msPerCol === this.msPerCol) return;
+		this._endSlide(true);
 		const fromView = this.shownView();
 		const old = this.msPerCol;
 		const oldLc = this.currentRightCol() - this.W + 1;
@@ -643,6 +739,7 @@ export class GraphRenderer
 		const start = this._earliestStart();
 		const end = this._latestEnd();
 		if (start == null || end == null) return;
+		this._endSlide(true);
 		const span = Math.max(1000, end - start);
 		// Not limited to the zoom steps: columns can be any whole number of milliseconds, so the data fills the view.
 		const level = fitZoom(span / (this.W * 0.96));
@@ -687,7 +784,7 @@ export class GraphRenderer
 				this.focusMs = null;
 				this._viewChanged();
 			}
-			else if (this.live && this._allStopped()) this._setRightCol(this._endCol());
+			else if ((this.live || this.slide?.live) && this._allStopped()) this._setRightCol(this._endCol(), true);
 			this.wasRunning = running;
 			return;
 		}
@@ -778,6 +875,7 @@ export class GraphRenderer
 			}
 		}
 
+		this._stepSlide();
 		const rc = this.live ? Math.floor(now / this.msPerCol) : this.rightCol;
 		const lc = rc - this.W + 1;
 		const sessions = dataStore.getSessions();

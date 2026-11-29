@@ -30,7 +30,7 @@
 			<span class="zoom-label" :title="zoomTitle">{{ spanLabel }}</span>
 			<button class="btn icon" @click="$emit('zoomIn')" :disabled="view.msPerCol <= minZoomMs" title="Zoom in (+, mouse wheel)">+</button>
 			<button class="btn" @click="$emit('fitAll')" title="Show everything (F)">Fit</button>
-			<button v-if="isRunning" class="btn live-btn" :class="{ on: view.live }" @click="$emit('goLive')"
+			<button v-if="isRunning" class="btn live-btn" :class="{ on: view.live, flash: !view.live && view.blink }" @click="$emit('goLive')"
 				:title="view.live ? 'Showing the latest data' : 'Jump to the latest data (End)'">
 				<span class="live-dot"></span>{{ view.live ? 'Live' : 'Go live' }}
 			</button>
@@ -85,8 +85,8 @@ export default {
 <style scoped>
 .toolbar {
 	display: flex;
-	align-items: center;
-	gap: 14px;
+	align-items: baseline;
+	gap: 10px;
 	padding: 5px 10px;
 	background: #17171f;
 	border-bottom: 1px solid #2c2c3a;
@@ -94,7 +94,7 @@ export default {
 	flex-wrap: wrap;
 	font-size: 13px;
 }
-.group { display: flex; align-items: center; gap: 4px; }
+.group { display: flex; align-items: baseline; gap: 4px; }
 .right { margin-left: auto; }
 .config-select {
 	background: #23232f;
@@ -135,10 +135,14 @@ export default {
 	color: #cfd2ff;
 	font-variant-numeric: tabular-nums;
 }
-.live-btn { display: flex; align-items: center; gap: 6px; }
-.live-dot { width: 8px; height: 8px; border-radius: 50%; background: #666; }
+.live-dot { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: #666; vertical-align: 0; }
 .live-btn.on { border-color: #4a7cc4; color: #cfe4ff; }
 .live-btn.on .live-dot { background: #e8f3ff; box-shadow: 0 0 6px #9ccaff; }
+/* Paused: flashes once a second (GraphView toggles view.blink). */
+.live-btn:not(.on) { border-color: #a86410; color: #ffd9a0; }
+.live-btn:not(.on) .live-dot { background: #ffc36b; }
+.live-btn.flash { background: #d07a10; border-color: #ffc36b; color: #fff; }
+.live-btn.flash .live-dot { background: #fff; }
 .badge {
 	display: inline-block;
 	margin-left: 5px;
@@ -149,6 +153,6 @@ export default {
 	font-size: 10px;
 	line-height: 14px;
 }
-.conn { width: 9px; height: 9px; border-radius: 50%; background: #a33; margin-left: 4px; }
+.conn { width: 9px; height: 9px; border-radius: 50%; background: #a33; margin-left: 4px; align-self: center; }
 .conn.ok { background: #4c4; }
 </style>

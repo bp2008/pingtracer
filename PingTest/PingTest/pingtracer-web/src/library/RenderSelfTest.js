@@ -121,6 +121,7 @@ async function runSelfTestOnce(renderer, GraphRenderer, options)
 	const nowFn = () => fixedNow;
 	const cpu = new GraphRenderer(div, { ...renderer.opts, serverNow: nowFn, backend: 'cpu', onViewChanged: null });
 	const saved = { msPerCol: renderer.msPerCol, live: renderer.live, rightCol: renderer.rightCol, layoutAnimMs: renderer.layoutAnimMs };
+	renderer._endSlide(true);
 	renderer.opts.serverNow = nowFn;
 	// Layout animations would make each renderer's rows depend on when it drew its frames.
 	renderer.layoutAnimMs = 0;

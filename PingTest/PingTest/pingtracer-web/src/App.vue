@@ -36,7 +36,7 @@
 						<tr><td>Double-click, double-tap</td><td>Mark a spot and zoom in on it</td></tr>
 						<tr><td>Drag, <kbd>Shift</kbd>+wheel, <kbd>←</kbd> <kbd>→</kbd></td><td>Scroll through time (dragging back pauses)</td></tr>
 						<tr><td><kbd>PgUp</kbd> <kbd>PgDn</kbd></td><td>Scroll one screen</td></tr>
-						<tr><td><kbd>End</kbd>, the strip at the right edge</td><td>Go live: follow the latest data. Dragging on past the latest data also goes live.</td></tr>
+						<tr><td><kbd>End</kbd>, the strip at the right edge</td><td>Go live: follow the latest data. Or drag on past the latest data until the badge reads "Release to go live", and let go.</td></tr>
 						<tr><td><kbd>Home</kbd></td><td>Jump to the start</td></tr>
 						<tr><td><kbd>F</kbd></td><td>Fit everything on screen</td></tr>
 						<tr><td><kbd>L</kbd></td><td>Show / hide the event log</td></tr>
@@ -49,6 +49,9 @@
 						<li><span class="sw strip"></span>A colored strip at the top of a row appears when a hop has answered from more than one address; each address has its own color. Alternating colors mean load balancing.</li>
 						<li><span class="sw" style="background:#00c8ff"></span><span class="sw" style="background:#e600e6"></span>Dashed lines mark a new address at a hop and a change in the number of hops to the destination.</li>
 						<li>Thin gray rows are hops that do not answer pings; that is normal for many routers.</li>
+						<li>Stars fill the time before the first and after the newest ping. While paused, a bright line marks the present.</li>
+						<li>The strip at the right edge is blue while live and flashes orange while paused. Beside each row it shows recent health: loss among pings whose outcome is final hangs in red from the top, over the color of the recent average; gray means replies are overdue.</li>
+						<li>Click a spot to mark it: the marker's tooltip lists every row at that time, and zooming keeps the marker in place.</li>
 					</ul>
 				</div>
 			</div>
