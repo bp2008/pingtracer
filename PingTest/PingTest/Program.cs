@@ -29,6 +29,8 @@ namespace PingTracer
 
 			Settings settings = new Settings();
 			settings.Load();
+			// One-time migration from legacy HostSettings to PingConfigurations
+			PingConfigurations.MigrateFromSettings(settings);
 
 			webServer = new WebServer(settings);
 			if (int.TryParse(Environment.GetEnvironmentVariable("PINGTRACER_WEB_PORT"), out int port) && port > 0 && port <= 65535)
@@ -39,7 +41,7 @@ namespace PingTracer
 			Application.SetHighDpiMode(HighDpiMode.DpiUnawareGdiScaled);
 			Application.EnableVisualStyles();
 			Application.SetCompatibleTextRenderingDefault(false);
-			Application.Run(new MainForm(args));
+			Application.Run(new MainForm());
 
 			webServer.PingWsHandler.Shutdown();
 			webServer.Stop();
