@@ -1,4 +1,4 @@
-using PingTracer.Tracer;
+﻿using PingTracer.Tracer;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -44,21 +44,9 @@ namespace PingTracer
 		}
 
 		/// <summary>
-		/// Gets the absolute path to the settings folder. If settings.cfg exists in the current working directory,
-		/// uses that directory. Otherwise falls back to the ApplicationData subfolder.
+		/// Gets the absolute path to the settings folder (see <see cref="Settings.SettingsFolderPath"/>).
 		/// </summary>
-		public static string SettingsFolderPath
-		{
-			get
-			{
-				string path = Environment.CurrentDirectory.TrimEnd('/', '\\') + '/';
-				if (!File.Exists(path + "settings.cfg"))
-				{
-					path = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData).TrimEnd('/', '\\') + "/PingTracer/";
-				}
-				return path;
-			}
-		}
+		public static string SettingsFolderPath => Settings.SettingsFolderPath;
 
 		/// <summary>
 		/// Performs one-time migration from legacy HostSettings in settings.cfg to PingConfiguration objects in hosts.cfg.

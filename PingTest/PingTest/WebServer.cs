@@ -21,7 +21,7 @@ namespace PingTracer
 		ViteProxy viteProxy = null;
 		public static string projectDirPath { get; private set; } = "";
 		public PingWebSocketHandler PingWsHandler { get; private set; }
-		public WebServer(Settings settings) : base(CreateCertificateSelector())
+		public WebServer(Settings settings) : base(CreateCertificateSelector(settings))
 		{
 			PingWsHandler = new PingWebSocketHandler(settings);
 			MVCGlobals.RemoteClientsMaySeeExceptionDetails = true;
@@ -46,9 +46,34 @@ namespace PingTracer
 				Logger.Debug(ex, "WebServer: " + Context.OriginalRequestPath);
 		}
 
-		private static ICertificateSelector CreateCertificateSelector()
+		/// <summary>File name of the https certificate in the data folder.</summary>
+		public const string CertificateFileName = "PingTracer.pfx";
+
+		/// <summary>
+		/// The https certificate is <see cref="CertificateFileName"/> in the data folder.  If the file does not exist when the first
+		/// https connection arrives, a self-signed certificate is generated and saved there.  The file is checked for changes every
+		/// few seconds (and reloaded daily), so the user can replace it with their own certificate and keep it renewed.
+		/// </summary>
+		private static ICertificateSelector CreateCertificateSelector(Settings settings)
 		{
-			return new SelfSignedCertificateSelector();
+			// This is called for every https connection.  It is cheap unless the file is missing.
+			return new ReloadingCertificateSelector(() =>
+			{
+				string path = Globals.WritableDirectoryBase + CertificateFileName;
+				CertificatePfxInfo info;
+				try
+				{
+					// Generates and saves a certificate if the file does not exist; returns the generated certificate's password.
+					info = SelfSignedCertificateSelector.GetCertificatePfxInfoForReloadingCertificateSelector(path);
+				}
+				catch (Exception ex)
+				{
+					Logger.Debug(ex, "Unable to create the https certificate " + path);
+					return null;
+				}
+				string password = settings.httpsCertificatePassword;
+				return password == null ? info : new CertificatePfxInfo(path, password);
+			});
 		}
 		public override async Task handleRequest(HttpProcessor p, string method, CancellationToken cancellationToken = default)
 		{
@@ -69,20 +94,7 @@ namespace PingTracer
 				}
 				else
 				{
-					#region www
-					string wwwDirectoryBase = Globals.ApplicationDirectoryBase + "www" + '/';
-
-					FileInfo fi = new FileInfo(wwwDirectoryBase + p.Request.Page);
-					string targetFilePath = fi.FullName.Replace('\\', '/');
-					if (!targetFilePath.StartsWith(wwwDirectoryBase) || targetFilePath.Contains("../"))
-					{
-						p.Response.Simple("400 Bad Request");
-						return;
-					}
-					if (p.Request.Page.IEquals(""))
-						fi = new FileInfo(wwwDirectoryBase + "index.html");
-					await p.Response.StaticFileAsync(fi, cancellationToken: cancellationToken).ConfigureAwait(false);
-					#endregion
+					await WebInterfaceFiles.ServeAsync(p, cancellationToken).ConfigureAwait(false);
 				}
 			}
 		}

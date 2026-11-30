@@ -82,6 +82,28 @@ namespace PingTracer
 		/// </summary>
 		public string dataDirectory = null;
 
+		// --- Web interface ---
+
+		/// <summary>
+		/// TCP port of the web interface, which accepts http and https on the same port.  Never 0: when the user asks for port 0,
+		/// the port that the operating system assigns is saved here instead (see <see cref="Services.WebListenerManager"/>).
+		/// </summary>
+		public int webPort = 8010;
+
+		/// <summary>
+		/// <para>Where the web interface listens.  Empty means <see cref="Services.WebListenerManager.Loopback"/>, so that by
+		/// default only this computer can reach it.</para>
+		/// <para>Each entry is <c>loopback</c>, <c>any</c> (all network interfaces), <c>nic:{network interface id}</c> (whatever
+		/// addresses that network adapter has at the time), or an IP address.</para>
+		/// </summary>
+		public List<string> webListenInterfaces = new List<string>();
+
+		/// <summary>
+		/// Password of <c>PingTracer.pfx</c> in the data folder, for a certificate that the user put there (an empty string for one
+		/// without a password).  Null means the password of the certificate that PingTracer generates when the file does not exist.
+		/// </summary>
+		public string httpsCertificatePassword = null;
+
 		/// <summary>The directory holding every configuration's data directory.</summary>
 		[XmlIgnore]
 		public string DataRoot => Storage.PingDataFile.ResolveDataDirectory(dataDirectory, BPUtil.Globals.WritableDirectoryBase);
@@ -113,12 +135,21 @@ namespace PingTracer
 			}
 		}
 		/// <summary>
-		/// Gets the absolute path to the settings folder.
+		/// If set (by the <c>--data</c> command line argument, which the background service uses), the data folder.  Otherwise see
+		/// <see cref="SettingsFolderPath"/>.
+		/// </summary>
+		public static string DataFolderOverride = null;
+		/// <summary>
+		/// Gets the absolute path (with a trailing '/') of PingTracer's data folder, which holds settings, configurations, logs,
+		/// graph data, and the https certificate: <see cref="DataFolderOverride"/> if set, else the current directory if it has a
+		/// settings.cfg (portable mode), else %APPDATA%/PingTracer/.
 		/// </summary>
 		public static string SettingsFolderPath
 		{
 			get
 			{
+				if (!string.IsNullOrWhiteSpace(DataFolderOverride))
+					return Path.GetFullPath(DataFolderOverride).TrimEnd('/', '\\') + '/';
 				string path = Environment.CurrentDirectory.TrimEnd('/', '\\') + '/';
 				if (!File.Exists(path + "settings.cfg"))
 				{
