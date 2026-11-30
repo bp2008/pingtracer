@@ -101,11 +101,16 @@ namespace PingTracer
 		/// </summary>
 		public static void StopMonitoring()
 		{
+			if (webServer == null && webListeners == null)
+				return;
+			Stopwatch sw = Stopwatch.StartNew();
 			webListeners?.Shutdown();
 			webServer?.PingWsHandler.Shutdown();
 			webServer?.Stop();
 			webListeners = null;
 			webServer = null;
+			// Windows allows only a few seconds for this when it shuts down (see MainForm.WndProc, PingTracerService.OnShutdown).
+			Logger.Info("Monitoring stopped and all data saved in " + sw.ElapsedMilliseconds + " ms.");
 		}
 
 		private static int? GetPortFromEnvironment()

@@ -570,6 +570,39 @@ namespace PingTracer
 			}
 		}
 
+		private const int WM_QUERYENDSESSION = 0x0011;
+		private const int WM_ENDSESSION = 0x0016;
+
+		[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+		private static extern bool ShutdownBlockReasonCreate(IntPtr hWnd, string pwszReason);
+
+		[DllImport("user32.dll")]
+		private static extern bool ShutdownBlockReasonDestroy(IntPtr hWnd);
+
+		/// <summary>
+		/// Saves all graph data when Windows shuts down or the user signs out.  Closing the window normally saves it too (see
+		/// <see cref="Program"/>), but only after the message loop ends, and Windows may end the process as soon as
+		/// WM_ENDSESSION returns.  So monitoring is stopped, flushing every data file, before this message returns.
+		/// </summary>
+		protected override void WndProc(ref Message m)
+		{
+			if (!serviceMode && m.Msg == WM_QUERYENDSESSION)
+			{
+				// Shown by Windows only if saving holds up the shutdown for a while.
+				try { ShutdownBlockReasonCreate(Handle, "Saving graph data"); } catch { }
+			}
+			else if (!serviceMode && m.Msg == WM_ENDSESSION)
+			{
+				if (m.WParam != IntPtr.Zero) // the session is ending (zero: the shutdown was cancelled)
+				{
+					Logger.Info("Windows is ending the session; stopping monitoring to save all data.");
+					Program.StopMonitoring();
+				}
+				try { ShutdownBlockReasonDestroy(Handle); } catch { }
+			}
+			base.WndProc(ref m);
+		}
+
 		protected override void Dispose(bool disposing)
 		{
 			if (disposing)
