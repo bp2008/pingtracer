@@ -1,10 +1,10 @@
 <template>
 	<div ref="box" class="layout">
-		<div v-for="r in geometry.panes" :key="r.pane.id" class="slot" :style="slotStyle(r)">
+		<div v-for="r in geometry.panes" :key="r.pane.id" class="slot" :style="rectStyle(r)">
 			<PingPane :pane="r.pane" />
 		</div>
 		<div v-for="d in geometry.dividers" :key="d.key" class="divider" :class="[d.dir, { dragging: dragKey === d.key }]"
-			:style="dividerStyle(d)" title="Drag to resize" @pointerdown="startDrag($event, d)"></div>
+			:style="rectStyle(d)" title="Drag to resize" @pointerdown="startDrag($event, d)"></div>
 	</div>
 </template>
 
@@ -16,12 +16,59 @@ import { useLayoutStore } from '@/stores/layout';
 const GAP = 5;
 /** Width (CSS px) of the grab area of a border. */
 const GRAB = 9;
-/** Smallest size (CSS px) a pane may be dragged down to. */
-const MIN_PANE_PX = 140;
+/** Smallest height (CSS px) of a pane: its toolbar alone (ToolBar's .toolbar height). */
+const MIN_PANE_H = 32;
+/** Smallest width (CSS px) of a pane: its toolbar at its narrowest (ToolBar's MIN_WIDTH). */
+const MIN_PANE_W = 140;
+
+/** Smallest size (CSS px) of a layout node along one axis. */
+function minSize(node, horizontal)
+{
+	if (node.type === 'pane') return horizontal ? MIN_PANE_W : MIN_PANE_H;
+	const mins = node.children.map(c => minSize(c, horizontal));
+	// Side by side along this axis, the children's minimums add up; across it, the largest one counts.
+	if ((node.dir === 'row') === horizontal) return mins.reduce((a, b) => a + b, 0) + GAP * (mins.length - 1);
+	return Math.max(...mins);
+}
+
+/**
+ * Shares `avail` px out among children by their fractions, but gives none less than its minimum: a child that would
+ * be too small gets its minimum, and the rest share what is left.  When even the minimums do not fit, every child gets
+ * the same share of its minimum.
+ */
+function distribute(avail, fractions, mins)
+{
+	const n = fractions.length;
+	const minTotal = mins.reduce((a, b) => a + b, 0);
+	if (minTotal >= avail) return mins.map(m => (minTotal > 0 ? m * avail / minTotal : avail / n));
+	const sizes = new Array(n);
+	const pinned = new Array(n).fill(false);
+	for (;;)
+	{
+		let free = avail, share = 0;
+		for (let i = 0; i < n; i++)
+		{
+			if (pinned[i]) free -= mins[i];
+			else share += fractions[i];
+		}
+		let changed = false;
+		for (let i = 0; i < n; i++)
+		{
+			if (pinned[i]) { sizes[i] = mins[i]; continue; }
+			sizes[i] = share > 0 ? fractions[i] / share * free : free / n;
+			if (sizes[i] < mins[i]) { pinned[i] = true; changed = true; }
+		}
+		if (!changed) return sizes;
+	}
+}
 
 /**
  * Lays out the panes of the layout tree (see stores/layout.js).  The panes are rendered flat, each positioned from the
  * tree, so splitting or closing a pane never re-creates the others (their graphs keep their zoom and position).
+ *
+ * The tree stores each split's shares as fractions; the layout turns them into pixels for the current window, giving no
+ * pane less than its toolbar.  Shrinking the window therefore never hides a pane, and enlarging it again restores the
+ * stored proportions.
  */
 export default {
 	name: 'LayoutView',
@@ -32,10 +79,10 @@ export default {
 	},
 	data()
 	{
-		return { dragKey: null };
+		return { dragKey: null, boxW: 0, boxH: 0 };
 	},
 	computed: {
-		/** Every pane's rectangle and every border, in fractions of the whole layout. */
+		/** Every pane's rectangle and every border, in CSS px. */
 		geometry()
 		{
 			const panes = [], dividers = [];
@@ -47,66 +94,87 @@ export default {
 					return;
 				}
 				const row = node.dir === 'row';
-				let pos = 0;
+				const total = row ? w : h;
+				const n = node.children.length;
+				const avail = Math.max(0, total - GAP * (n - 1));
+				const mins = node.children.map(c => minSize(c, row));
+				const sizes = distribute(avail, node.sizes, mins);
+				const split = { id: node.id, horizontal: row, avail, sizes, mins };
+				// Edges are rounded to whole pixels so borders stay sharp.
+				const origin = row ? x : y;
+				let pos = 0, start = origin;
 				node.children.forEach((child, i) =>
 				{
-					const size = node.sizes[i];
-					if (row) visit(child, x + pos * w, y, size * w, h);
-					else visit(child, x, y + pos * h, w, size * h);
-					pos += size;
-					if (i < node.children.length - 1)
-						dividers.push({ key: node.id + ':' + i, splitId: node.id, index: i, dir: node.dir, split: { x, y, w, h }, at: row ? x + pos * w : y + pos * h });
+					pos += sizes[i];
+					const end = i === n - 1 ? origin + total : Math.round(origin + pos + GAP * i);
+					if (row) visit(child, start, y, end - start, h);
+					else visit(child, x, start, w, end - start);
+					if (i < n - 1)
+					{
+						const mid = end + GAP / 2;
+						dividers.push(row
+							? { key: node.id + ':' + i, dir: 'row', split, index: i, x: mid - GRAB / 2, y, w: GRAB, h }
+							: { key: node.id + ':' + i, dir: 'column', split, index: i, x, y: mid - GRAB / 2, w, h: GRAB });
+					}
+					start = end + GAP;
 				});
 			};
-			visit(this.layout.root, 0, 0, 1, 1);
+			visit(this.layout.root, 0, 0, this.boxW, this.boxH);
 			// Panes in a stable order, so moving the layout around does not reorder (and re-create) their elements.
 			panes.sort((a, b) => (a.pane.id < b.pane.id ? -1 : 1));
 			return { panes, dividers };
 		},
 	},
+	mounted()
+	{
+		const measure = () =>
+		{
+			const box = this.$refs.box;
+			if (!box) return;
+			this.boxW = box.clientWidth;
+			this.boxH = box.clientHeight;
+		};
+		measure();
+		this.resizeObserver = new ResizeObserver(measure);
+		this.resizeObserver.observe(this.$refs.box);
+	},
+	beforeUnmount()
+	{
+		this.resizeObserver?.disconnect();
+	},
 	methods: {
-		slotStyle(r)
+		rectStyle(r)
 		{
-			const e = 1e-6, half = GAP / 2;
-			const l = r.x > e ? half : 0, t = r.y > e ? half : 0;
-			const rr = r.x + r.w < 1 - e ? half : 0, b = r.y + r.h < 1 - e ? half : 0;
-			return {
-				left: `calc(${r.x * 100}% + ${l}px)`,
-				top: `calc(${r.y * 100}% + ${t}px)`,
-				width: `calc(${r.w * 100}% - ${l + rr}px)`,
-				height: `calc(${r.h * 100}% - ${t + b}px)`,
-			};
-		},
-		dividerStyle(d)
-		{
-			const s = d.split;
-			if (d.dir === 'row')
-				return { left: `calc(${d.at * 100}% - ${GRAB / 2}px)`, width: GRAB + 'px', top: s.y * 100 + '%', height: s.h * 100 + '%' };
-			return { top: `calc(${d.at * 100}% - ${GRAB / 2}px)`, height: GRAB + 'px', left: s.x * 100 + '%', width: s.w * 100 + '%' };
+			return { left: r.x + 'px', top: r.y + 'px', width: Math.max(0, r.w) + 'px', height: Math.max(0, r.h) + 'px' };
 		},
 		startDrag(e, d)
 		{
 			if (e.button !== 0) return;
 			e.preventDefault();
+			const { split, index } = d;
+			const sizes = split.sizes.slice(), mins = split.mins;
+			// Too small for even the minimums: there is nothing to give either side.
+			if (!(split.avail > 0) || mins.reduce((a, b) => a + b, 0) >= split.avail) return;
 			const el = e.currentTarget;
 			el.setPointerCapture(e.pointerId);
-			const box = this.$refs.box.getBoundingClientRect();
-			const horizontal = d.dir === 'row';
-			const total = (horizontal ? box.width * d.split.w : box.height * d.split.h) || 1;
-			const minFraction = Math.min(0.45, Math.max(0.02, MIN_PANE_PX / total));
-			const f = this.layout.find(d.splitId);
-			if (!f) return;
-			const sizes = f.node.sizes;
-			let last = horizontal ? e.clientX : e.clientY;
+			// Start from the sizes as shown (the stored fractions may have given a pane less than its minimum).
+			this.layout.setSizes(split.id, sizes);
+			const pair = sizes[index] + sizes[index + 1];
+			let last = split.horizontal ? e.clientX : e.clientY;
 			this.dragKey = d.key;
 			const move = (ev) =>
 			{
-				const pos = horizontal ? ev.clientX : ev.clientY;
+				const pos = split.horizontal ? ev.clientX : ev.clientY;
 				if (pos === last) return;
-				const before = sizes[d.index];
-				this.layout.resize(d.splitId, d.index, (pos - last) / total, minFraction);
+				const before = sizes[index];
+				// Neither side may shrink below its minimum (or further below it, if it already was).
+				const lo = Math.min(mins[index], before), hi = Math.max(pair - mins[index + 1], before);
+				const a = Math.max(lo, Math.min(hi, before + pos - last));
+				sizes[index] = a;
+				sizes[index + 1] = pair - a;
+				this.layout.setSizes(split.id, sizes);
 				// Count only the movement that was applied, so the border stays under the pointer at the limits.
-				last += (sizes[d.index] - before) * total;
+				last += a - before;
 			};
 			const end = () =>
 			{
@@ -128,11 +196,13 @@ export default {
 	position: relative;
 	flex: 1;
 	min-height: 0;
+	overflow: hidden;
 	background: #2a2a38;
 }
 .slot {
 	position: absolute;
 	display: flex;
+	overflow: hidden;
 	background: #000;
 }
 .divider {

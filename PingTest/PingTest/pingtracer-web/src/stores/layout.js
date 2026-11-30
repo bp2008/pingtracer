@@ -12,8 +12,6 @@ import { ref, watch } from 'vue';
  *   { type: 'split', id, dir: 'row' | 'column', sizes: [fractions adding up to 1], children: [nodes] }
  */
 const STORAGE_KEY = 'pingtracer.layout';
-/** Smallest share of a split a pane may be dragged down to. */
-export const MIN_FRACTION = 0.05;
 
 function storageGet(key) { try { return localStorage.getItem(key); } catch { return null; } }
 function storageSet(key, value) { try { localStorage.setItem(key, value); } catch { /* storage unavailable */ } }
@@ -130,16 +128,14 @@ export const useLayoutStore = defineStore('layout', () =>
 		handlers.delete(paneId);
 	}
 
-	/** Moves the border after child `i` of a split by `delta` (a fraction of the split's size). */
-	function resize(splitId, i, delta, minFraction = MIN_FRACTION)
+	/** Sets the shares of a split's children (any positive numbers; they are scaled to add up to 1). */
+	function setSizes(splitId, sizes)
 	{
 		const f = find(splitId);
-		if (!f || f.node.type !== 'split') return;
-		const sizes = f.node.sizes;
-		const pair = sizes[i] + sizes[i + 1];
-		const a = Math.max(minFraction, Math.min(pair - minFraction, sizes[i] + delta));
-		sizes[i] = a;
-		sizes[i + 1] = pair - a;
+		if (!f || f.node.type !== 'split' || sizes.length !== f.node.sizes.length) return;
+		const total = sizes.reduce((a, b) => a + b, 0);
+		if (!(total > 0) || sizes.some(x => !(x >= 0))) return;
+		sizes.forEach((x, i) => { f.node.sizes[i] = x / total; });
 	}
 
 	function paneCount() { return panes().length; }
@@ -151,5 +147,5 @@ export const useLayoutStore = defineStore('layout', () =>
 		if (f && f.node.type === 'pane') Object.assign(f.node, patch);
 	}
 
-	return { root, isNew, activePaneId, handlers, panes, find, split, close, resize, paneCount, setPane };
+	return { root, isNew, activePaneId, handlers, panes, find, split, close, setSizes, paneCount, setPane };
 });

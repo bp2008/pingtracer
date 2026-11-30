@@ -264,6 +264,7 @@ export default {
 	flex: 1;
 	min-width: 0;
 	min-height: 0;
+	overflow: hidden;
 	position: relative;
 	outline: 1px solid transparent;
 	outline-offset: -1px;

@@ -7,7 +7,7 @@
 			</span>
 			<span class="spacer"></span>
 			<button class="hbtn" @click="toggleLog" title="Show or hide the event log (L)">Log<span v-if="unreadLog" class="badge">{{ unreadLog }}</span></button>
-			<button class="hbtn" @click="showSettings = true" title="Settings">⚙ Settings</button>
+			<button class="hbtn" @click="showSettings = true" title="Settings">⚙<span class="hlabel"> Settings</span></button>
 			<button class="hbtn" @click="showHelp = true" title="Graph controls and legend (?)">?</button>
 			<span class="conn" :class="{ ok: store.connected }" :title="store.connected ? 'Connected to PingTracer' : 'Not connected — retrying…'"></span>
 		</div>
@@ -31,6 +31,7 @@
 						<tr><td><kbd>F</kbd></td><td>Fit everything on screen</td></tr>
 						<tr><td><kbd>L</kbd></td><td>Show / hide the event log</td></tr>
 						<tr><td>◫ ⊟ ✕ in a pane's toolbar</td><td>Split the pane (a new pane to the right or below) or close it. Drag the borders between panes to resize them. Keys go to the pane last clicked.</td></tr>
+						<tr><td>☰ in a pane's toolbar</td><td>The controls that do not fit in a narrow pane.</td></tr>
 					</table>
 					<h4>Reading the graph</h4>
 					<ul class="legend">
@@ -187,10 +188,14 @@ export default {
 	font-size: 12px;
 	min-height: 26px;
 }
-.app-name { font-weight: 600; color: #b8bcd8; letter-spacing: 0.02em; }
-.running { color: #8fe38f; }
+.app-name { flex-shrink: 0; font-weight: 600; color: #b8bcd8; letter-spacing: 0.02em; }
+.running { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #8fe38f; }
 .running.none { color: #7c7c8c; }
 .header .spacer { flex: 1; }
+.header .hbtn, .header .conn { flex-shrink: 0; }
+@media (max-width: 480px) {
+	.hlabel { display: none; }
+}
 .hbtn {
 	background: #22222e;
 	color: #d8d8e0;
@@ -215,11 +220,6 @@ export default {
 }
 .conn { width: 9px; height: 9px; border-radius: 50%; background: #a33; }
 .conn.ok { background: #4c4; }
-
-
-
-
-
 
 .help { width: 600px; }
 .keys { border-collapse: collapse; margin-bottom: 14px; }
