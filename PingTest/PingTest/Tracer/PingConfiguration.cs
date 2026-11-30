@@ -37,7 +37,7 @@ namespace PingTracer.Tracer
 		public bool monitorUnresponsiveHops = false;
 		/// <summary>
 		/// How much graph data to keep, measured in monitoring time (time this configuration was running), not calendar time,
-		/// or 0 to use the global <see cref="Settings.dataRetentionSeconds"/> (see <see cref="Settings.RetentionSecondsFor"/>).
+		/// or 0 to use the global <see cref="Settings.globalDataRetentionSeconds"/> (see <see cref="Settings.RetentionSecondsFor"/>).
 		/// See <see cref="PingTracer.Storage.ConfigDataSet"/>.
 		/// </summary>
 		public long dataRetentionOverrideSeconds = 0;

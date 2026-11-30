@@ -52,9 +52,10 @@ namespace PingTracer
 		/// <summary>
 		/// How much graph data to keep, measured in monitoring time (time a configuration was running), not calendar time, for
 		/// every configuration that does not set its own (<see cref="PingConfiguration.dataRetentionOverrideSeconds"/>).
-		/// See <see cref="RetentionSecondsFor"/>.
+		/// See <see cref="RetentionSecondsFor"/>.  (Renamed from <c>dataRetentionSeconds</c>, whose saved value of 1 day was
+		/// never chosen by the user, so that this default applies.)
 		/// </summary>
-		public long dataRetentionSeconds = (long)TimeSpan.FromDays(1).TotalSeconds;
+		public long globalDataRetentionSeconds = (long)TimeSpan.FromDays(30).TotalSeconds;
 
 		/// <summary>Largest TTL the route monitor will ever probe.</summary>
 		public int maxHopsDefault = 30;
@@ -111,10 +112,10 @@ namespace PingTracer
 
 		/// <summary>
 		/// The graph data retention that applies to a configuration, in seconds of monitoring time: its own, or else the global
-		/// <see cref="dataRetentionSeconds"/>.
+		/// <see cref="globalDataRetentionSeconds"/>.
 		/// </summary>
 		public long RetentionSecondsFor(Tracer.PingConfiguration cfg)
-			=> cfg != null && cfg.dataRetentionOverrideSeconds > 0 ? cfg.dataRetentionOverrideSeconds : dataRetentionSeconds;
+			=> cfg != null && cfg.dataRetentionOverrideSeconds > 0 ? cfg.dataRetentionOverrideSeconds : globalDataRetentionSeconds;
 
 		public bool Save()
 		{

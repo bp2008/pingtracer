@@ -1052,9 +1052,9 @@ namespace PingTracer.Services
 				settings.maxHopsDefault = Math.Clamp(IntOrNull(t, "maxHops") ?? settings.maxHopsDefault, 1, 255);
 				settings.pingPayloadSizeBytes = Math.Clamp(IntOrNull(t, "payloadBytes") ?? settings.pingPayloadSizeBytes, 0, 65500);
 				settings.saveSessionData = t.Value<bool?>("saveSessionData") ?? settings.saveSessionData;
-				oldRetention = settings.dataRetentionSeconds;
-				settings.dataRetentionSeconds = Math.Clamp(LongOrNull(t, "dataRetentionSeconds") ?? settings.dataRetentionSeconds, MinRetentionSeconds, MaxRetentionSeconds);
-				newRetention = settings.dataRetentionSeconds;
+				oldRetention = settings.globalDataRetentionSeconds;
+				settings.globalDataRetentionSeconds = Math.Clamp(LongOrNull(t, "dataRetentionSeconds") ?? settings.globalDataRetentionSeconds, MinRetentionSeconds, MaxRetentionSeconds);
+				newRetention = settings.globalDataRetentionSeconds;
 				settings.Save();
 			}
 			Broadcast(BuildSettingsJson());
@@ -1202,7 +1202,7 @@ namespace PingTracer.Services
 				maxHops = settings.maxHopsDefault,
 				payloadBytes = settings.pingPayloadSizeBytes,
 				saveSessionData = settings.saveSessionData,
-				dataRetentionSeconds = settings.dataRetentionSeconds,
+				dataRetentionSeconds = settings.globalDataRetentionSeconds,
 				dataDirectory = Path.GetFullPath(DataDirectory),
 			});
 		}

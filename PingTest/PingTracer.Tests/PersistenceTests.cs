@@ -209,11 +209,11 @@ namespace PingTracer.Tests
 		[Fact]
 		public void ConfigurationRetentionInheritsTheGlobalSettingUnlessOverridden()
 		{
-			Settings settings = new Settings { dataRetentionSeconds = 3 * 86400 };
+			Settings settings = new Settings { globalDataRetentionSeconds = 3 * 86400 };
 			PingConfiguration cfg = new PingConfiguration();
 			Assert.Equal(0, cfg.dataRetentionOverrideSeconds); // new configurations use the global setting
 			Assert.Equal(3 * 86400, settings.RetentionSecondsFor(cfg));
-			settings.dataRetentionSeconds = 3600;
+			settings.globalDataRetentionSeconds = 3600;
 			Assert.Equal(3600, settings.RetentionSecondsFor(cfg));
 			cfg.dataRetentionOverrideSeconds = 7 * 86400;
 			Assert.Equal(7 * 86400, settings.RetentionSecondsFor(cfg));
