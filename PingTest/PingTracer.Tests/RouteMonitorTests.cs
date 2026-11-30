@@ -349,5 +349,46 @@ namespace PingTracer.Tests
 			Assert.Equal(0, s.DestinationTtl);
 			Assert.All(s.GetRouteEvents(), e => Assert.True(e.Kind == RouteEventKind.HopAddress && e.Ttl == 1)); // only from the reply before the stop
 		}
+
+		[Fact]
+		public async Task PausedMonitorSendsNothingUntilResumedThenPingsAtOnce()
+		{
+			MonitoringSession s = new MonitoringSession(Target, "test", SessionMode.Direct, 1000, 1000);
+			FakePinger p = new FakePinger { Respond = _ => new PingOutcome(PingOutcomeKind.EchoReply, Target, 5), Session = s };
+			RouteMonitor m = new RouteMonitor(s, p, new RouteMonitorOptions { TraceRoute = false, TimeoutMs = 1000, IntervalMs = 100, Paused = true });
+			m.Start();
+			try
+			{
+				await Task.Delay(350);
+				lock (p.Sent) Assert.Empty(p.Sent);
+				Assert.True(s.IsRunning);
+				Assert.True(s.IsPaused);
+				Assert.Equal(100, s.IntervalMs);
+
+				m.Paused = false;
+				lock (p.Sent) Assert.Single(p.Sent); // at once, not an interval later
+				Assert.False(s.IsPaused);
+				Assert.True(SpinWait.SpinUntil(() => { lock (p.Sent) return p.Sent.Count >= 3; }, 2000));
+
+				m.Paused = true;
+				await Task.Delay(50); // a cycle already being dispatched may still finish
+				int sent;
+				lock (p.Sent) sent = p.Sent.Count;
+				await Task.Delay(350);
+				lock (p.Sent) Assert.Equal(sent, p.Sent.Count);
+				Assert.True(s.IsPaused);
+
+				// Changing the interval while paused does not resume.
+				m.IntervalMs = 200;
+				await Task.Delay(350);
+				lock (p.Sent) Assert.Equal(sent, p.Sent.Count);
+				Assert.Equal(200, s.IntervalMs);
+			}
+			finally
+			{
+				await m.StopAsync();
+			}
+			Assert.False(s.IsRunning);
+		}
 	}
 }

@@ -59,6 +59,8 @@ namespace PingTracer.Storage
 		public bool IsReadOnly { get; }
 		/// <summary>True while a monitor is actively pinging for this session.</summary>
 		public bool IsRunning { get; private set; }
+		/// <summary>True while the session's monitor is paused (running, but sending no pings: the ping rate is 0).</summary>
+		public bool IsPaused { get; private set; }
 		public int IntervalMs { get; private set; }
 		public int TimeoutMs { get; private set; }
 		/// <summary>TTL at which the destination replies, or 0 if unknown. Always 0 in Direct mode.</summary>
@@ -82,7 +84,7 @@ namespace PingTracer.Storage
 		public event Action<MonitoringSession, ushort, IPAddress> AddressAdded;
 		public event Action<MonitoringSession, ushort, string> HostnameResolved;
 		public event Action<MonitoringSession, RouteEvent> RouteEventAdded;
-		/// <summary>Raised when destination TTL, replied TTLs, interval, or running state change.</summary>
+		/// <summary>Raised when destination TTL, replied TTLs, interval, or running or paused state change.</summary>
 		public event Action<MonitoringSession> StateChanged;
 
 		public MonitoringSession(IPAddress target, string displayName, SessionMode mode, int intervalMs, int timeoutMs, long startUnixMs = 0, bool readOnly = false, string hostKey = null)
@@ -384,6 +386,16 @@ namespace PingTracer.Storage
 			{
 				if (IsRunning == running) return;
 				IsRunning = running;
+				StateChanged?.Invoke(this);
+			}
+		}
+
+		public void SetPaused(bool paused)
+		{
+			lock (DataLock)
+			{
+				if (IsPaused == paused) return;
+				IsPaused = paused;
 				StateChanged?.Invoke(this);
 			}
 		}

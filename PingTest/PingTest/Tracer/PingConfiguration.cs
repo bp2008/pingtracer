@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Xml.Serialization;
 
 namespace PingTracer.Tracer
 {
@@ -23,8 +24,28 @@ namespace PingTracer.Tracer
 
 		// --- Monitoring options (carried over from HostSettings) ---
 
-		public int rate = 1;
-		public bool pingsPerSecond = true;
+		/// <summary>
+		/// Milliseconds between pings, or 0 while paused (the configuration can run while paused: it sends no pings until the
+		/// interval is raised again).  Otherwise from <see cref="MinPingIntervalMs"/> to <see cref="MaxPingIntervalMs"/>.
+		/// </summary>
+		public int pingIntervalMs = 1000;
+		/// <summary>
+		/// True if the configuration editor shows the interval as a number of milliseconds instead of the ping rate slider.
+		/// Only the editor uses this.
+		/// </summary>
+		public bool pingIntervalCustom = false;
+		/// <summary>The shortest interval between pings, in milliseconds.</summary>
+		public const int MinPingIntervalMs = 100;
+		/// <summary>The longest interval between pings, in milliseconds (one day).</summary>
+		public const int MaxPingIntervalMs = 86_400_000;
+
+		/// <summary>The ping rate of PingTracer 2.x (pings or seconds, per <see cref="legacyPingsPerSecond"/>).  Read from an
+		/// old hosts.cfg and converted to <see cref="pingIntervalMs"/> by <see cref="ApplyLegacyRate"/>; never saved.</summary>
+		[XmlElement("rate")]
+		public int? legacyRate;
+		/// <summary>See <see cref="legacyRate"/>.</summary>
+		[XmlElement("pingsPerSecond")]
+		public bool? legacyPingsPerSecond;
 		public bool doTraceRoute = true;
 		public bool reverseDnsLookup = true;
 		/// <summary>
@@ -81,8 +102,7 @@ namespace PingTracer.Tracer
 			}
 
 			cfg.preferIPv4 = hs.preferIpv4;
-			cfg.rate = hs.rate;
-			cfg.pingsPerSecond = hs.pingsPerSecond;
+			cfg.pingIntervalMs = LegacyRateToIntervalMs(hs.rate, hs.pingsPerSecond);
 			cfg.doTraceRoute = hs.doTraceRoute;
 			cfg.reverseDnsLookup = hs.reverseDnsLookup;
 			cfg.drawServerNames = hs.drawServerNames;
@@ -101,6 +121,31 @@ namespace PingTracer.Tracer
 			cfg.logSuccesses = hs.logSuccesses;
 
 			return cfg;
+		}
+
+		/// <summary>True if <paramref name="ms"/> is a valid <see cref="pingIntervalMs"/>: 0 (paused), or from
+		/// <see cref="MinPingIntervalMs"/> to <see cref="MaxPingIntervalMs"/>.</summary>
+		public static bool IsValidPingIntervalMs(long ms) => ms == 0 || (ms >= MinPingIntervalMs && ms <= MaxPingIntervalMs);
+
+		/// <summary>
+		/// Converts a PingTracer 2.x ping rate to an interval, as PingTracer 2.x did: a rate of 0 is paused, otherwise
+		/// <paramref name="rate"/> pings per second or one ping every <paramref name="rate"/> seconds, never faster than
+		/// <see cref="MinPingIntervalMs"/>.
+		/// </summary>
+		public static int LegacyRateToIntervalMs(int rate, bool pingsPerSecond)
+		{
+			if (rate <= 0) return 0;
+			if (pingsPerSecond) return Math.Max(MinPingIntervalMs, 1000 / rate);
+			return (int)Math.Clamp(1000L * rate, MinPingIntervalMs, MaxPingIntervalMs);
+		}
+
+		/// <summary>Converts the ping rate read from a PingTracer 2.x hosts.cfg, if there was one, to <see cref="pingIntervalMs"/>.</summary>
+		public void ApplyLegacyRate()
+		{
+			if (legacyRate.HasValue)
+				pingIntervalMs = LegacyRateToIntervalMs(legacyRate.Value, legacyPingsPerSecond ?? true);
+			legacyRate = null;
+			legacyPingsPerSecond = null;
 		}
 
 		/// <summary>

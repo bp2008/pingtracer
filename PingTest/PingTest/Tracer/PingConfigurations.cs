@@ -33,6 +33,17 @@ namespace PingTracer
 		}
 
 		/// <summary>
+		/// Loads this instance from a file, converting the ping rates of a PingTracer 2.x hosts.cfg to intervals.
+		/// </summary>
+		public override bool Load(string filePath = null)
+		{
+			bool result = base.Load(filePath);
+			foreach (PingConfiguration cfg in configurations)
+				cfg?.ApplyLegacyRate();
+			return result;
+		}
+
+		/// <summary>
 		/// Gets the absolute path to the hosts.cfg file, using the same settings folder logic as Settings.
 		/// </summary>
 		public static string HostsFilePath

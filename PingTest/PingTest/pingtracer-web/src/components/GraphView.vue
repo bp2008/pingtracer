@@ -258,6 +258,7 @@ export default {
 		setDefaultZoomForInterval(intervalMs)
 		{
 			if (storageGet(ZOOM_STORAGE_KEY)) return;
+			if (!(intervalMs > 0)) intervalMs = 1000;
 			const dprCols = Math.max(1, Math.round(window.devicePixelRatio || 1));
 			const want = intervalMs / (2 * dprCols);
 			let best = ZOOM_LEVELS[0];

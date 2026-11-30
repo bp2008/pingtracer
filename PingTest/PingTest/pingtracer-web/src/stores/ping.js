@@ -159,7 +159,8 @@ export const usePingStore = defineStore('ping', () =>
 		});
 	}
 	function deleteConfig(guid) { socket.send({ action: 'deleteConfig', guid }); }
-	function setPingRate(guid, rate, pingsPerSecond) { socket.send({ action: 'setPingRate', guid, rate, pingsPerSecond }); }
+	/** Changes the interval between pings (0: paused) of a running configuration without saving it, to preview an edit. */
+	function setPingInterval(guid, intervalMs) { socket.send({ action: 'setPingInterval', guid, intervalMs }); }
 	function saveSettings(s) { socket.send({ action: 'saveSettings', settings: s }); }
 	function listHistory() { socket.send({ action: 'listHistory' }); }
 	function dismissError(id) { errors.value = errors.value.filter(e => e.id !== id); }
@@ -167,7 +168,7 @@ export const usePingStore = defineStore('ping', () =>
 	return {
 		connected, configurations, configurationsLoaded, defaultGuid, statuses, logMessages, errors, settings, history,
 		sessionsByChannel, channelErrors, runningCount,
-		connect, disconnect, subscribe, statusOf, configOf, sessionsOf, start, stop, saveConfig, deleteConfig, setPingRate,
+		connect, disconnect, subscribe, statusOf, configOf, sessionsOf, start, stop, saveConfig, deleteConfig, setPingInterval,
 		saveSettings, listHistory, dismissError, showError,
 	};
 });

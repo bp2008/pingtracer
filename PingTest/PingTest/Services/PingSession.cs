@@ -55,6 +55,9 @@ namespace PingTracer.Services
 		private readonly List<string> unresolvedHosts = new List<string>();
 		private readonly object retryLock = new object();
 		private volatile bool stopRequested;
+		/// <summary>True once Start has reported "Running" (or "Paused"), so that pausing and resuming may change the status.
+		/// Guarded by stateLock.</summary>
+		private bool runningStatusShown;
 		private readonly TaskCompletionSource<bool> startFinished = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 		private long sent;
 		private long lost;
@@ -115,12 +118,12 @@ namespace PingTracer.Services
 			return hosts.Select(h => (MonitoringSession.NormalizeHostKey(h), mode)).Distinct().ToList();
 		}
 
-		public static int ComputeIntervalMs(int rate, bool pingsPerSecond)
-		{
-			if (rate <= 0) return 1000;
-			if (pingsPerSecond) return Math.Max(100, (int)(1000.0 / rate));
-			return Math.Max(100, (int)(1000.0 * rate));
-		}
+		/// <summary>The interval a session is created with while the configuration is paused (it says how far apart pings
+		/// are once they are sent again; until then nothing is recorded).</summary>
+		public const int PausedSessionIntervalMs = 1000;
+
+		/// <summary>The status shown while running: "Paused" while the configuration's interval is 0, else "Running".</summary>
+		private string RunningStatus => Configuration.pingIntervalMs == 0 ? "Paused" : "Running";
 
 		private IPinger DefaultPingerFactory(string host)
 		{
@@ -206,7 +209,10 @@ namespace PingTracer.Services
 			pruneTimer = new Timer(_ => RunPrune(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
 			reresolveTimer = new Timer(_ => RefreshTargets(), null, ReresolveInterval, ReresolveInterval);
 			if (!stopRequested)
-				StatusChanged?.Invoke("Running");
+			{
+				lock (stateLock) runningStatusShown = true;
+				StatusChanged?.Invoke(RunningStatus);
+			}
 			return true;
 		}
 
@@ -287,12 +293,15 @@ namespace PingTracer.Services
 		/// <summary>Resolves a host and starts monitoring it. Returns false if the name could not be resolved.</summary>
 		private bool TryStartHost(string host, bool quietFailure)
 		{
-			int intervalMs = ComputeIntervalMs(Configuration.rate, Configuration.pingsPerSecond);
 			int timeoutMs = Math.Clamp(settings.pingTimeoutMs, 200, 30000);
 			SessionMode mode = traceRoute ? SessionMode.TraceRoute : SessionMode.Direct;
 			string hostKey = MonitoringSession.NormalizeHostKey(host);
 			MonitoringSession session = data?.Find(hostKey, mode);
 			bool isNew = session == null;
+			// While paused, a session keeps the interval it had (a new one gets a placeholder) until pings resume.
+			int configured = Configuration.pingIntervalMs;
+			bool paused = configured <= 0;
+			int intervalMs = !paused ? configured : session != null && session.IntervalMs > 0 ? session.IntervalMs : PausedSessionIntervalMs;
 			IPAddress ip;
 			string displayName;
 			try
@@ -325,6 +334,7 @@ namespace PingTracer.Services
 			{
 				TraceRoute = traceRoute,
 				IntervalMs = intervalMs,
+				Paused = paused,
 				TimeoutMs = timeoutMs,
 				MaxHops = settings.maxHopsDefault,
 			});
@@ -366,7 +376,14 @@ namespace PingTracer.Services
 				if (session.UpdateTarget(ip, displayName, timeoutMs))
 					Log?.Invoke(host + " now resolves to " + ip + " (was " + previousTarget + ").");
 			}
-			Log?.Invoke((traceRoute ? "Tracing route to " : "Pinging ") + displayName + " every " + intervalMs + " ms" + (isNew ? "" : " (continuing the saved graph)"));
+			Log?.Invoke((traceRoute ? "Tracing route to " : "Pinging ") + displayName + (paused ? " (paused)" : " every " + intervalMs + " ms") + (isNew ? "" : " (continuing the saved graph)"));
+			// The interval may have changed while this host was being resolved; the monitor must not miss that.
+			lock (stateLock)
+			{
+				int now = Configuration.pingIntervalMs;
+				if (now > 0) monitor.IntervalMs = now;
+				monitor.Paused = now <= 0;
+			}
 			monitor.Start();
 			return true;
 		}
@@ -428,13 +445,30 @@ namespace PingTracer.Services
 			Stopped?.Invoke();
 		}
 
-		public void SetPingDelay(int rate, bool pingsPerSecond)
+		/// <summary>
+		/// Changes the interval between pings of the running configuration (and of hosts it starts later), or pauses it with 0:
+		/// a paused configuration keeps running but sends no pings until the interval is raised again, when it pings at once.
+		/// </summary>
+		/// <param name="intervalMs">0 to pause, or from <see cref="PingConfiguration.MinPingIntervalMs"/> to <see cref="PingConfiguration.MaxPingIntervalMs"/>.</param>
+		public void SetPingInterval(int intervalMs)
 		{
-			int interval = ComputeIntervalMs(rate, pingsPerSecond);
-			List<RouteMonitor> ms;
-			lock (stateLock) ms = new List<RouteMonitor>(monitors);
-			foreach (RouteMonitor m in ms)
-				m.IntervalMs = interval;
+			if (!PingConfiguration.IsValidPingIntervalMs(intervalMs))
+				throw new ArgumentOutOfRangeException(nameof(intervalMs), "The ping interval must be 0 (paused) or from " + PingConfiguration.MinPingIntervalMs + " to " + PingConfiguration.MaxPingIntervalMs + " milliseconds.");
+			bool paused = intervalMs == 0;
+			bool statusChanged;
+			lock (stateLock)
+			{
+				bool wasPaused = Configuration.pingIntervalMs <= 0;
+				Configuration.pingIntervalMs = intervalMs;
+				foreach (RouteMonitor m in monitors)
+				{
+					if (!paused) m.IntervalMs = intervalMs;
+					m.Paused = paused;
+				}
+				statusChanged = paused != wasPaused && runningStatusShown && !stopRequested;
+			}
+			if (statusChanged)
+				StatusChanged?.Invoke(RunningStatus);
 		}
 
 		private void ReleaseRunLock()

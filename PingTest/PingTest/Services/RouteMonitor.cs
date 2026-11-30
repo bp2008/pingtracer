@@ -13,6 +13,8 @@ namespace PingTracer.Services
 		/// <summary>If true, every TTL up to the destination is pinged each cycle. If false, only the destination is pinged.</summary>
 		public bool TraceRoute = true;
 		public int IntervalMs = 1000;
+		/// <summary>If true, the monitor starts paused: see <see cref="RouteMonitor.Paused"/>.</summary>
+		public bool Paused = false;
 		public int TimeoutMs = 4000;
 		/// <summary>Largest TTL that will ever be probed.</summary>
 		public int MaxHops = 30;
@@ -60,6 +62,7 @@ namespace PingTracer.Services
 		private readonly object lifecycleLock = new object();
 		private bool stopCalled;
 		private volatile int intervalMs;
+		private volatile bool paused;
 
 		// State below is guarded by Session.DataLock.
 		private long cycleNumber;
@@ -80,6 +83,7 @@ namespace PingTracer.Services
 			this.options.MaxHops = Math.Clamp(this.options.MaxHops, 1, 255);
 			this.options.TimeoutMs = Math.Clamp(this.options.TimeoutMs, 100, 60000);
 			intervalMs = Math.Max(50, this.options.IntervalMs);
+			paused = this.options.Paused;
 		}
 
 		public bool IsRunning => loopTask != null && !loopTask.IsCompleted;
@@ -92,13 +96,47 @@ namespace PingTracer.Services
 			set
 			{
 				int v = Math.Max(50, value);
-				intervalMs = v;
-				Session.SetIntervalMs(v);
-				PeriodicTimer t = timer;
-				if (t != null)
+				lock (lifecycleLock)
 				{
-					try { t.Period = TimeSpan.FromMilliseconds(v); } catch (ObjectDisposedException) { }
+					intervalMs = v;
+					Session.SetIntervalMs(v);
+					if (!paused)
+						SetTimerPeriod(TimeSpan.FromMilliseconds(v));
 				}
+			}
+		}
+
+		/// <summary>
+		/// While paused, the monitor stays started (the session keeps running and keeps its <see cref="IntervalMs"/>) but sends
+		/// no pings.  Unpausing sends a cycle at once and then one every <see cref="IntervalMs"/>.
+		/// </summary>
+		public bool Paused
+		{
+			get => paused;
+			set
+			{
+				lock (lifecycleLock)
+				{
+					if (paused == value)
+						return;
+					paused = value;
+					if (loopTask == null || stopCalled)
+						return;
+					Session.SetPaused(value);
+					// An infinite period stops the timer; setting a period restarts it, so its next tick is one interval from now.
+					SetTimerPeriod(value ? Timeout.InfiniteTimeSpan : TimeSpan.FromMilliseconds(intervalMs));
+					if (!value)
+						RunCycle(cts.Token);
+				}
+			}
+		}
+
+		private void SetTimerPeriod(TimeSpan period)
+		{
+			PeriodicTimer t = timer;
+			if (t != null)
+			{
+				try { t.Period = period; } catch (ObjectDisposedException) { }
 			}
 		}
 
@@ -112,8 +150,9 @@ namespace PingTracer.Services
 				if (options.TraceRoute == false)
 					Session.EnsureAddress(Session.TargetAddress);
 				cts = new CancellationTokenSource();
-				timer = new PeriodicTimer(TimeSpan.FromMilliseconds(intervalMs));
+				timer = new PeriodicTimer(paused ? Timeout.InfiniteTimeSpan : TimeSpan.FromMilliseconds(intervalMs));
 				Session.SetIntervalMs(intervalMs);
+				Session.SetPaused(paused);
 				Session.SetRunning(true);
 				CancellationToken token = cts.Token;
 				loopTask = Task.Run(() => LoopAsync(token));
@@ -124,9 +163,13 @@ namespace PingTracer.Services
 		{
 			try
 			{
-				RunCycle(ct);
-				while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+				if (!paused)
 					RunCycle(ct);
+				while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+				{
+					if (!paused)
+						RunCycle(ct);
+				}
 			}
 			catch (OperationCanceledException) { }
 			catch (ObjectDisposedException) { }

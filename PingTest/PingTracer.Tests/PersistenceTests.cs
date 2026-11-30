@@ -366,8 +366,7 @@ namespace PingTracer.Tests
 			{
 				guid = Guid1,
 				hosts = new List<Host> { new Host { hostname = "sim:demo" } },
-				rate = 10,
-				pingsPerSecond = true,
+				pingIntervalMs = 100,
 				doTraceRoute = true,
 				reverseDnsLookup = false,
 			};

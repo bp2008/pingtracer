@@ -17,7 +17,8 @@
 		</div>
 
 		<div class="group status">
-			<span class="status-text" :class="{ active: isRunning }">{{ status }}</span>
+			<span class="status-text" :class="{ active: isRunning, paused: isRunning && status === 'Paused' }"
+				:title="isRunning && status === 'Paused' ? 'Running, but sending no pings: the ping rate is 0. Edit the configuration to raise it.' : null">{{ status }}</span>
 			<span v-if="sentCount > 0" class="counts" :title="`${sentCount} pings sent, ${lostCount} lost`">
 				{{ sentCount.toLocaleString() }} sent ·
 				<span :class="{ lost: lostCount > 0 }">{{ lostCount.toLocaleString() }} lost</span>
@@ -132,6 +133,7 @@ export default {
 .stop:hover:not(:disabled) { background: #742626; }
 .status-text { color: #8a8a96; }
 .status-text.active { color: #8fe38f; }
+.status-text.paused { color: #e3c46f; }
 .counts { color: #9a9aa6; font-size: 12px; }
 .counts .lost { color: #ff8a8a; }
 .zoom-label {

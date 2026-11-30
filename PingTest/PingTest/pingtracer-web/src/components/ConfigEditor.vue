@@ -21,17 +21,27 @@
 
 				<div class="form-row">
 					<div class="form-group">
-						<label>Ping Rate</label>
-						<div class="rate-control">
-							<input v-model.number="form.rate" type="range" min="1" max="10" step="1" />
-							<span class="rate-label">{{ rateLabel }}</span>
+						<label for="cfg-ping-rate">{{ form.pingIntervalCustom ? 'Milliseconds between pings' : 'Ping Rate' }}</label>
+						<div v-if="!form.pingIntervalCustom" class="rate-control">
+							<input id="cfg-ping-rate" v-model.number="sliderPos" type="range" class="rate-slider" step="1"
+								:min="sliderMin" :max="sliderMax" list="cfg-ping-rate-ticks" :title="sliderTitle" />
+							<datalist id="cfg-ping-rate-ticks">
+								<option v-for="n in sliderMax - sliderMin + 1" :key="n" :value="sliderMin + n - 1"></option>
+							</datalist>
+							<span class="rate-label" :class="{ paused: sliderPos === 0 }">{{ sliderText }}</span>
+						</div>
+						<div v-else class="rate-control">
+							<input id="cfg-ping-rate" ref="intervalMs" v-model.number="customMs" type="number" class="form-input interval-input"
+								:class="{ invalid: !customValid }" step="1" :min="minIntervalMs" :max="maxIntervalMs"
+								:aria-invalid="!customValid" :title="intervalRangeText" />
+							<span class="rate-label" :class="{ invalid: !customValid }">{{ customValid ? describeInterval(customMs) : intervalRangeText }}</span>
 						</div>
 					</div>
 					<div class="form-group">
 						<label>&nbsp;</label>
-						<label class="checkbox-label">
-							<input type="checkbox" v-model="form.pingsPerSecond" />
-							Pings per second
+						<label class="checkbox-label" title="Enter the time between pings in milliseconds instead of using the slider">
+							<input type="checkbox" v-model="form.pingIntervalCustom" @change="onCustomIntervalToggled" />
+							Enter milliseconds
 						</label>
 					</div>
 				</div>
@@ -112,6 +122,10 @@
 <script>
 import { usePingStore } from '@/stores/ping';
 import { formatRetention, retentionChoices } from '@/library/format';
+import {
+	SLIDER_MIN, SLIDER_MAX, MIN_INTERVAL_MS, MAX_INTERVAL_MS, sliderToIntervalMs, sliderLabel, intervalMsToSlider,
+	isSliderInterval, isValidIntervalMs, describeIntervalMs,
+} from '@/library/pingRate';
 
 export default {
 	name: 'ConfigEditor',
@@ -129,8 +143,10 @@ export default {
 			guid: '',
 			displayName: '',
 			hosts: [],
-			rate: 1,
-			pingsPerSecond: true,
+			/** Milliseconds between pings; 0: paused. */
+			pingIntervalMs: 1000,
+			/** Whether the interval is entered in milliseconds instead of with the slider. */
+			pingIntervalCustom: false,
 			doTraceRoute: true,
 			reverseDnsLookup: true,
 			preferIPv4: true,
@@ -154,20 +170,38 @@ export default {
 		};
 
 		const form = this.config ? { ...defaults, ...this.config } : { ...defaults };
+		const ms = form.pingIntervalMs === 0 || isValidIntervalMs(form.pingIntervalMs) ? form.pingIntervalMs : defaults.pingIntervalMs;
+		form.pingIntervalMs = ms;
+		// An interval the slider cannot set is shown in milliseconds; paused can only be set with the slider.
+		form.pingIntervalCustom = ms !== 0 && (!!form.pingIntervalCustom || !isSliderInterval(ms));
 
 		return {
 			form,
 			hostsText: (form.hosts || []).join(', '),
 			error: '',
+			/** The slider's position (see library/pingRate.js). */
+			sliderPos: intervalMsToSlider(ms),
+			/** The milliseconds entered; may be invalid while being typed (then the form keeps the last valid interval). */
+			customMs: ms > 0 ? ms : 1000,
+			sliderMin: SLIDER_MIN,
+			sliderMax: SLIDER_MAX,
+			minIntervalMs: MIN_INTERVAL_MS,
+			maxIntervalMs: MAX_INTERVAL_MS,
+			intervalRangeText: `${MIN_INTERVAL_MS} to ${MAX_INTERVAL_MS.toLocaleString('en-US')} (1 day)`,
+			sliderTitle: 'Right of the middle: pings per second.  Left of the middle: seconds per ping.\n'
+				+ 'The middle: paused (the configuration keeps running but sends no pings).\n'
+				+ 'A rate of 1 ping per second is recommended for long-term monitoring.',
 		};
 	},
 	computed: {
 		isNew() { return !this.form.guid; },
-		rateLabel()
+		sliderText() { return sliderLabel(this.sliderPos); },
+		customValid() { return isValidIntervalMs(this.customMs); },
+		/** The interval the controls set, or null while the milliseconds entered are invalid. */
+		chosenIntervalMs()
 		{
-			if (this.form.pingsPerSecond)
-				return this.form.rate + '/sec';
-			return 'every ' + this.form.rate + 's';
+			if (this.form.pingIntervalCustom) return this.customValid ? this.customMs : null;
+			return sliderToIntervalMs(this.sliderPos);
 		},
 		retentionOptions() { return retentionChoices(this.form.dataRetentionOverrideSeconds); },
 		globalRetentionLabel()
@@ -177,6 +211,10 @@ export default {
 		},
 	},
 	watch: {
+		chosenIntervalMs(ms)
+		{
+			if (ms !== null) this.form.pingIntervalMs = ms;
+		},
 		form: {
 			deep: true,
 			handler(val)
@@ -191,7 +229,21 @@ export default {
 		this.$nextTick(() => this.$refs.hosts && this.$refs.hosts.focus());
 	},
 	methods: {
-		snapshot() { return JSON.stringify([this.form, this.hostsText]); },
+		snapshot() { return JSON.stringify([this.form, this.hostsText, this.form.pingIntervalCustom ? this.customMs : null]); },
+		describeInterval(ms) { return describeIntervalMs(ms); },
+		/** Switching between the slider and milliseconds keeps the interval, or the nearest one the slider has. */
+		onCustomIntervalToggled()
+		{
+			const ms = this.form.pingIntervalMs;
+			if (this.form.pingIntervalCustom)
+			{
+				// Paused cannot be entered in milliseconds.
+				this.customMs = ms > 0 ? ms : 1000;
+				this.$nextTick(() => this.$refs.intervalMs?.focus());
+			}
+			else
+				this.sliderPos = intervalMsToSlider(ms);
+		},
 		isDirty() { return this.snapshot() !== this.initialState; },
 		/** Escape: closes at once if nothing was changed, otherwise asks first. */
 		requestClose()
@@ -225,6 +277,10 @@ export default {
 			const isNum = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
 			if (hosts.length === 0)
 				return this.fail('Enter at least one host to ping.', 'hosts');
+			if (f.pingIntervalCustom && !this.customValid)
+				return this.fail(`The time between pings must be a whole number of milliseconds from ${this.intervalRangeText}.`, 'intervalMs');
+			if (f.pingIntervalMs !== 0 && !isValidIntervalMs(f.pingIntervalMs))
+				return this.fail('Choose a ping rate.');
 			if (![f.badThreshold, f.worseThreshold, f.upperLimit, f.lowerLimit].every(isNum))
 				return this.fail('Thresholds and limits must be whole numbers of milliseconds, 0 or more.');
 			if (f.upperLimit <= f.lowerLimit)
@@ -382,13 +438,38 @@ export default {
 
 .rate-control {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
-	gap: 8px;
+	gap: 4px 8px;
+}
+
+.rate-slider {
+	width: 220px;
+	min-width: 120px;
+	flex: 0 1 auto;
 }
 
 .rate-label {
 	font-size: 13px;
-	min-width: 60px;
+	/* Wide enough for every slider label, so the checkbox beside it stays put while the slider moves. */
+	min-width: 140px;
+	white-space: nowrap;
+}
+
+.rate-label.paused {
+	color: #e3c46f;
+}
+
+.rate-label.invalid {
+	color: #ff9a9a;
+}
+
+.interval-input {
+	width: 130px;
+}
+
+.interval-input.invalid {
+	border-color: #b04040;
 }
 
 .hint {

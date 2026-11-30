@@ -232,8 +232,8 @@ export default {
 		onConfigClose()
 		{
 			const b = this.savedConfigBackup, p = this.previewConfig;
-			if (b && p && this.status.isRunning && (p.rate !== b.rate || p.pingsPerSecond !== b.pingsPerSecond))
-				this.store.setPingRate(b.guid, b.rate, b.pingsPerSecond);
+			if (b && p && this.status.isRunning && p.pingIntervalMs !== b.pingIntervalMs)
+				this.store.setPingInterval(b.guid, b.pingIntervalMs);
 			this.previewConfig = null;
 			this.savedConfigBackup = null;
 			this.showConfigEditor = false;
@@ -244,8 +244,8 @@ export default {
 			if (!this.savedConfigBackup) return;
 			this.previewConfig = config;
 			const b = this.savedConfigBackup;
-			if (this.status.isRunning && (config.rate !== b.rate || config.pingsPerSecond !== b.pingsPerSecond))
-				this.store.setPingRate(b.guid, config.rate, config.pingsPerSecond);
+			if (this.status.isRunning && config.pingIntervalMs !== b.pingIntervalMs)
+				this.store.setPingInterval(b.guid, config.pingIntervalMs);
 		},
 		onConfigDelete(guid)
 		{

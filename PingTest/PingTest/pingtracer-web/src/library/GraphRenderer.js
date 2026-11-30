@@ -1478,7 +1478,7 @@ export class GraphRenderer
 			row.pendX1 = -1;
 			const s = row.session;
 			// Shade pings awaiting a reply, but only on rows that are still being probed (not beyond the destination).
-			const probed = s.meta.running && !(s.meta.mode === 'trace' && s.meta.destTtl > 0 && row.ttl > s.meta.destTtl);
+			const probed = s.meta.running && !s.meta.paused && !(s.meta.mode === 'trace' && s.meta.destTtl > 0 && row.ttl > s.meta.destTtl);
 			if (probed && !row.collapsed)
 			{
 				const pendingFrom = now - (s.meta.timeoutMs || 4000) - (s.meta.intervalMs || 1000);
@@ -2281,7 +2281,7 @@ export class GraphRenderer
 		for (const row of this.rows)
 		{
 			const s = row.session;
-			const probed = s.meta.running && !(s.meta.mode === 'trace' && s.meta.destTtl > 0 && row.ttl > s.meta.destTtl);
+			const probed = s.meta.running && !s.meta.paused && !(s.meta.mode === 'trace' && s.meta.destTtl > 0 && row.ttl > s.meta.destTtl);
 			if (row.collapsed || !probed) continue;
 			const top = row.y0 + row.strip, bottom = row.y0 + row.plotH, h = bottom - top;
 			if (h <= 0) continue;

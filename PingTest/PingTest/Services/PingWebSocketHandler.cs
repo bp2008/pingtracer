@@ -462,6 +462,8 @@ namespace PingTracer.Services
 				destTtl = s.DestinationTtl,
 				repliedTtls = s.GetRepliedTtls(),
 				running = s.IsRunning,
+				// Running, but sending no pings (the configuration's ping rate is 0).
+				paused = s.IsRunning && s.IsPaused,
 				readOnly = s.IsReadOnly,
 			});
 		}
@@ -673,11 +675,17 @@ namespace PingTracer.Services
 					case "deleteConfig":
 						HandleDeleteConfig(msg.Value<string>("guid"));
 						break;
-					case "setPingRate":
+					case "setPingInterval":
 						{
+							// Previews an edited interval on the running configuration (and reverts it when the edit is cancelled).
 							string guid = msg.Value<string>("guid");
+							if (!TryReadPingIntervalMs(msg, "intervalMs", out int? intervalMs, out string error) || intervalMs == null)
+							{
+								client.EnqueueJson(Json(new { type = "error", message = error ?? PingIntervalError }));
+								break;
+							}
 							if (guid != null && runtimes.TryGetValue(guid, out ConfigRuntime rt))
-								rt.Run?.SetPingDelay(msg.Value<int>("rate"), msg.Value<bool>("pingsPerSecond"));
+								rt.Run?.SetPingInterval(intervalMs.Value);
 						}
 						break;
 					case "saveSettings":
@@ -915,8 +923,13 @@ namespace PingTracer.Services
 			}
 			if (string.IsNullOrWhiteSpace(cfg.displayName))
 				cfg.displayName = cfg.GetHostString();
-			cfg.rate = Math.Clamp(IntOrNull(t, "rate") ?? cfg.rate, 1, 100);
-			cfg.pingsPerSecond = t.Value<bool?>("pingsPerSecond") ?? cfg.pingsPerSecond;
+			if (!TryReadPingIntervalMs(t, "pingIntervalMs", out int? intervalMs, out string intervalError))
+			{
+				BroadcastError(intervalError);
+				return;
+			}
+			cfg.pingIntervalMs = intervalMs ?? cfg.pingIntervalMs;
+			cfg.pingIntervalCustom = t.Value<bool?>("pingIntervalCustom") ?? cfg.pingIntervalCustom;
 			cfg.doTraceRoute = t.Value<bool?>("doTraceRoute") ?? cfg.doTraceRoute;
 			cfg.reverseDnsLookup = t.Value<bool?>("reverseDnsLookup") ?? cfg.reverseDnsLookup;
 			cfg.preferIPv4 = t.Value<bool?>("preferIPv4") ?? cfg.preferIPv4;
@@ -946,6 +959,9 @@ namespace PingTracer.Services
 				cfg.upperLimit = cfg.lowerLimit + 1;
 
 			PingConfigurations.SaveSingleConfiguration(cfg);
+			// A running configuration pings at the saved rate from now on (the editor's preview has usually set it already).
+			if (runtimes.TryGetValue(cfg.guid, out ConfigRuntime running) && running.Run is PingSession run && run.IsRunning)
+				run.SetPingInterval(cfg.pingIntervalMs);
 			Broadcast(BuildConfigurationsJson());
 			// Only the client that saved it: a pane there may be waiting to show a new configuration.
 			client.EnqueueJson(Json(new { type = "configSaved", guid = cfg.guid, rid = requestId }));
@@ -973,6 +989,44 @@ namespace PingTracer.Services
 			if (v == null || (v.Type != JTokenType.Integer && v.Type != JTokenType.Float)) return null;
 			double d = v.Value<double>();
 			return double.IsFinite(d) ? (long)Math.Clamp(Math.Round(d), -1e15, 1e15) : null;
+		}
+
+		private static readonly string PingIntervalError = "The ping interval must be a whole number of milliseconds from "
+			+ PingConfiguration.MinPingIntervalMs + " to " + PingConfiguration.MaxPingIntervalMs + " (one day), or 0 to pause.";
+
+		/// <summary>
+		/// Reads a ping interval field (see <see cref="PingConfiguration.pingIntervalMs"/>).  Returns false, with an error
+		/// message, if the field is present but is not a whole number of milliseconds that is 0 (paused) or from
+		/// <see cref="PingConfiguration.MinPingIntervalMs"/> to <see cref="PingConfiguration.MaxPingIntervalMs"/>.  A missing
+		/// (or null) field is valid and reads as null.
+		/// </summary>
+		internal static bool TryReadPingIntervalMs(JToken t, string name, out int? intervalMs, out string error)
+		{
+			intervalMs = null;
+			error = null;
+			JToken v = t?[name];
+			if (v == null || v.Type == JTokenType.Null)
+				return true;
+			long ms;
+			if (v.Type == JTokenType.Integer)
+				ms = v.Value<long>();
+			else if (v.Type == JTokenType.Float && double.IsFinite(v.Value<double>()) && Math.Floor(v.Value<double>()) == v.Value<double>()
+				&& Math.Abs(v.Value<double>()) < 1e15)
+				ms = (long)v.Value<double>();
+			else if (v.Type == JTokenType.String && long.TryParse(v.Value<string>(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long parsed))
+				ms = parsed;
+			else
+			{
+				error = PingIntervalError;
+				return false;
+			}
+			if (!PingConfiguration.IsValidPingIntervalMs(ms))
+			{
+				error = PingIntervalError;
+				return false;
+			}
+			intervalMs = (int)ms;
+			return true;
 		}
 
 		/// <summary>Reads an integer field, accepting numbers or numeric strings; anything else (missing, empty, not a number) is null.</summary>
@@ -1150,8 +1204,8 @@ namespace PingTracer.Services
 				guid = cfg.guid,
 				displayName = cfg.displayName,
 				hosts = cfg.hosts?.Select(h => h.hostname).ToList() ?? new List<string>(),
-				rate = cfg.rate,
-				pingsPerSecond = cfg.pingsPerSecond,
+				pingIntervalMs = cfg.pingIntervalMs,
+				pingIntervalCustom = cfg.pingIntervalCustom,
 				doTraceRoute = cfg.doTraceRoute,
 				reverseDnsLookup = cfg.reverseDnsLookup,
 				preferIPv4 = cfg.preferIPv4,

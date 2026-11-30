@@ -18,8 +18,7 @@ namespace PingTracer.Tests
 			PingConfiguration cfg = new PingConfiguration
 			{
 				hosts = hosts.Select(h => new Host { hostname = h }).ToList(),
-				rate = 10,
-				pingsPerSecond = true,
+				pingIntervalMs = 100,
 				doTraceRoute = false,
 				reverseDnsLookup = false,
 			};
@@ -129,6 +128,49 @@ namespace PingTracer.Tests
 			{
 				run.RefreshTargets();
 				Assert.Equal(1, lookups); // only the one at Start
+			}
+			finally
+			{
+				await run.StopAsync();
+			}
+		}
+
+		[Fact]
+		public async Task PausedConfigurationRunsWithoutPingingAndResumesWhenTheRateIsRaised()
+		{
+			PingSession run = Create("198.51.100.1");
+			run.Configuration.pingIntervalMs = 0;
+			EchoPinger pinger = new EchoPinger();
+			run.PingerFactory = _ => pinger;
+			List<string> statuses = new List<string>();
+			run.StatusChanged += st => { lock (statuses) statuses.Add(st); };
+			Assert.True(run.Start());
+			try
+			{
+				Assert.True(run.IsRunning);
+				MonitoringSession s = Assert.Single(run.Sessions);
+				Assert.True(s.IsRunning);
+				Assert.True(s.IsPaused);
+				Assert.Equal(PingSession.PausedSessionIntervalMs, s.IntervalMs);
+				lock (statuses) Assert.Equal("Paused", statuses[statuses.Count - 1]);
+				await Task.Delay(300);
+				lock (pinger.SentTo) Assert.Empty(pinger.SentTo);
+
+				run.SetPingInterval(100);
+				Assert.False(s.IsPaused);
+				Assert.Equal(100, s.IntervalMs);
+				lock (statuses) Assert.Equal("Running", statuses[statuses.Count - 1]);
+				Assert.True(SpinWait.SpinUntil(() => { lock (pinger.SentTo) return pinger.SentTo.Count >= 2; }, 2000));
+
+				run.SetPingInterval(0);
+				Assert.True(s.IsPaused);
+				Assert.Equal(100, s.IntervalMs); // keeps the interval its data was recorded at
+				lock (statuses) Assert.Equal("Paused", statuses[statuses.Count - 1]);
+				Assert.Equal(0, run.Configuration.pingIntervalMs);
+
+				Assert.Throws<ArgumentOutOfRangeException>(() => run.SetPingInterval(99));
+				Assert.Throws<ArgumentOutOfRangeException>(() => run.SetPingInterval(86_400_001));
+				Assert.True(s.IsPaused);
 			}
 			finally
 			{
