@@ -38,8 +38,9 @@
 				<div class="field">
 					<label>Log size limit</label>
 					<input type="number" min="1" max="1000000" v-model.number="form.logSizeLimitMB" /> MB
-					<div class="help">PingTracer's own log files (one per month) are kept under this size; the oldest lines are deleted
-						first. This applies at once. Folder: {{ settings.logDirectory }}</div>
+					<div class="help">The combined size of all of PingTracer's own log files (a new one each month). When they exceed it,
+						the oldest log files are deleted, and then the oldest lines of the last one. This applies at once. Folder:
+						{{ settings.logDirectory }}</div>
 				</div>
 				<p class="muted">Other changes apply the next time monitoring starts.</p>
 			</div>
