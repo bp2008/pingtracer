@@ -41,6 +41,7 @@ namespace PingTracer
 				Settings.DataFolderOverride = cl.DataFolder;
 			Globals.InitializeApplicationData(null);
 			Globals.SetWritableDirectory(Settings.SettingsFolderPath);
+			Globals.SetLoggerMonthly(Settings.SettingsFolderPath + "Logs/");
 			Logger.CatchAll();
 
 			if (cl.ServiceCommand != null)
@@ -89,6 +90,7 @@ namespace PingTracer
 		{
 			settings = new Settings();
 			settings.Load();
+			SetLogSizeLimit(settings.logSizeLimitMB);
 			// One-time migration from legacy HostSettings to PingConfigurations
 			PingConfigurations.MigrateFromSettings(settings);
 
@@ -111,6 +113,18 @@ namespace PingTracer
 			webServer = null;
 			// Windows allows only a few seconds for this when it shuts down (see MainForm.WndProc, PingTracerService.OnShutdown).
 			Logger.Info("Monitoring stopped and all data saved in " + sw.ElapsedMilliseconds + " ms.");
+		}
+
+		/// <summary>
+		/// Keeps the log files in the data folder's Logs folder under this size: culls them now (on a background thread) and every
+		/// day at midnight, but only while this process holds the <see cref="InstanceLock"/>, because other processes (such as the
+		/// window that controls the background service) log to the same folder.
+		/// </summary>
+		/// <param name="sizeLimitMB">The size limit, in megabytes of 1,000,000 bytes.</param>
+		public static void SetLogSizeLimit(int sizeLimitMB)
+		{
+			if (Globals.MonthlyLogDirectory != null) // Not set in tests.
+				Logger.StartLogCullingBackgroundThread(sizeLimitMB, () => InstanceLock.IsHeld);
 		}
 
 		private static int? GetPortFromEnvironment()

@@ -35,6 +35,12 @@
 						running does not count, so stopping it never loses data; older data is deleted while it runs. This applies at
 						once, also to configurations that are running.</div>
 				</div>
+				<div class="field">
+					<label>Log size limit</label>
+					<input type="number" min="1" max="1000000" v-model.number="form.logSizeLimitMB" /> MB
+					<div class="help">PingTracer's own log files (one per month) are kept under this size; the oldest lines are deleted
+						first. This applies at once. Folder: {{ settings.logDirectory }}</div>
+				</div>
 				<p class="muted">Other changes apply the next time monitoring starts.</p>
 			</div>
 			<div v-if="error" class="form-error" role="alert">{{ error }}</div>
@@ -89,6 +95,8 @@ export default {
 				this.error = 'Maximum hops must be a whole number from 1 to 255.';
 			else if (!inRange(f.payloadBytes, 0, 65500))
 				this.error = 'The payload size must be a whole number of bytes from 0 to 65500.';
+			else if (!inRange(f.logSizeLimitMB, 1, 1000000))
+				this.error = 'The log size limit must be a whole number of megabytes from 1 to 1000000.';
 			else
 			{
 				this.error = '';

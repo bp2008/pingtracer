@@ -978,6 +978,8 @@ namespace PingTracer.Services
 
 		public const long MinRetentionSeconds = 600;
 		public const long MaxRetentionSeconds = 400L * 86400;
+		/// <summary>Largest log size limit (1 TB), in megabytes.</summary>
+		public const int MaxLogSizeLimitMB = 1000000;
 
 		private string DataIdentity(PingConfiguration cfg)
 			=> string.Join("|", PingSession.GetSessionKeys(cfg).Select(k => k.hostKey + "/" + k.mode)) + "#" + settings.RetentionSecondsFor(cfg);
@@ -1100,8 +1102,12 @@ namespace PingTracer.Services
 		{
 			if (t == null) return;
 			long oldRetention, newRetention;
+			int oldLogLimit, newLogLimit;
 			lock (settingsLock)
 			{
+				oldLogLimit = settings.logSizeLimitMB;
+				settings.logSizeLimitMB = Math.Clamp(IntOrNull(t, "logSizeLimitMB") ?? settings.logSizeLimitMB, 1, MaxLogSizeLimitMB);
+				newLogLimit = settings.logSizeLimitMB;
 				settings.pingTimeoutMs = Math.Clamp(IntOrNull(t, "pingTimeoutMs") ?? settings.pingTimeoutMs, 200, 30000);
 				settings.maxHopsDefault = Math.Clamp(IntOrNull(t, "maxHops") ?? settings.maxHopsDefault, 1, 255);
 				settings.pingPayloadSizeBytes = Math.Clamp(IntOrNull(t, "payloadBytes") ?? settings.pingPayloadSizeBytes, 0, 65500);
@@ -1112,6 +1118,8 @@ namespace PingTracer.Services
 				settings.Save();
 			}
 			Broadcast(BuildSettingsJson());
+			if (newLogLimit != oldLogLimit)
+				Program.SetLogSizeLimit(newLogLimit); // Culls now if the limit is exceeded.
 			// Runs in progress apply the new global retention themselves (see PingSession).  Saved data that is loaded but not
 			// running was loaded with the old one; reload it for the configurations that use the global setting.
 			if (newRetention != oldRetention && !runtimes.IsEmpty)
@@ -1258,6 +1266,8 @@ namespace PingTracer.Services
 				saveSessionData = settings.saveSessionData,
 				dataRetentionSeconds = settings.globalDataRetentionSeconds,
 				dataDirectory = Path.GetFullPath(DataDirectory),
+				logSizeLimitMB = settings.logSizeLimitMB,
+				logDirectory = Globals.MonthlyLogDirectory == null ? null : Path.GetFullPath(Globals.MonthlyLogDirectory),
 			});
 		}
 

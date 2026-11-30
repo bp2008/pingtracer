@@ -57,6 +57,12 @@ namespace PingTracer
 		/// </summary>
 		public long globalDataRetentionSeconds = (long)TimeSpan.FromDays(30).TotalSeconds;
 
+		/// <summary>
+		/// Size limit of the log files in the data folder's Logs folder (one per month), in megabytes of 1,000,000 bytes.  The
+		/// oldest are deleted to stay under it (see <see cref="Program.SetLogSizeLimit"/>).
+		/// </summary>
+		public int logSizeLimitMB = 100;
+
 		/// <summary>Largest TTL the route monitor will ever probe.</summary>
 		public int maxHopsDefault = 30;
 
