@@ -47,3 +47,24 @@ export function formatBytes(n)
 	if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
 	return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
 }
+
+const DAY = 86400;
+
+/** Describes a graph data retention period given in seconds, e.g. "6 hours", "1 week", "2.5 days". */
+export function formatRetention(sec)
+{
+	const named = { 3600: '1 hour', [DAY]: '1 day', [7 * DAY]: '1 week', [365 * DAY]: '1 year' };
+	if (named[sec]) return named[sec];
+	return sec >= DAY ? `${+(sec / DAY).toFixed(1)} days` : `${+(sec / 3600).toFixed(1)} hours`;
+}
+
+/**
+ * The choices for "Keep graph data for", in seconds, ascending: the usual periods, and `current` too if it is not one of
+ * them (a value set by hand in the settings file).
+ */
+export function retentionChoices(current)
+{
+	const opts = [3600, 6 * 3600, DAY, 3 * DAY, 7 * DAY, 30 * DAY, 90 * DAY, 365 * DAY];
+	if (current > 0 && !opts.includes(current)) opts.push(current);
+	return opts.sort((a, b) => a - b).map(v => ({ v, label: formatRetention(v) }));
+}

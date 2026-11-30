@@ -207,6 +207,19 @@ namespace PingTracer.Tests
 		}
 
 		[Fact]
+		public void ConfigurationRetentionInheritsTheGlobalSettingUnlessOverridden()
+		{
+			Settings settings = new Settings { dataRetentionSeconds = 3 * 86400 };
+			PingConfiguration cfg = new PingConfiguration();
+			Assert.Equal(0, cfg.dataRetentionOverrideSeconds); // new configurations use the global setting
+			Assert.Equal(3 * 86400, settings.RetentionSecondsFor(cfg));
+			settings.dataRetentionSeconds = 3600;
+			Assert.Equal(3600, settings.RetentionSecondsFor(cfg));
+			cfg.dataRetentionOverrideSeconds = 7 * 86400;
+			Assert.Equal(7 * 86400, settings.RetentionSecondsFor(cfg));
+		}
+
+		[Fact]
 		public void RetentionCountsMonitoringTimeNotCalendarTime()
 		{
 			// One hour a day for 30 days, with one day of retention: the newest 24 runs are kept.

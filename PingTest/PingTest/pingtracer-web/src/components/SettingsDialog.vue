@@ -24,9 +24,18 @@
 				<div class="field">
 					<label class="check"><input type="checkbox" v-model="form.saveSessionData" /> Save graph data to disk</label>
 					<div class="help">Each configuration's graphs are saved (compressed) and reloaded when it is selected, so they continue
-						after PingTracer is closed. How much is kept is set in each configuration. Folder: {{ settings.dataDirectory }}</div>
+						after PingTracer is closed. Folder: {{ settings.dataDirectory }}</div>
 				</div>
-				<p class="muted">Changes apply the next time monitoring starts.</p>
+				<div class="field">
+					<label>Keep graph data for</label>
+					<select v-model.number="form.dataRetentionSeconds">
+						<option v-for="o in retentionOptions" :key="o.v" :value="o.v">{{ o.label }}</option>
+					</select>
+					<div class="help">of monitoring, for every configuration that does not set its own. Time a configuration is not
+						running does not count, so stopping it never loses data; older data is deleted while it runs. This applies at
+						once, also to configurations that are running.</div>
+				</div>
+				<p class="muted">Other changes apply the next time monitoring starts.</p>
 			</div>
 			<div v-if="error" class="form-error" role="alert">{{ error }}</div>
 			<div class="dlg-footer">
@@ -39,6 +48,8 @@
 </template>
 
 <script>
+import { retentionChoices } from '@/library/format';
+
 export default {
 	name: 'SettingsDialog',
 	props: {
@@ -48,6 +59,9 @@ export default {
 	data()
 	{
 		return { form: this.settings ? { ...this.settings } : null, error: '' };
+	},
+	computed: {
+		retentionOptions() { return retentionChoices(this.form?.dataRetentionSeconds); },
 	},
 	watch: {
 		settings(v)

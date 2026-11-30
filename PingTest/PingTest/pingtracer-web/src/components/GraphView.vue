@@ -31,7 +31,7 @@
 				<span class="pause-icon" aria-hidden="true"></span>
 				<span><strong>Live view paused</strong><span class="toast-sub">GO LIVE (right edge) or End to resume</span></span>
 			</div>
-			<div v-if="tip" class="tooltip" :style="tipStyle">
+			<div v-if="tip" ref="tip" class="tooltip" :style="tipStyle">
 				<div class="tip-title">{{ tip.title }}</div>
 				<div class="tip-time">{{ tip.time }}</div>
 				<div v-if="tip.address" class="tip-addr">
@@ -41,6 +41,7 @@
 				<div v-if="tip.multi" class="tip-note">Several addresses answered in this interval (load balancing)</div>
 				<div class="tip-value" :class="tip.valueClass">{{ tip.value }}</div>
 				<div v-for="e in tip.events" :key="e" class="tip-event">⟂ {{ e }}</div>
+				<div v-if="tip.rowStats" class="tip-row" :class="{ lossy: tip.rowLossy }"><span class="tip-row-label">In view:</span> {{ tip.rowStats }}</div>
 				<div v-if="tip.paused" class="tip-paused">⏸ Paused: GO LIVE (right edge) or End to resume</div>
 			</div>
 		</div>
@@ -104,8 +105,12 @@ export default {
 	{
 		return {
 			tip: null,
+			/** The pointer's position for the tooltip, in viewport coordinates. */
 			tipX: 0,
 			tipY: 0,
+			/** The tooltip's size as last rendered, to keep it inside the window. */
+			tipW: 300,
+			tipH: 120,
 			/** See GraphRenderer.liveState. */
 			liveState: null,
 			/** How far behind the newest data a paused view is, e.g. "14 min behind". */
@@ -125,16 +130,29 @@ export default {
 		};
 	},
 	computed: {
+		/**
+		 * The tooltip is positioned in the window, not the pane, so that it can extend beyond a short pane: beside the
+		 * pointer, or on its other side where the window ends.
+		 */
 		tipStyle()
 		{
-			const w = this.$refs.plot ? this.$refs.plot.clientWidth : 1000;
-			const h = this.$refs.plot ? this.$refs.plot.clientHeight : 600;
-			const left = this.tipX + 18 + 300 > w ? Math.max(4, this.tipX - 318) : this.tipX + 18;
-			const top = Math.min(this.tipY + 16, h - 120);
-			return { left: left + 'px', top: Math.max(4, top) + 'px' };
+			const W = window.innerWidth, H = window.innerHeight;
+			const left = this.tipX + 18 + this.tipW > W - 4 ? this.tipX - 18 - this.tipW : this.tipX + 18;
+			const top = this.tipY + 16 + this.tipH > H - 4 ? this.tipY - 12 - this.tipH : this.tipY + 16;
+			return { left: Math.max(4, left) + 'px', top: Math.max(4, top) + 'px' };
 		},
 	},
 	watch: {
+		tip: {
+			flush: 'post',
+			handler()
+			{
+				const el = this.$refs.tip;
+				if (!el) return;
+				if (el.offsetWidth !== this.tipW) this.tipW = el.offsetWidth;
+				if (el.offsetHeight !== this.tipH) this.tipH = el.offsetHeight;
+			},
+		},
 		liveState(state)
 		{
 			// Flash the Go live buttons once a second while paused.  A timer toggling a class repaints only on the
@@ -797,8 +815,9 @@ export default {
 		{
 			if (!this.mouse) { this.tip = null; this.tipKey = ''; return; }
 			const info = this.renderer.hitTest(this.mouse.x, this.mouse.y);
-			this.tipX = this.mouse.x;
-			this.tipY = this.mouse.y;
+			const plot = this.$refs.plot.getBoundingClientRect();
+			this.tipX = plot.left + this.mouse.x;
+			this.tipY = plot.top + this.mouse.y;
 			if (!info) { this.tip = null; this.tipKey = ''; return; }
 			const title = info.ttl === 0 ? info.sessionName
 				: info.row.unreached ? `Hop ${info.ttl} and beyond: ${info.row.session.meta.target} has not answered`
@@ -847,7 +866,16 @@ export default {
 				swatch,
 				events: info.events,
 				paused: this.liveState === 'behind',
+				// The row's label is too small to read, or left out: repeat its statistics.
+				rowStats: null,
+				rowLossy: false,
 			};
+			const shrunk = this.renderer.rowStatsShrunk(info.row);
+			if (shrunk)
+			{
+				tip.rowStats = shrunk.split(/\s{2,}/).join(' · ');
+				tip.rowLossy = info.row.stats.n > 0 && info.row.stats.lost > 0;
+			}
 			const key = JSON.stringify(tip);
 			if (key !== this.tipKey)
 			{
@@ -1172,8 +1200,8 @@ export default {
 }
 
 .tooltip {
-	position: absolute;
-	z-index: 10;
+	position: fixed;
+	z-index: 30;
 	pointer-events: none;
 	background: rgba(18, 18, 26, 0.96);
 	border: 1px solid #3c3c50;
@@ -1196,6 +1224,9 @@ export default {
 .tip-value.warn { color: #ffcf6b; }
 .tip-value.muted { color: #888; }
 .tip-event { color: #4fd0ff; font-size: 11px; margin-top: 2px; }
+.tip-row { color: #b8c4b8; font-size: 11px; margin-top: 4px; padding-top: 3px; border-top: 1px solid #3c3c50; }
+.tip-row.lossy { color: #ff9a9a; }
+.tip-row-label { color: #9a9aac; }
 .tip-paused { color: #ffc36b; font-size: 11px; margin-top: 4px; padding-top: 3px; border-top: 1px solid #3c3c50; }
 .swatch { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; vertical-align: 0; }
 </style>

@@ -50,8 +50,9 @@ namespace PingTracer
 		// --- PingTracer 3 monitoring/retention/persistence settings ---
 
 		/// <summary>
-		/// Legacy global retention.  Retention is now set per configuration (<see cref="PingConfiguration.dataRetentionSeconds"/>);
-		/// this is only read so that old settings files load.
+		/// How much graph data to keep, measured in monitoring time (time a configuration was running), not calendar time, for
+		/// every configuration that does not set its own (<see cref="PingConfiguration.dataRetentionOverrideSeconds"/>).
+		/// See <see cref="RetentionSecondsFor"/>.
 		/// </summary>
 		public long dataRetentionSeconds = (long)TimeSpan.FromDays(1).TotalSeconds;
 
@@ -108,13 +109,12 @@ namespace PingTracer
 		[XmlIgnore]
 		public string DataRoot => Storage.PingDataFile.ResolveDataDirectory(dataDirectory, BPUtil.Globals.WritableDirectoryBase);
 
-		/// <summary>Strongly-typed accessor for <see cref="dataRetentionSeconds"/>.</summary>
-		[XmlIgnore]
-		public TimeSpan DataRetentionPeriod
-		{
-			get => TimeSpan.FromSeconds(dataRetentionSeconds);
-			set => dataRetentionSeconds = (long)value.TotalSeconds;
-		}
+		/// <summary>
+		/// The graph data retention that applies to a configuration, in seconds of monitoring time: its own, or else the global
+		/// <see cref="dataRetentionSeconds"/>.
+		/// </summary>
+		public long RetentionSecondsFor(Tracer.PingConfiguration cfg)
+			=> cfg != null && cfg.dataRetentionOverrideSeconds > 0 ? cfg.dataRetentionOverrideSeconds : dataRetentionSeconds;
 
 		public bool Save()
 		{

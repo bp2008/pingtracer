@@ -61,6 +61,22 @@ const SLIDE_MAX_SCREENS = 3;
 const ZOOM_FADE_FROM = 0.6;
 const FONT_MAIN = '12px "Segoe UI", system-ui, sans-serif';
 const FONT_SMALL = '10.5px "Segoe UI", system-ui, sans-serif';
+/**
+ * CSS pixels of a row (below its address strip) that its label needs at full size (FONT_MAIN): the text without the
+ * padding of its background, which is allowed to spill over when the label shrinks (see _drawOverlay).
+ */
+const LABEL_ROOM = 15;
+/** CSS pixels a collapsed row needs to show its label at full size (FONT_SMALL). */
+const COLLAPSED_LABEL_ROOM = 13;
+/** Text that would be smaller than this many device pixels is left out: it could not be read. */
+const MIN_TEXT_DEV_PX = 5;
+
+/** The label font at a scale `s` (at most 1) of its full size. */
+function labelFont(s, small)
+{
+	if (s >= 1) return small ? FONT_SMALL : FONT_MAIN;
+	return `${+((small ? 10.5 : 12) * s).toFixed(3)}px "Segoe UI", system-ui, sans-serif`;
+}
 
 /**
  * The starfield shown where the view extends before the oldest or after the newest data.  Generated from a fixed seed,
@@ -213,6 +229,10 @@ export class GraphRenderer
 		this.focusMs = null;
 		/** Whether every column in view was loaded at the last frame. */
 		this.viewLoaded = true;
+		/** Whether rows are separated by a line of device pixels (not when they are very thin: see _computeRows). */
+		this.separators = true;
+		/** Row key → the statistics text of a row whose label is drawn smaller than usual or left out (see _drawOverlay). */
+		this.shrunkStats = new Map();
 		/** The sessions whose columns in view were all loaded at the last frame. */
 		this.loadedSessions = new Set();
 		/** Whether a displayed session was monitoring at the last metadata change (see _onData). */
@@ -1163,17 +1183,18 @@ export class GraphRenderer
 			rows.push(...sessionRows);
 		}
 
-		// Assign heights (device pixels).
+		// Assign heights (device pixels).  The rows share the height, with no minimum: however many there are, all of them
+		// stay on screen (down to a device pixel each), and their text shrinks to suit (see _drawOverlay).  Collapsed rows
+		// are thinner, but never taller than the others.  Rows thinner than 3 device pixels go without separators.
 		const dpr = this.dpr;
 		const H = this.H;
-		const sep = 1;
-		const collapsedH = Math.round(15 * dpr);
+		this.separators = rows.length === 0 || H / rows.length >= 3;
+		const sep = this.separators ? 1 : 0;
+		const seps = Math.max(0, rows.length - 1) * sep;
+		const collapsedH = Math.max(1, Math.min(Math.round(15 * dpr), Math.floor((H - seps) / Math.max(1, rows.length))));
 		const nCollapsed = rows.filter(r => r.collapsed).length;
 		const nNormal = rows.length - nCollapsed;
-		const seps = Math.max(0, rows.length - 1) * sep;
-		let normalH = nNormal > 0 ? Math.floor((H - seps - nCollapsed * collapsedH) / nNormal) : 0;
-		const minNormal = Math.round(18 * dpr);
-		if (normalH < minNormal) normalH = minNormal;
+		const normalH = nNormal > 0 ? Math.max(1, Math.floor((H - seps - nCollapsed * collapsedH) / nNormal)) : 0;
 		let extra = nNormal > 0 ? Math.max(0, H - seps - nCollapsed * collapsedH - normalH * nNormal) : 0;
 		let y = 0;
 		const stripH = Math.max(2, Math.round(3 * dpr));
@@ -1185,7 +1206,8 @@ export class GraphRenderer
 			row.y0 = y;
 			row.plotH = h;
 			row.h = h + (i < rows.length - 1 ? sep : 0);
-			row.strip = !row.collapsed && row.session.addressCountAtHop(row.ttl) > 1 ? stripH : 0;
+			// The address strip gives way in short rows: at most a quarter of the row.
+			row.strip = !row.collapsed && row.session.addressCountAtHop(row.ttl) > 1 ? Math.min(stripH, Math.max(1, Math.floor(h / 4))) : 0;
 			y += row.h;
 			this._computeScale(row, cfg);
 		}
@@ -1286,7 +1308,7 @@ export class GraphRenderer
 		for (let i = 0; i < rows.length; i++)
 		{
 			const row = rows[i];
-			const sep = i < rows.length - 1 && row.h >= 2 ? 1 : 0;
+			const sep = i < rows.length - 1 && row.h >= 2 && this.separators ? 1 : 0;
 			row.plotH = row.h - sep;
 			row.strip = row.collapsed ? 0 : Math.max(0, Math.min(row.plotH - 1, Math.round(row.stripF)));
 			row.yWorse = this._rowY(row, cfg.worseThreshold ?? 200);
@@ -1688,12 +1710,32 @@ export class GraphRenderer
 	{
 		const { cfg } = rc_;
 		const dpr = this.dpr;
+		// Text shrinks in rows too short for it.  Rows of a kind share the size that suits the shortest of them in the
+		// target layout, so the text is one size (rows differ by a pixel); a row that is shorter for the moment (growing
+		// in or shrinking away, see _layoutFrame), or has an address strip to make room for, shrinks its text further.
+		let fullRoom = Infinity, stripRoom = Infinity, collapsedRoom = Infinity;
+		for (const r of this.targetRows)
+		{
+			if (r.collapsed) collapsedRoom = Math.min(collapsedRoom, r.plotH / dpr);
+			else if (r.strip) stripRoom = Math.min(stripRoom, (r.plotH - r.strip) / dpr);
+			else fullRoom = Math.min(fullRoom, r.plotH / dpr);
+		}
+		if (fullRoom === Infinity) fullRoom = stripRoom;
+		const scaleFor = (room, full, shared) =>
+		{
+			let s = Math.min(1, room / full, shared / full);
+			s = Math.floor(s * 32) / 32; // a few sizes, rather than one per pixel of height
+			return s * 12 * dpr < MIN_TEXT_DEV_PX ? 0 : s;
+		};
 		const labels = [];
+		const shrunk = new Map();
 		for (const row of this.rows)
 		{
 			if (row.collapsed)
 			{
-				labels.push({ collapsed: true, y0: row.y0, plotH: row.plotH, text: `${row.ttl}  ${this._rowName(row, cfg) || '* no reply'}` });
+				const scale = scaleFor(row.plotH / dpr, COLLAPSED_LABEL_ROOM, collapsedRoom);
+				if (scale > 0)
+					labels.push({ collapsed: true, scale, y0: row.y0, plotH: row.plotH, text: `${row.ttl}  ${this._rowName(row, cfg) || '* no reply'}` });
 				continue;
 			}
 			const st = row.stats;
@@ -1706,19 +1748,26 @@ export class GraphRenderer
 			if ((cfg.drawJitter ?? false) && st.jitterN > 0) ints.push(`jitter ${Math.round(st.jitterSum / st.jitterN)}`);
 			if ((cfg.drawMinMax ?? false) && st.succ > 0) ints.push(`min ${st.min}`, `max ${st.max}`);
 			if (ints.length) parts.push(ints.join('  '));
+			const stats = parts.filter(p => p).join('   ');
+			const scale = scaleFor((row.plotH - row.strip) / dpr, LABEL_ROOM, fullRoom);
+			// The tooltip shows what is hard to read or left out (see rowStatsShrunk).
+			if (scale < 1 && stats) shrunk.set(row.key, stats);
+			if (scale === 0) continue;
 			const hasSwatch = row.strip && row.labelAddr !== ADDR_NONE;
 			labels.push({
+				scale,
 				y0: row.y0, plotH: row.plotH, strip: row.strip,
 				prefix: row.ttl === 0 ? '' : `${row.ttl}  `,
 				name: this._rowName(row, cfg),
 				others: row.votes.size - 1,
-				stats: parts.filter(p => p).join('   '),
+				stats,
 				dim: st.n === 0,
 				lossy: st.n > 0 && st.lost > 0,
 				swatch: hasSwatch ? ADDRESS_PALETTE_CSS[s_addrIndex(row, row.labelAddr) % ADDRESS_PALETTE_CSS.length] : null,
 				limits: cfg.drawLimitText ? [String(Math.round(row.hi)), String(Math.round(row.lo))] : null,
 			});
 		}
+		this.shrunkStats = shrunk;
 		const key = JSON.stringify([this.W, this.H, dpr, this.emptyMessage, labels]);
 		if (key === this.labelKey) return;
 		this.labelKey = key;
@@ -1734,8 +1783,8 @@ export class GraphRenderer
 		for (const l of labels)
 		{
 			const yCss = l.y0 / dpr;
-			// A row growing in or shrinking away (see _layoutFrame) may be too short for its label: keep it inside the row.
-			const clip = l.plotH / dpr < (l.collapsed ? 13 : 18 + (l.strip || 0) / dpr);
+			// Keep the label inside its row: a shrunk label's background (and possibly its text) does not quite fit.
+			const clip = l.scale < 1 || l.plotH / dpr < (l.collapsed ? COLLAPSED_LABEL_ROOM : LABEL_ROOM + 2 + l.strip / dpr);
 			if (clip)
 			{
 				ctx.save();
@@ -1765,32 +1814,34 @@ export class GraphRenderer
 	{
 		const dpr = this.dpr;
 		{
+			const k = l.scale;
 			if (l.collapsed)
 			{
-				setFont(ctx, FONT_SMALL);
+				setFont(ctx, labelFont(k, true));
 				ctx.fillStyle = '#6c6c78';
-				ctx.fillText(l.text, 5, yCss + Math.max(0, (l.plotH / dpr - 11) / 2));
+				ctx.fillText(l.text, 5 * k, yCss + Math.max(0, (l.plotH / dpr - 11 * k) / 2));
 				return;
 			}
-			setFont(ctx, FONT_MAIN);
+			setFont(ctx, labelFont(k, false));
 			const othersText = l.others > 0 ? `  +${l.others}` : '';
 			const statsW = l.stats ? textWidth(ctx, l.stats) : 0;
 			const othersW = othersText ? textWidth(ctx, othersText) : 0;
-			const swatchW = l.swatch ? 12 : 0;
+			const swatchW = l.swatch ? 12 * k : 0;
+			const gap = 16 * k;
 			// In a narrow window, shorten the name rather than push the statistics out of view.
-			const nameRoom = wCss - 14 - swatchW - othersW - (l.stats ? statsW + 16 : 0) - textWidth(ctx, l.prefix);
-			const head = l.prefix + fitText(ctx, l.name, Math.max(nameRoom, 40));
+			const nameRoom = wCss - 14 * k - swatchW - othersW - (l.stats ? statsW + gap : 0) - textWidth(ctx, l.prefix);
+			const head = l.prefix + fitText(ctx, l.name, Math.max(nameRoom, 40 * k));
 			const headW = textWidth(ctx, head);
-			const y = yCss + l.strip / dpr + 2;
+			const y = yCss + l.strip / dpr + 2 * k;
 			ctx.fillStyle = 'rgba(0,0,0,0.62)';
-			ctx.fillRect(1, y - 1, headW + othersW + (l.stats ? statsW + 16 : 0) + 8 + swatchW, 16);
-			let x = 5;
+			ctx.fillRect(1, y - k, headW + othersW + (l.stats ? statsW + gap : 0) + 8 * k + swatchW, 16 * k);
+			let x = 5 * k;
 			if (l.swatch)
 			{
 				// Swatch matching the address strip color.
 				ctx.fillStyle = l.swatch;
-				ctx.fillRect(x, y + 3, 8, 8);
-				x += 12;
+				ctx.fillRect(x, y + 3 * k, 8 * k, 8 * k);
+				x += 12 * k;
 			}
 			ctx.fillStyle = l.dim ? '#9a9aa6' : '#f0f0f0';
 			ctx.fillText(head, x, y);
@@ -1804,12 +1855,12 @@ export class GraphRenderer
 			if (l.stats)
 			{
 				ctx.fillStyle = l.lossy ? '#ff9a9a' : '#b8c4b8';
-				ctx.fillText(l.stats, x + 16, y);
+				ctx.fillText(l.stats, x + gap, y);
 			}
 			if (l.limits)
 			{
 				const [hiT, loT] = l.limits;
-				setFont(ctx, FONT_SMALL);
+				setFont(ctx, labelFont(k, true));
 				ctx.fillStyle = '#c0c0c0';
 				ctx.fillText(hiT, wCss - textWidth(ctx, hiT) - 4, y);
 				ctx.textBaseline = 'bottom';
@@ -2264,6 +2315,15 @@ export class GraphRenderer
 		for (const row of this.rows)
 			if (yDev >= row.y0 && yDev < row.y0 + row.h) return row;
 		return null;
+	}
+
+	/**
+	 * The statistics (over the view) that a row's label shows, if the row is too short to show them at their usual size;
+	 * otherwise null.
+	 */
+	rowStatsShrunk(row)
+	{
+		return this.shrunkStats.get(row.key) ?? null;
 	}
 
 	/** Describes what is under a CSS-pixel position, for the tooltip. */

@@ -89,8 +89,11 @@ namespace PingTracer.Services
 			HostResolver = (host, current) => (ResolveHost(host, Configuration.preferIPv4, out string displayName, current), displayName);
 		}
 
-		/// <summary>Monitoring time to keep, from the configuration.</summary>
-		private long RetentionMs => Math.Max(60, Configuration.dataRetentionSeconds) * 1000L;
+		/// <summary>
+		/// Monitoring time to keep: the configuration's own, or else the global setting (read every time, so changing the global
+		/// setting applies to a run in progress).
+		/// </summary>
+		private long RetentionMs => Math.Max(60, settings.RetentionSecondsFor(Configuration)) * 1000L;
 
 		private bool SaveToDisk => data != null && settings.saveSessionData;
 

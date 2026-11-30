@@ -125,7 +125,7 @@ namespace PingTracer.Services
 		{
 			string guid = cfg.guid;
 			List<(string, SessionMode)> keys = PingSession.GetSessionKeys(cfg);
-			long retentionMs = Math.Max(60, cfg.dataRetentionSeconds) * 1000L;
+			long retentionMs = Math.Max(60, settings.RetentionSecondsFor(cfg)) * 1000L;
 			string displayName = cfg.displayName;
 			Task<ConfigDataSet> load;
 			lock (rt.Lock)
@@ -935,9 +935,10 @@ namespace PingTracer.Services
 			cfg.ScalingMethodID = IntOrNull(t, "scalingMethodID") ?? cfg.ScalingMethodID;
 			cfg.logFailures = t.Value<bool?>("logFailures") ?? cfg.logFailures;
 			cfg.logSuccesses = t.Value<bool?>("logSuccesses") ?? cfg.logSuccesses;
-			long? retentionSeconds = t["dataRetentionSeconds"]?.Type is JTokenType.Integer or JTokenType.Float ? (long)t.Value<double>("dataRetentionSeconds") : null;
+			// 0 (or less) means the global setting.
+			long? retentionSeconds = LongOrNull(t, "dataRetentionOverrideSeconds");
 			if (retentionSeconds.HasValue)
-				cfg.dataRetentionSeconds = Math.Clamp(retentionSeconds.Value, MinRetentionSeconds, MaxRetentionSeconds);
+				cfg.dataRetentionOverrideSeconds = retentionSeconds.Value <= 0 ? 0 : Math.Clamp(retentionSeconds.Value, MinRetentionSeconds, MaxRetentionSeconds);
 			cfg.badThreshold = Math.Max(0, cfg.badThreshold);
 			cfg.worseThreshold = Math.Max(0, cfg.worseThreshold);
 			cfg.lowerLimit = Math.Max(0, cfg.lowerLimit);
@@ -962,8 +963,17 @@ namespace PingTracer.Services
 		public const long MinRetentionSeconds = 600;
 		public const long MaxRetentionSeconds = 400L * 86400;
 
-		private static string DataIdentity(PingConfiguration cfg)
-			=> string.Join("|", PingSession.GetSessionKeys(cfg).Select(k => k.hostKey + "/" + k.mode)) + "#" + cfg.dataRetentionSeconds;
+		private string DataIdentity(PingConfiguration cfg)
+			=> string.Join("|", PingSession.GetSessionKeys(cfg).Select(k => k.hostKey + "/" + k.mode)) + "#" + settings.RetentionSecondsFor(cfg);
+
+		/// <summary>Reads a numeric field as a whole number; anything else (missing, not a number) is null.</summary>
+		private static long? LongOrNull(JToken t, string name)
+		{
+			JToken v = t[name];
+			if (v == null || (v.Type != JTokenType.Integer && v.Type != JTokenType.Float)) return null;
+			double d = v.Value<double>();
+			return double.IsFinite(d) ? (long)Math.Clamp(Math.Round(d), -1e15, 1e15) : null;
+		}
 
 		/// <summary>Reads an integer field, accepting numbers or numeric strings; anything else (missing, empty, not a number) is null.</summary>
 		private static int? IntOrNull(JToken t, string name)
@@ -1035,15 +1045,36 @@ namespace PingTracer.Services
 		private void HandleSaveSettings(JToken t)
 		{
 			if (t == null) return;
+			long oldRetention, newRetention;
 			lock (settingsLock)
 			{
 				settings.pingTimeoutMs = Math.Clamp(IntOrNull(t, "pingTimeoutMs") ?? settings.pingTimeoutMs, 200, 30000);
 				settings.maxHopsDefault = Math.Clamp(IntOrNull(t, "maxHops") ?? settings.maxHopsDefault, 1, 255);
 				settings.pingPayloadSizeBytes = Math.Clamp(IntOrNull(t, "payloadBytes") ?? settings.pingPayloadSizeBytes, 0, 65500);
 				settings.saveSessionData = t.Value<bool?>("saveSessionData") ?? settings.saveSessionData;
+				oldRetention = settings.dataRetentionSeconds;
+				settings.dataRetentionSeconds = Math.Clamp(LongOrNull(t, "dataRetentionSeconds") ?? settings.dataRetentionSeconds, MinRetentionSeconds, MaxRetentionSeconds);
+				newRetention = settings.dataRetentionSeconds;
 				settings.Save();
 			}
 			Broadcast(BuildSettingsJson());
+			// Runs in progress apply the new global retention themselves (see PingSession).  Saved data that is loaded but not
+			// running was loaded with the old one; reload it for the configurations that use the global setting.
+			if (newRetention != oldRetention && !runtimes.IsEmpty)
+			{
+				PingConfigurations all = new PingConfigurations();
+				all.Load();
+				foreach (PingConfiguration cfg in all.configurations)
+				{
+					if (cfg.dataRetentionOverrideSeconds > 0 || !runtimes.TryGetValue(cfg.guid, out ConfigRuntime rt))
+						continue;
+					bool reload;
+					lock (rt.Lock)
+						reload = !rt.IsBusy && rt.DataLoad != null;
+					if (reload)
+						BeginLoad(rt, cfg);
+				}
+			}
 		}
 
 		private string DataDirectory => settings.DataRoot;
@@ -1139,7 +1170,7 @@ namespace PingTracer.Services
 				scalingMethodID = cfg.ScalingMethodID,
 				logFailures = cfg.logFailures,
 				logSuccesses = cfg.logSuccesses,
-				dataRetentionSeconds = cfg.dataRetentionSeconds,
+				dataRetentionOverrideSeconds = cfg.dataRetentionOverrideSeconds,
 			};
 		}
 
@@ -1171,6 +1202,7 @@ namespace PingTracer.Services
 				maxHops = settings.maxHopsDefault,
 				payloadBytes = settings.pingPayloadSizeBytes,
 				saveSessionData = settings.saveSessionData,
+				dataRetentionSeconds = settings.dataRetentionSeconds,
 				dataDirectory = Path.GetFullPath(DataDirectory),
 			});
 		}
