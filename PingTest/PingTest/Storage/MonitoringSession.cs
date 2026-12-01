@@ -420,9 +420,51 @@ namespace PingTracer.Storage
 				if (!string.IsNullOrWhiteSpace(displayName))
 					DisplayName = displayName;
 				if (timeoutMs.HasValue)
-					TimeoutMs = timeoutMs.Value;
+					SetTimeoutLocked(timeoutMs.Value);
 				StateChanged?.Invoke(this);
 				return changed;
+			}
+		}
+
+		/// <summary>A timeout that pings sent before the timeout was lowered may still be waiting for, and until when (session ms).</summary>
+		private int earlierTimeoutMs;
+		private long earlierTimeoutUntilMs = long.MinValue;
+
+		/// <summary>Changes the ping timeout, e.g. while running (the monitor's own timeout is changed separately).</summary>
+		public void SetTimeoutMs(int timeoutMs)
+		{
+			lock (DataLock)
+			{
+				if (timeoutMs == TimeoutMs)
+					return;
+				SetTimeoutLocked(timeoutMs);
+				StateChanged?.Invoke(this);
+			}
+		}
+
+		private void SetTimeoutLocked(int timeoutMs)
+		{
+			int longest = LongestPendingTimeoutMs;
+			if (timeoutMs < longest)
+			{
+				// Pings already sent keep the longer timeout; remember it until they have all had their chance to finish.
+				earlierTimeoutMs = longest;
+				earlierTimeoutUntilMs = NowMs + longest;
+			}
+			TimeoutMs = timeoutMs;
+		}
+
+		/// <summary>
+		/// The longest time a ping sent recently may still be waiting for its result: <see cref="TimeoutMs"/>, or a longer timeout
+		/// that was in effect until recently, while pings sent with it can still be in flight.  Records older than this (plus a
+		/// margin) will not change any more.
+		/// </summary>
+		public int LongestPendingTimeoutMs
+		{
+			get
+			{
+				lock (DataLock)
+					return NowMs < earlierTimeoutUntilMs ? Math.Max(TimeoutMs, earlierTimeoutMs) : TimeoutMs;
 			}
 		}
 

@@ -287,7 +287,7 @@ namespace PingTracer.Storage
 
 			lock (session.DataLock)
 			{
-				long stableBefore = final ? long.MaxValue : session.NowMs - (session.TimeoutMs + 2000);
+				long stableBefore = final ? long.MaxValue : session.NowMs - (session.LongestPendingTimeoutMs + 2000);
 				foreach (HopSeries hop in session.GetHops())
 				{
 					List<PingSample> list = new List<PingSample>();
@@ -469,7 +469,15 @@ namespace PingTracer.Storage
 		#endregion
 
 		/// <summary>Writes all remaining data and closes the file.  Call after the monitor has stopped.</summary>
-		public void Dispose()
+		public void Dispose() => Close(final: true);
+
+		/// <summary>
+		/// Stops saving while the session keeps running: writes the records that can no longer change and closes the file.
+		/// Records newer than the ping timeout are not saved.
+		/// </summary>
+		public void StopWhileRunning() => Close(final: false);
+
+		private void Close(bool final)
 		{
 			Unsubscribe();
 			try { flushTimer.Dispose(); } catch { }
@@ -478,7 +486,7 @@ namespace PingTracer.Storage
 				if (disposed)
 					return;
 			}
-			try { Flush(final: true); } catch { }
+			try { Flush(final); } catch { }
 			lock (fileLock)
 			{
 				if (disposed)

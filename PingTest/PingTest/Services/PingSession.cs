@@ -43,7 +43,10 @@ namespace PingTracer.Services
 		private readonly object stateLock = new object();
 		private readonly List<MonitoringSession> sessions = new List<MonitoringSession>();
 		private readonly List<RouteMonitor> monitors = new List<RouteMonitor>();
-		private readonly List<PingDataWriter> writers = new List<PingDataWriter>();
+		/// <summary>The writer saving each session, while saving is on.  Guarded by stateLock; changed only with writerLock held.</summary>
+		private readonly Dictionary<MonitoringSession, PingDataWriter> writers = new Dictionary<MonitoringSession, PingDataWriter>();
+		/// <summary>Held while deciding whether a session gets a writer.  Taken before stateLock.</summary>
+		private readonly object writerLock = new object();
 		private readonly Dictionary<MonitoringSession, LossTracker> lossTrackers = new Dictionary<MonitoringSession, LossTracker>();
 		private Timer pruneTimer;
 		private Timer resolveTimer;
@@ -129,7 +132,7 @@ namespace PingTracer.Services
 		{
 			if (SimulatedNetwork.IsSimulatedHost(host))
 				return new SimulatedNetwork();
-			return new SmartPinger(settings.pingPayloadSizeBytes);
+			return new SmartPinger(() => settings.pingPayloadSizeBytes); // read for every ping, so a change applies at once
 		}
 
 		/// <summary>
@@ -348,21 +351,25 @@ namespace PingTracer.Services
 					return true;
 			}
 			WireSessionEvents(session);
-			PingDataWriter writer = null;
-			if (SaveToDisk)
-				writer = TryCreateWriter(session);
-			lock (stateLock)
+			// Under writerLock, so that turning saving on or off (ApplySettings) cannot miss this session.
+			lock (writerLock)
 			{
-				if (stopRequested && quietFailure)
+				PingDataWriter writer = null;
+				if (SaveToDisk)
+					writer = TryCreateWriter(session);
+				lock (stateLock)
 				{
-					writer?.Dispose();
-					UnwireSessionEvents(session);
-					return true;
+					if (stopRequested && quietFailure)
+					{
+						writer?.Dispose();
+						UnwireSessionEvents(session);
+						return true;
+					}
+					sessions.Add(session);
+					monitors.Add(monitor);
+					hostSessions.Add((host, session));
+					if (writer != null) writers[session] = writer;
 				}
-				sessions.Add(session);
-				monitors.Add(monitor);
-				hostSessions.Add((host, session));
-				if (writer != null) writers.Add(writer);
 			}
 			if (isNew)
 			{
@@ -413,7 +420,7 @@ namespace PingTracer.Services
 			{
 				if (!IsRunning) return; // Start gave up on its own.
 				ms = new List<RouteMonitor>(monitors);
-				ws = new List<PingDataWriter>(writers);
+				ws = new List<PingDataWriter>(writers.Values);
 				monitors.Clear();
 				writers.Clear();
 			}
@@ -469,6 +476,81 @@ namespace PingTracer.Services
 			}
 			if (statusChanged)
 				StatusChanged?.Invoke(RunningStatus);
+		}
+
+		/// <summary>
+		/// Applies changed <see cref="Settings"/> to the run in progress: the ping timeout and maximum hops (for pings sent from
+		/// now on), and saving to disk, which starts or stops for every host.  (The payload size is read for every ping, and the
+		/// retention every time data is pruned, so they need nothing here.)  Hosts that start later read the settings anyway.
+		/// </summary>
+		public void ApplySettings()
+		{
+			int timeoutMs = Math.Clamp(settings.pingTimeoutMs, 200, 30000);
+			int maxHops = settings.maxHopsDefault;
+			List<RouteMonitor> ms;
+			lock (stateLock)
+			{
+				if (!IsRunning || stopRequested)
+					return;
+				ms = new List<RouteMonitor>(monitors);
+			}
+			foreach (RouteMonitor m in ms)
+			{
+				// The session first: it must know about a longer timeout before any ping is sent with it (see PingDataWriter).
+				m.Session.SetTimeoutMs(timeoutMs);
+				m.TimeoutMs = timeoutMs;
+				m.MaxHops = maxHops;
+			}
+			UpdateWriters();
+		}
+
+		/// <summary>Starts saving the sessions that are not being saved, or stops saving all of them, as the settings say.</summary>
+		private void UpdateWriters()
+		{
+			List<PingDataWriter> stopped = new List<PingDataWriter>();
+			int started = 0;
+			lock (writerLock)
+			{
+				List<MonitoringSession> list;
+				lock (stateLock)
+				{
+					if (stopRequested)
+						return;
+					if (!SaveToDisk)
+					{
+						stopped.AddRange(writers.Values);
+						writers.Clear();
+						list = null;
+					}
+					else
+						list = sessions.Where(s => !writers.ContainsKey(s)).ToList();
+				}
+				foreach (MonitoringSession s in list ?? new List<MonitoringSession>())
+				{
+					PingDataWriter w = TryCreateWriter(s);
+					if (w == null)
+						continue;
+					lock (stateLock)
+					{
+						if (stopRequested)
+						{
+							stopped.Add(w);
+							continue;
+						}
+						writers[s] = w;
+					}
+					started++;
+				}
+			}
+			// The monitors keep running, so only the records that can no longer change are written.
+			foreach (PingDataWriter w in stopped)
+			{
+				try { w.StopWhileRunning(); } catch { }
+			}
+			if (started > 0)
+				Log?.Invoke("Saving graph data to disk from now on.");
+			else if (stopped.Count > 0 && !stopRequested)
+				Log?.Invoke("Stopped saving graph data to disk.");
 		}
 
 		private void ReleaseRunLock()

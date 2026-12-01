@@ -398,5 +398,64 @@ namespace PingTracer.Tests
 			AssertSameData(s, r, s.StartUnixMs, 100, 60);
 			Assert.Equal(s.DestinationTtl, r.DestinationTtl);
 		}
+
+		[Fact]
+		public async Task SettingsSavedWhileRunningApplyAtOnce()
+		{
+			PingConfiguration cfg = new PingConfiguration
+			{
+				guid = Guid1,
+				hosts = new List<Host> { new Host { hostname = "sim:demo" } },
+				pingIntervalMs = 100,
+				doTraceRoute = true,
+				reverseDnsLookup = false,
+			};
+			Settings settings = new Settings { saveSessionData = false, pingTimeoutMs = 500 };
+			ConfigDataSet set = new ConfigDataSet(root, Guid1);
+			string[] Segments() => Directory.Exists(ConfigDir) ? Directory.GetFiles(ConfigDir, "*.ptrc") : new string[0];
+			List<string> log = new List<string>();
+			PingSession run = new PingSession(cfg, settings, set, set.TryAcquireRunLock());
+			run.Log += m => { lock (log) log.Add(m); };
+			Assert.True(run.Start());
+			MonitoringSession s = run.Sessions.Single();
+			string file;
+			try
+			{
+				await Task.Delay(500);
+				Assert.Empty(Segments());
+
+				settings.saveSessionData = true;
+				settings.pingTimeoutMs = 300;
+				run.ApplySettings();
+				Assert.Equal(300, s.TimeoutMs);
+				file = Assert.Single(Segments()); // saving started
+				lock (log) Assert.Contains("Saving graph data to disk from now on.", log);
+				run.ApplySettings(); // nothing changed: no second file
+				Assert.Single(Segments());
+
+				// Records are written once they can no longer change (the timeout plus a margin), so run past that.
+				await Task.Delay(3500);
+				settings.saveSessionData = false;
+				run.ApplySettings();
+				lock (log) Assert.Contains("Stopped saving graph data to disk.", log);
+				Assert.True(File.Exists(file));
+				long size = new FileInfo(file).Length;
+				await Task.Delay(500);
+				Assert.Equal(size, new FileInfo(file).Length); // closed while monitoring goes on
+				Assert.True(run.IsRunning);
+			}
+			finally
+			{
+				await run.StopAsync();
+			}
+
+			// What was saved while saving was on can be loaded.
+			ConfigDataSet reloaded = ConfigDataSet.Load(root, Guid1, PingSession.GetSessionKeys(cfg), long.MaxValue / 4);
+			MonitoringSession r = reloaded.Sessions.Single();
+			Assert.Equal(300, r.TimeoutMs);
+			long saved = r.GetHops().Sum(h => h.Count);
+			Assert.True(saved > 0);
+			Assert.True(saved < s.GetHops().Sum(h => h.Count)); // not what was recorded before saving started or after it stopped
+		}
 	}
 }

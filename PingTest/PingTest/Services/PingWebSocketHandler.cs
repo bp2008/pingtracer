@@ -1103,8 +1103,10 @@ namespace PingTracer.Services
 			if (t == null) return;
 			long oldRetention, newRetention;
 			int oldLogLimit, newLogLimit;
+			bool savingTurnedOn;
 			lock (settingsLock)
 			{
+				bool wasSaving = settings.saveSessionData;
 				oldLogLimit = settings.logSizeLimitMB;
 				settings.logSizeLimitMB = Math.Clamp(IntOrNull(t, "logSizeLimitMB") ?? settings.logSizeLimitMB, 1, MaxLogSizeLimitMB);
 				newLogLimit = settings.logSizeLimitMB;
@@ -1112,6 +1114,7 @@ namespace PingTracer.Services
 				settings.maxHopsDefault = Math.Clamp(IntOrNull(t, "maxHops") ?? settings.maxHopsDefault, 1, 255);
 				settings.pingPayloadSizeBytes = Math.Clamp(IntOrNull(t, "payloadBytes") ?? settings.pingPayloadSizeBytes, 0, 65500);
 				settings.saveSessionData = t.Value<bool?>("saveSessionData") ?? settings.saveSessionData;
+				savingTurnedOn = settings.saveSessionData && !wasSaving;
 				oldRetention = settings.globalDataRetentionSeconds;
 				settings.globalDataRetentionSeconds = Math.Clamp(LongOrNull(t, "dataRetentionSeconds") ?? settings.globalDataRetentionSeconds, MinRetentionSeconds, MaxRetentionSeconds);
 				newRetention = settings.globalDataRetentionSeconds;
@@ -1120,15 +1123,31 @@ namespace PingTracer.Services
 			Broadcast(BuildSettingsJson());
 			if (newLogLimit != oldLogLimit)
 				Program.SetLogSizeLimit(newLogLimit); // Culls now if the limit is exceeded.
-			// Runs in progress apply the new global retention themselves (see PingSession).  Saved data that is loaded but not
-			// running was loaded with the old one; reload it for the configurations that use the global setting.
-			if (newRetention != oldRetention && !runtimes.IsEmpty)
+			// Runs in progress take the new ping timeout, maximum hops and saving setting now.  (They read the payload size and
+			// the global retention themselves.)  In the background: starting or stopping saving writes files.
+			foreach (ConfigRuntime rt in runtimes.Values)
+			{
+				PingSession run = rt.Run;
+				if (run != null && run.IsRunning)
+				{
+					Task.Run(() =>
+					{
+						try { run.ApplySettings(); }
+						catch (Exception ex) { Logger.Debug(ex, "PingSession.ApplySettings"); }
+					});
+				}
+			}
+			// Saved data that is loaded but not running was loaded with the old settings: reload it for the configurations whose
+			// data they change (with saving off, nothing was loaded from disk; the retention matters to those using the global one).
+			if ((newRetention != oldRetention || savingTurnedOn) && !runtimes.IsEmpty)
 			{
 				PingConfigurations all = new PingConfigurations();
 				all.Load();
 				foreach (PingConfiguration cfg in all.configurations)
 				{
-					if (cfg.dataRetentionOverrideSeconds > 0 || !runtimes.TryGetValue(cfg.guid, out ConfigRuntime rt))
+					if (!runtimes.TryGetValue(cfg.guid, out ConfigRuntime rt))
+						continue;
+					if (!savingTurnedOn && cfg.dataRetentionOverrideSeconds > 0)
 						continue;
 					bool reload;
 					lock (rt.Lock)

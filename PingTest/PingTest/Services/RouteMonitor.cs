@@ -63,6 +63,8 @@ namespace PingTracer.Services
 		private bool stopCalled;
 		private volatile int intervalMs;
 		private volatile bool paused;
+		private volatile int timeoutMs;
+		private volatile int maxHops;
 
 		// State below is guarded by Session.DataLock.
 		private long cycleNumber;
@@ -80,8 +82,8 @@ namespace PingTracer.Services
 			Session = session ?? throw new ArgumentNullException(nameof(session));
 			this.pinger = pinger ?? throw new ArgumentNullException(nameof(pinger));
 			this.options = options ?? new RouteMonitorOptions();
-			this.options.MaxHops = Math.Clamp(this.options.MaxHops, 1, 255);
-			this.options.TimeoutMs = Math.Clamp(this.options.TimeoutMs, 100, 60000);
+			MaxHops = this.options.MaxHops;
+			TimeoutMs = this.options.TimeoutMs;
 			intervalMs = Math.Max(50, this.options.IntervalMs);
 			paused = this.options.Paused;
 		}
@@ -89,6 +91,20 @@ namespace PingTracer.Services
 		public bool IsRunning => loopTask != null && !loopTask.IsCompleted;
 
 		public int InFlight => Volatile.Read(ref inFlight);
+
+		/// <summary>The ping timeout.  A change applies to pings sent from then on.</summary>
+		public int TimeoutMs
+		{
+			get => timeoutMs;
+			set => timeoutMs = Math.Clamp(value, 100, 60000);
+		}
+
+		/// <summary>Largest TTL that will be probed.  A change applies from the next cycle.</summary>
+		public int MaxHops
+		{
+			get => maxHops;
+			set => maxHops = Math.Clamp(value, 1, 255);
+		}
 
 		public int IntervalMs
 		{
@@ -256,6 +272,7 @@ namespace PingTracer.Services
 		private List<int> ChooseTraceTtls()
 		{
 			int dest = Session.DestinationTtl;
+			int maxHops = this.maxHops; // read once: it can change while running
 			int scanMax;
 			if (dest > 0)
 			{
@@ -268,15 +285,15 @@ namespace PingTracer.Services
 					scanMax = dest + ExtensionTtls;
 				}
 				if (consecutiveMisses >= 60 && consecutiveMisses % 60 == 0)
-					scanMax = options.MaxHops;
+					scanMax = maxHops;
 			}
 			else
 			{
 				scanMax = Math.Max(highestReplyTtl + ExtensionTtls, 10);
 				if (cycleNumber % 30 == 1)
-					scanMax = options.MaxHops;
+					scanMax = maxHops;
 			}
-			scanMax = Math.Min(scanMax, options.MaxHops);
+			scanMax = Math.Min(scanMax, maxHops);
 
 			long now = Session.NowMs;
 			List<int> ttls = new List<int>(scanMax);
@@ -306,7 +323,7 @@ namespace PingTracer.Services
 				PingOutcome outcome;
 				try
 				{
-					outcome = await pinger.PingAsync(cycle.Target, ttl == 0 ? options.DirectTtl : ttl, options.TimeoutMs, CancellationToken.None).ConfigureAwait(false);
+					outcome = await pinger.PingAsync(cycle.Target, ttl == 0 ? options.DirectTtl : ttl, timeoutMs, CancellationToken.None).ConfigureAwait(false);
 				}
 				catch
 				{

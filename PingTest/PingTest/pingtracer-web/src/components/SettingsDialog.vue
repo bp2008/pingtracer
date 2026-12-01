@@ -24,7 +24,8 @@
 				<div class="field">
 					<label class="check"><input type="checkbox" v-model="form.saveSessionData" /> Save graph data to disk</label>
 					<div class="help">Each configuration's graphs are saved (compressed) and reloaded when it is selected, so they continue
-						after PingTracer is closed. Folder: {{ settings.dataDirectory }}</div>
+						after PingTracer is closed. Turning this on while monitoring saves from that moment on. Folder:
+						{{ settings.dataDirectory }}</div>
 				</div>
 				<div class="field">
 					<label>Keep graph data for</label>
@@ -32,17 +33,15 @@
 						<option v-for="o in retentionOptions" :key="o.v" :value="o.v">{{ o.label }}</option>
 					</select>
 					<div class="help">of monitoring, for every configuration that does not set its own. Time a configuration is not
-						running does not count, so stopping it never loses data; older data is deleted while it runs. This applies at
-						once, also to configurations that are running.</div>
+						running does not count, so stopping it never loses data; older data is deleted while it runs.</div>
 				</div>
 				<div class="field">
 					<label>Log size limit</label>
 					<input type="number" min="1" max="1000000" v-model.number="form.logSizeLimitMB" /> MB
 					<div class="help">The combined size of all of PingTracer's own log files (a new one each month). When they exceed it,
-						the oldest log files are deleted, and then the oldest lines of the last one. This applies at once. Folder:
-						{{ settings.logDirectory }}</div>
+						the oldest log files are deleted, and then the oldest lines of the last one. Folder: {{ settings.logDirectory }}</div>
 				</div>
-				<p class="muted">Other changes apply the next time monitoring starts.</p>
+				<p class="muted">Changes apply as soon as you save them, also to configurations that are running.</p>
 			</div>
 			<div v-if="error" class="form-error" role="alert">{{ error }}</div>
 			<div class="dlg-footer">

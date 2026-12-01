@@ -24,12 +24,13 @@ namespace PingTracer.Tests
 			public Func<IPAddress, int, PingOutcome> RespondTo;
 			public readonly List<int> Sent = new List<int>();
 			public readonly List<IPAddress> SentTo = new List<IPAddress>();
+			public readonly List<int> Timeouts = new List<int>();
 			public bool Manual;
 			public readonly Dictionary<int, TaskCompletionSource<PingOutcome>> Waiting = new Dictionary<int, TaskCompletionSource<PingOutcome>>();
 
 			public Task<PingOutcome> PingAsync(IPAddress target, int ttl, int timeoutMs, CancellationToken ct)
 			{
-				lock (Sent) { Sent.Add(ttl); SentTo.Add(target); }
+				lock (Sent) { Sent.Add(ttl); SentTo.Add(target); Timeouts.Add(timeoutMs); }
 				if (!Manual)
 					return Task.FromResult(RespondTo != null ? RespondTo(target, ttl) : Respond(ttl));
 				TaskCompletionSource<PingOutcome> tcs = new TaskCompletionSource<PingOutcome>();
@@ -104,6 +105,48 @@ namespace PingTracer.Tests
 			Assert.Equal(Enumerable.Range(1, 5), p.Sent.OrderBy(x => x));
 			Assert.Equal((2, 2), Totals(s, 5));
 			Assert.Equal(new[] { 1, 2, 3, 4, 5 }, s.GetRepliedTtls());
+		}
+
+		[Fact]
+		public void TimeoutAndMaxHopsChangeTheNextCycle()
+		{
+			var (m, s, p) = Create(Path(() => 5));
+			m.RunCycle();
+			Assert.Equal(5, s.DestinationTtl);
+			Assert.All(p.Timeouts, t => Assert.Equal(1000, t));
+
+			p.Sent.Clear();
+			p.Timeouts.Clear();
+			m.TimeoutMs = 300;
+			m.MaxHops = 3;
+			m.RunCycle();
+			Assert.Equal(new[] { 1, 2, 3 }, p.Sent.OrderBy(x => x));
+			Assert.All(p.Timeouts, t => Assert.Equal(300, t));
+
+			p.Sent.Clear();
+			m.MaxHops = 30;
+			m.RunCycle();
+			Assert.Equal(Enumerable.Range(1, 5), p.Sent.OrderBy(x => x));
+			// Out-of-range values are clamped, as at construction.
+			m.MaxHops = 0;
+			m.TimeoutMs = 1;
+			Assert.Equal(1, m.MaxHops);
+			Assert.Equal(100, m.TimeoutMs);
+		}
+
+		[Fact]
+		public async Task LoweringTheTimeoutKeepsTheLongerOneForPingsAlreadySent()
+		{
+			MonitoringSession s = new MonitoringSession(Target, "test", SessionMode.Direct, 1000, 400);
+			s.SetTimeoutMs(100);
+			Assert.Equal(100, s.TimeoutMs);
+			Assert.Equal(400, s.LongestPendingTimeoutMs); // pings sent with 400 ms may still be in flight
+			s.SetTimeoutMs(1000);
+			Assert.Equal(1000, s.LongestPendingTimeoutMs);
+			s.SetTimeoutMs(100);
+			Assert.Equal(1000, s.LongestPendingTimeoutMs);
+			await Task.Delay(1200);
+			Assert.Equal(100, s.LongestPendingTimeoutMs);
 		}
 
 		[Fact]

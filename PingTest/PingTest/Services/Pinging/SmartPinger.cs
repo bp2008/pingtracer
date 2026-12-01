@@ -13,15 +13,30 @@ namespace PingTracer.Services.Pinging
 	/// </summary>
 	public sealed class SmartPinger : IPinger
 	{
-		private readonly byte[] payload;
+		private readonly Func<int> getPayloadSize;
+		/// <summary>The payload sent (all zeros), replaced when the size changes.  Pings in flight may share it.</summary>
+		private volatile byte[] payload = Array.Empty<byte>();
 
-		public SmartPinger(int payloadSizeBytes)
+		public SmartPinger(int payloadSizeBytes) : this(() => payloadSizeBytes) { }
+
+		/// <param name="getPayloadSize">Returns the payload size in bytes.  Read for every ping, so a change applies at once.</param>
+		public SmartPinger(Func<int> getPayloadSize)
 		{
-			payload = new byte[Math.Clamp(payloadSizeBytes, 0, 65500)];
+			this.getPayloadSize = getPayloadSize ?? throw new ArgumentNullException(nameof(getPayloadSize));
+		}
+
+		private byte[] GetPayload()
+		{
+			int size = Math.Clamp(getPayloadSize(), 0, 65500);
+			byte[] p = payload;
+			if (p.Length != size)
+				payload = p = new byte[size];
+			return p;
 		}
 
 		public async Task<PingOutcome> PingAsync(IPAddress target, int ttl, int timeoutMs, CancellationToken cancellationToken)
 		{
+			byte[] payload = GetPayload();
 			Ping ping = PingInstancePool.Get();
 			try
 			{
