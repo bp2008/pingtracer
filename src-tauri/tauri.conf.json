@@ -4,10 +4,10 @@
 	"version": "3.0.0",
 	"identifier": "com.bp2008.pingtracer",
 	"build": {
-		"frontendDist": "../PingTest/PingTest/pingtracer-web/dist",
+		"frontendDist": "../ui/dist",
 		"devUrl": "http://localhost:5173",
-		"beforeDevCommand": { "script": "npm run dev", "cwd": "../PingTest/PingTest/pingtracer-web", "wait": false },
-		"beforeBuildCommand": { "script": "npm run build", "cwd": "../PingTest/PingTest/pingtracer-web" }
+		"beforeDevCommand": { "script": "npm run dev", "cwd": "../ui", "wait": false },
+		"beforeBuildCommand": { "script": "npm run build", "cwd": "../ui" }
 	},
 	"app": {
 		"windows": [],

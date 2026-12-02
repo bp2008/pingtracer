@@ -2,5 +2,11 @@
 
 ## Git
 
-- Work and commit directly on the `master` branch unless the user says otherwise. Do not create feature branches or worktrees for routine changes.
+- This is the `tauri` branch (the Rust/Tauri port). Work and commit directly on it unless the user says otherwise. Do not create feature branches or worktrees for routine changes.
 - Never push unless asked.
+
+## Layout
+
+- `src-tauri/`: the Rust backend (a Tauri 2 application).
+- `ui/`: the Vue user interface, embedded in the executable.
+- `build_win_release.cmd`: builds `Releases\windows-x64\PingTracer.exe`.
