@@ -1,8 +1,8 @@
 <template>
-	<div class="card" role="link" tabindex="0" @click="$emit('open')" @keydown.enter="$emit('open')">
+	<div class="card" role="link" tabindex="0" @click="onClick" @keydown.enter="$emit('open')" v-on="gesture.handlers">
 		<div class="head">
 			<span class="dot" :style="{ background: dotColor }" :title="dotTitle"></span>
-			<span class="name" :title="config.displayName">{{ config.displayName }}</span>
+			<span class="name" @pointerenter="onNameEnter" @pointerleave="$emit('nameLeave')">{{ config.displayName }}</span>
 			<span class="summary" :title="summaryTitle">
 				<span v-if="latencyText" class="lat">{{ latencyText }}</span>
 				<span v-if="lossText" class="loss" :class="{ some: summary && summary.lost > 0 }">{{ lossText }}</span>
@@ -29,10 +29,12 @@ import { WaterfallView, waterfalls, healthCss } from '@/library/Waterfall';
 import dataStore from '@/library/DataStore';
 import { formatColumnRange, formatSpan } from '@/library/format';
 import { usePingStore } from '@/stores/ping';
+import { menuGesture } from '@/library/menuGesture';
 
 /**
  * A running configuration on the overview page: its name, a one-line summary and its waterfall (see Waterfall.js).
- * Clicking it opens the configuration's full graph.
+ * Clicking it opens the configuration's full graph; right-click or a long press opens its menu (emitted as `menu`), and
+ * pointing at the name shows its summary (`nameEnter` with the name's rectangle, then `nameLeave`).
  */
 export default {
 	name: 'WaterfallCard',
@@ -40,10 +42,19 @@ export default {
 		config: { type: Object, required: true },
 		status: { type: Object, required: true },
 	},
-	emits: ['open'],
+	emits: ['open', 'menu', 'nameEnter', 'nameLeave'],
 	setup()
 	{
 		return { store: usePingStore() };
+	},
+	created()
+	{
+		this.gesture = menuGesture((x, y) =>
+		{
+			this.tip = null;
+			this.$emit('nameLeave');
+			this.$emit('menu', { x, y });
+		});
 	},
 	data()
 	{
@@ -55,7 +66,7 @@ export default {
 		{
 			const s = this.summary;
 			if (!s || s.dests === 0) return '';
-			if (s.avg == null) return s.n > 0 ? 'no reply' : '';
+			if (s.avg == null) return s.recentN > 0 ? 'no reply' : '';
 			return Math.round(s.avg) + ' ms';
 		},
 		lossText()
@@ -76,14 +87,14 @@ export default {
 		dotColor()
 		{
 			const s = this.summary;
-			if (!s || (s.avg == null && s.n === 0)) return '#555';
+			if (!s || (s.avg == null && !s.recentN)) return '#555';
 			if (s.overdue || s.avg == null) return healthCss(this.config, null, 1);
 			return healthCss(this.config, s.avg, s.recentLoss);
 		},
 		dotTitle()
 		{
 			const s = this.summary;
-			if (!s || (s.avg == null && s.n === 0)) return 'No results yet';
+			if (!s || (s.avg == null && !s.recentN)) return 'No recent results yet';
 			if (s.overdue) return 'Replies are overdue';
 			if (s.avg == null) return 'The destination is not answering';
 			return s.recentLoss > 0 ? `Recent loss: ${Math.round(s.recentLoss * 100)}%` : 'Recent pings answered';
@@ -126,6 +137,14 @@ export default {
 		this.unsubscribe = null;
 	},
 	methods: {
+		onClick()
+		{
+			if (!this.gesture.recentlyOpened()) this.$emit('open');
+		},
+		onNameEnter(e)
+		{
+			if (e.pointerType === 'mouse') this.$emit('nameEnter', e.currentTarget.getBoundingClientRect());
+		},
 		measure(entry)
 		{
 			const box = this.$refs.box;
@@ -140,7 +159,7 @@ export default {
 		{
 			const prev = this.summary;
 			if (!prev || prev.n !== summary.n || prev.lost !== summary.lost || prev.avg !== summary.avg || prev.overdue !== summary.overdue
-				|| prev.recentLoss !== summary.recentLoss || prev.spanMs !== summary.spanMs || prev.dests !== summary.dests)
+				|| prev.recentLoss !== summary.recentLoss || prev.recentN !== summary.recentN || prev.spanMs !== summary.spanMs || prev.dests !== summary.dests)
 				this.summary = summary;
 			const has = dataStore.getSessions(this.channel).length > 0;
 			if (has !== this.hasSessions) this.hasSessions = has;
@@ -196,6 +215,10 @@ export default {
 	cursor: pointer;
 	min-width: 0;
 	outline: none;
+	/* A long press opens the card's menu, not the browser's. */
+	-webkit-touch-callout: none;
+	-webkit-user-select: none;
+	user-select: none;
 }
 .card:hover { border-color: #3d4a6a; background: #181822; }
 .card:focus-visible { border-color: #5a7ac0; }
@@ -210,7 +233,7 @@ export default {
 	white-space: nowrap;
 }
 .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
-.name { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; color: #d4d6e4; }
+.name { min-width: 0; flex: 0 1 auto; margin-right: auto; overflow: hidden; text-overflow: ellipsis; color: #d4d6e4; }
 .summary { flex-shrink: 0; display: flex; gap: 8px; color: #a8acc0; font-variant-numeric: tabular-nums; }
 .loss.some { color: #ff8080; }
 .muted { color: #7c7c8c; }

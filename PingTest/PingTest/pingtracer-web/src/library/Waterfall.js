@@ -10,11 +10,12 @@
  *
  * Cost model
  * ----------
- * - Every waterfall on the page shares one time scale (ms per column) and one scheduler.  Columns are aligned to
- *   absolute time, so all waterfalls step left together, once per column, and need no animation loop.  A waterfall is
- *   redrawn only when its data changed or a column boundary passed, at most once per animation frame.
+ * - Every waterfall on the page shares one time scale (ms per column, or several for a stepped scale whose older columns
+ *   cover more time; see SCALES) and one scheduler.  Columns are aligned to absolute time, so all waterfalls step left
+ *   together, once per (newest) column, and need no animation loop.  A waterfall is redrawn only when its data changed
+ *   or a column boundary passed, at most once per animation frame.
  * - A redraw reads the column cache of the DataStore (the same cache the full graph uses, at the waterfall's zoom
- *   level), computes one color per cell, expands the cells to device pixels and copies them to a 2D canvas with one
+ *   levels), computes one color per cell, expands the cells to device pixels and copies them to a 2D canvas with one
  *   putImageData.  A few hundred cells per waterfall: microseconds of work.
  * - Canvases are sized in exact device pixels (cells are a whole number of device pixels wide), so the browser
  *   composites them without resampling.
@@ -35,6 +36,84 @@ const DEST_WEIGHT = 2;
 /** Choices of time per column (ms), offered on the overview page. */
 export const CELL_DURATIONS = [1000, 2000, 5000, 10000, 30000, 60000, 300000, 900000, 3600000];
 export const DEFAULT_CELL_MS = 5000;
+
+/**
+ * Time scales of the overview.  A scale is a list of column durations (ms), newest (rightmost) first.  With one, every
+ * column covers the same time.  With several ("stepped"), the columns are split evenly between them and older columns
+ * cover more time, each duration a whole multiple of the one before it (so the columns of every level line up; see
+ * planColumns).
+ */
+export const SCALES = [
+	...CELL_DURATIONS.map(ms => ({ id: String(ms), levels: [ms] })),
+	{ id: 'step-1s-1m', levels: [1000, 5000, 10000, 30000, 60000] },
+	{ id: 'step-1s-1h', levels: [1000, 5000, 30000, 60000, 300000, 900000, 3600000] },
+	{ id: 'step-5s-15m', levels: [5000, 30000, 60000, 300000, 900000] },
+	{ id: 'step-1m-1h', levels: [60000, 300000, 900000, 3600000] },
+];
+export const DEFAULT_SCALE = SCALES.find(s => s.id === String(DEFAULT_CELL_MS));
+
+export function scaleById(id)
+{
+	return SCALES.find(s => s.id === String(id)) || DEFAULT_SCALE;
+}
+
+/** How many columns each level of a scale gets, newest level first: an even split, the remainder to the oldest. */
+export function columnsPerLevel(levels, cols)
+{
+	const L = Math.max(1, Math.min(levels.length, cols));
+	const per = Math.floor(cols / L);
+	const out = new Array(L).fill(per);
+	out[L - 1] += cols - per * L;
+	return out;
+}
+
+/** The time a waterfall of `cols` columns shows at a scale (approximately: the oldest column moves in steps). */
+export function scaleSpanMs(levels, cols)
+{
+	return columnsPerLevel(levels, cols).reduce((sum, n, k) => sum + n * levels[k], 0);
+}
+
+/**
+ * Places the columns of a scale: segments of whole columns of one level each, right to left.  The time from the newest
+ * column back to the start of a segment is always a whole number of that segment's columns, but rarely of the next,
+ * coarser level's: the time between them, less than one coarser column, is that level's newest column, still filling
+ * up (as the newest column of all is), made from the finer level's columns.  So the segments cover time without gaps or
+ * overlaps, and a column moves left by one cell each time a column of its own level completes.
+ *
+ * @returns {{ ms, lc, rc, x0, partial: null | { x, ms, a, b, t0, t1 } }[]}  newest first; screen columns x0.. hold
+ *   columns lc..rc at `ms` per column, and a partial newest column at screen column `x` is made of columns a..b at the
+ *   finer level `partial.ms` and covers [t0, t1).
+ */
+export function planColumns(levels, cols, now)
+{
+	const counts = columnsPerLevel(levels, cols);
+	const segs = [];
+	let x1 = cols; // screen column after the segment
+	let B = 0; // start time of the segment placed last
+	for (let k = 0; k < counts.length; k++)
+	{
+		const ms = levels[k];
+		let n = counts[k], rc, partial = null;
+		if (k === 0) rc = Math.floor(now / ms);
+		else
+		{
+			const P = Math.floor(B / ms) * ms;
+			if (P < B && n > 0)
+			{
+				const m = levels[k - 1];
+				partial = { x: x1 - 1, ms: m, a: P / m, b: B / m - 1, t0: P, t1: B };
+				n--;
+				x1--;
+			}
+			rc = P / ms - 1;
+		}
+		const lc = rc - n + 1;
+		segs.push({ ms, lc, rc, x0: x1 - n, partial });
+		x1 -= n;
+		B = lc * ms;
+	}
+	return segs;
+}
 
 const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 /** A color packed for a Uint32Array view of ImageData. */
@@ -150,9 +229,10 @@ export class WaterfallView
 		this.cellW = 1;
 		/** Device pixels left of the first column (the width is not always a whole number of cells). */
 		this.xOff = 0;
-		/** Absolute column number of the rightmost column, and the time per column, of the last redraw. */
-		this.rc = 0;
-		this.ms = DEFAULT_CELL_MS;
+		/** Where the columns of the last redraw came from (see planColumns). */
+		this.segs = [];
+		/** One key per zoom level for DataStore.ensure, which keeps only the chunks of each viewer's latest call. */
+		this.levelViewers = new Map();
 		this.image = null;
 		// Per-cell scratch (row-major, rows x cols), reused between redraws.
 		this.cap = 0;
@@ -183,20 +263,31 @@ export class WaterfallView
 	destroy()
 	{
 		waterfalls.remove(this);
-		dataStore.forgetViewer(this);
+		for (const v of this.levelViewers.values()) dataStore.forgetViewer(v);
+		this.levelViewers.clear();
+	}
+
+	_viewerFor(ms)
+	{
+		let v = this.levelViewers.get(ms);
+		if (!v) this.levelViewers.set(ms, v = { ms });
+		return v;
 	}
 
 	// ------------------------------------------------------------------ rows
 
-	/** The rows of a session for columns [lc, rc]. */
-	_sessionRows(s, ms, lc, rc)
+	/** The rows of a session for the columns of `ranges` ({ ms, lo, hi }). */
+	_sessionRows(s, ranges)
 	{
 		if (s.meta.mode === 'direct') return [{ s, ttl: 0, dest: true, unreached: false }];
 		let maxTtl = 0;
-		for (let ci = Math.floor(lc / CHUNK_COLS); ci <= Math.floor(rc / CHUNK_COLS); ci++)
+		for (const { ms, lo, hi } of ranges)
 		{
-			const hops = dataStore.viewHops(s, ms, ci);
-			if (hops) for (const ttl of hops.keys()) if (ttl > maxTtl) maxTtl = ttl;
+			for (let ci = Math.floor(lo / CHUNK_COLS); ci <= Math.floor(hi / CHUNK_COLS); ci++)
+			{
+				const hops = dataStore.viewHops(s, ms, ci);
+				if (hops) for (const ttl of hops.keys()) if (ttl > maxTtl) maxTtl = ttl;
+			}
 		}
 		const destTtl = s.meta.destTtl || 0;
 		const rows = [];
@@ -255,38 +346,64 @@ export class WaterfallView
 
 	// ------------------------------------------------------------------ drawing
 
-	/** Redraws for time `now` (server clock) at `ms` per column. */
-	draw(now, ms)
+	/** Redraws for time `now` (server clock) at a time scale (a list of column durations; see SCALES). */
+	draw(now, levels)
 	{
 		if (this.W <= 0) return;
 		const dpr = this.dpr;
 		const cw = this.cellW = Math.max(1, Math.round(CELL_CSS * dpr));
 		const cols = this.cols = Math.max(1, Math.floor(this.W / cw));
 		this.xOff = this.W - cols * cw;
-		const rc = Math.floor(now / ms), lc = rc - cols + 1;
-		this.rc = rc;
-		this.ms = ms;
+		const segs = this.segs = planColumns(levels, cols, now);
+		// The columns needed of each level: its segment, and the finer columns that make up the next segment's partial one.
+		const ranges = segs.map(g => ({ ms: g.ms, lo: g.lc, hi: g.rc }));
+		for (let k = 1; k < segs.length; k++)
+			if (segs[k].partial) ranges[k - 1].lo = Math.min(ranges[k - 1].lo, segs[k].partial.a);
 
 		const sessions = dataStore.getSessions(this.channel);
 		const rows = [];
 		let sessionCount = 0;
 		for (const s of sessions)
 		{
-			dataStore.ensure(s.id, ms, lc, rc, now, this, false);
-			const sr = this._sessionRows(s, ms, lc, rc);
+			for (const r of ranges)
+				if (r.hi >= r.lo) dataStore.ensure(s.id, r.ms, r.lo, r.hi, now, this._viewerFor(r.ms), false);
+			const sr = this._sessionRows(s, ranges);
 			if (sr.length > 0) sessionCount++;
 			rows.push(...sr);
 		}
 		const H = this._layoutRows(rows, sessionCount);
 		this.rows = rows;
 
-		this._gather(rows, lc, cols, ms);
+		this._gather(rows, segs, cols);
 		this._paint(rows, cols, H);
 		if (this.onDrawn) this.onDrawn(this._summarize(rows, cols, now));
 	}
 
+	/** Combines columns a..b of a hop at a zoom level (for a partial column); null if none has results. */
+	static _combine(s, ttl, ms, a, b)
+	{
+		let n = 0, lost = 0, sum = 0, min = Infinity, max = 0, addr = ADDR_NONE;
+		for (let c = a; c <= b; c++)
+		{
+			const ci = Math.floor(c / CHUNK_COLS), i = c - ci * CHUNK_COLS;
+			const hops = dataStore.viewHops(s, ms, ci);
+			const h = hops ? hops.get(ttl) : null;
+			if (!h || h.n[i] === 0) continue;
+			n += h.n[i];
+			lost += h.lost[i];
+			if (h.n[i] > h.lost[i])
+			{
+				sum += h.sum[i];
+				if (h.min[i] < min) min = h.min[i];
+				if (h.max[i] > max) max = h.max[i];
+				if (h.addr[i] !== ADDR_NONE) addr = h.addr[i];
+			}
+		}
+		return n > 0 ? { n, lost, sum, min, max, addr } : null;
+	}
+
 	/** Reads every cell's statistics into the scratch arrays, filling short gaps forward. */
-	_gather(rows, lc, cols, ms)
+	_gather(rows, segs, cols)
 	{
 		const need = rows.length * cols;
 		if (this.cap < need)
@@ -303,52 +420,77 @@ export class WaterfallView
 			const row = rows[r], s = row.s, ttl = row.ttl, base = r * cols;
 			const startMs = s.meta.startMs, endMs = s.meta.endMs;
 			const gaps = s.meta.gaps || [];
-			// A result fills the following columns up to one ping interval later, so slow pings at a fine time scale still
-			// make a solid row (and the newest column does not flicker empty after each column boundary).  A row probed less
-			// often than that (the route tracer probes an unreached destination only every few intervals) fills up to the
-			// spacing of its last two results, within reason.
-			const fillBase = Math.max(1, Math.ceil((s.meta.intervalMs || 1000) / ms));
-			const fillMax = Math.max(fillBase, Math.ceil(MAX_FILL_MS / ms));
-			let fill = fillBase;
-			let lastX = -Infinity, lN = 0, lLost = 0, lAvg = 0;
+			const intervalMs = s.meta.intervalMs || 1000;
+			// A result fills the following columns up to one ping interval later (rounded up to whole columns), so slow pings
+			// at a fine time scale still make a solid row (and the newest column does not flicker empty after each column
+			// boundary).  A row probed less often than that (the route tracer probes an unreached destination only every few
+			// intervals) fills up to the spacing of its last two results, within reason.
+			let lastT0 = -Infinity, lastEnd = -Infinity, spacing = 0, lN = 0, lLost = 0, lAvg = 0;
 			let succ = 0;
 			let gi = 0;
-			let x = 0;
-			while (x < cols)
+			// Columns without results of their own: outside the session (or in a gap), filled forward, or empty.
+			const noResult = (o, t0, t1, fillBase, fillMax) =>
 			{
-				const ci = Math.floor((lc + x) / CHUNK_COLS);
-				let i = lc + x - ci * CHUNK_COLS;
-				const iEnd = Math.min(CHUNK_COLS, i + (cols - x));
-				const hops = dataStore.viewHops(s, ms, ci);
-				const h = hops ? hops.get(ttl) || null : null;
-				for (; i < iEnd; i++, x++)
+				while (gi < gaps.length && gaps[gi][1] <= t0) gi++;
+				const inGap = gi < gaps.length && gaps[gi][0] <= t0 && t1 <= gaps[gi][1];
+				if (t1 <= startMs || (endMs != null && t0 >= endMs) || inGap)
 				{
-					const o = base + x;
-					const t0 = (lc + x) * ms, t1 = t0 + ms;
-					const n = h !== null ? h.n[i] : 0;
-					if (n > 0)
+					K[o] = K_OUTSIDE;
+					lastEnd = lastT0 = -Infinity;
+					spacing = 0;
+				}
+				else if (t0 - lastEnd < Math.max(fillBase, Math.min(fillMax, spacing)))
+				{
+					K[o] = K_FILLED; N[o] = lN; L[o] = lLost; A[o] = lAvg;
+				}
+				else K[o] = K_EMPTY;
+			};
+			// Segments oldest first, so results fill forward in time.
+			for (let k = segs.length - 1; k >= 0; k--)
+			{
+				const seg = segs[k], ms = seg.ms;
+				const fillBase = Math.ceil(intervalMs / ms) * ms;
+				const fillMax = Math.max(fillBase, Math.ceil(MAX_FILL_MS / ms) * ms);
+				const lc = seg.lc, x0 = seg.x0, xEnd = x0 + (seg.rc - lc + 1);
+				let x = x0;
+				while (x < xEnd)
+				{
+					const ci = Math.floor((lc + x - x0) / CHUNK_COLS);
+					let i = lc + x - x0 - ci * CHUNK_COLS;
+					const iEnd = Math.min(CHUNK_COLS, i + (xEnd - x));
+					const hops = dataStore.viewHops(s, ms, ci);
+					const h = hops ? hops.get(ttl) || null : null;
+					for (; i < iEnd; i++, x++)
 					{
-						const lost = h.lost[i];
-						const avg = n > lost ? h.sum[i] / (n - lost) : 0;
-						K[o] = K_DATA; N[o] = n; L[o] = lost; A[o] = avg;
-						fill = lastX === -Infinity ? fillBase : Math.max(fillBase, Math.min(fillMax, x - lastX));
-						lastX = x; lN = n; lLost = lost; lAvg = avg;
-						succ += n - lost;
-						continue;
+						const o = base + x;
+						const t0 = (lc + x - x0) * ms;
+						const n = h !== null ? h.n[i] : 0;
+						if (n > 0)
+						{
+							const lost = h.lost[i];
+							const avg = n > lost ? h.sum[i] / (n - lost) : 0;
+							K[o] = K_DATA; N[o] = n; L[o] = lost; A[o] = avg;
+							spacing = lastT0 === -Infinity ? 0 : t0 - lastT0;
+							lastT0 = t0; lastEnd = t0 + ms; lN = n; lLost = lost; lAvg = avg;
+							succ += n - lost;
+						}
+						else noResult(o, t0, t0 + ms, fillBase, fillMax);
 					}
-					while (gi < gaps.length && gaps[gi][1] <= t0) gi++;
-					const inGap = gi < gaps.length && gaps[gi][0] <= t0 && t1 <= gaps[gi][1];
-					if (t1 <= startMs || (endMs != null && t0 >= endMs) || inGap)
+				}
+				const p = seg.partial;
+				if (p)
+				{
+					const o = base + p.x;
+					const st = WaterfallView._combine(s, ttl, p.ms, p.a, p.b);
+					if (st)
 					{
-						K[o] = K_OUTSIDE;
-						lastX = -Infinity;
-						fill = fillBase;
+						const avg = st.n > st.lost ? st.sum / (st.n - st.lost) : 0;
+						K[o] = K_DATA; N[o] = Math.min(0xFFFF, st.n); L[o] = Math.min(0xFFFF, st.lost); A[o] = avg;
+						spacing = lastT0 === -Infinity ? 0 : p.t0 - lastT0;
+						lastT0 = p.t0; lastEnd = p.t1; lN = N[o]; lLost = L[o]; lAvg = avg;
+						succ += st.n - st.lost;
 					}
-					else if (x - lastX <= fill)
-					{
-						K[o] = K_FILLED; N[o] = lN; L[o] = lLost; A[o] = lAvg;
-					}
-					else K[o] = K_EMPTY;
+					else noResult(o, p.t0, p.t1, fillBase, fillMax);
 				}
 			}
 			row.succ = succ;
@@ -418,7 +560,7 @@ export class WaterfallView
 	_summarize(rows, cols, now)
 	{
 		const K = this.kind, N = this.n, L = this.lost;
-		let n = 0, lost = 0, avg = null, overdue = false, recentLoss = 0, dests = 0;
+		let n = 0, lost = 0, avg = null, overdue = false, recentLoss = 0, recentN = 0, dests = 0;
 		for (let r = 0; r < rows.length; r++)
 		{
 			const row = rows[r];
@@ -431,8 +573,12 @@ export class WaterfallView
 			if (h.avg != null && (avg === null || h.avg > avg)) avg = h.avg;
 			if (h.overdue) overdue = true;
 			if (h.n > 0) recentLoss = Math.max(recentLoss, h.lost / h.n);
+			recentN += h.n;
 		}
-		return { dests, rows: rows.length, n, lost, avg, overdue, recentLoss, spanMs: cols * this.ms };
+		const segs = this.segs, first = segs[0], last = segs[segs.length - 1];
+		const spanMs = (first.rc + 1) * first.ms - (last.rc >= last.lc ? last.lc * last.ms : last.partial ? last.partial.t0 : (last.rc + 1) * last.ms);
+		// recentN: recent pings whose outcome is final (until there are some, no reply yet does not mean "not answering").
+		return { dests, rows: rows.length, n, lost, avg, overdue, recentLoss, recentN, spanMs };
 	}
 
 	// ------------------------------------------------------------------ hit testing
@@ -445,18 +591,25 @@ export class WaterfallView
 		if (col < 0 || col >= this.cols) return null;
 		const row = this.rows.find(r => y >= r.y0 && y < r.y0 + r.h);
 		if (!row) return null;
-		return { row, c: this.rc - this.cols + 1 + col };
+		for (const g of this.segs)
+		{
+			if (g.partial && g.partial.x === col) return { row, ms: g.partial.ms, a: g.partial.a, b: g.partial.b, t0: g.partial.t0, t1: g.partial.t1 };
+			if (col >= g.x0 && col <= g.x0 + g.rc - g.lc)
+			{
+				const c = g.lc + col - g.x0;
+				return { row, ms: g.ms, a: c, b: c, t0: c * g.ms, t1: (c + 1) * g.ms };
+			}
+		}
+		return null;
 	}
 
 	/** What a tooltip says about a cell (see hit). */
-	describe({ row, c })
+	describe({ row, ms, a: ca, b: cb, t0, t1 })
 	{
-		const s = row.s, ms = this.ms;
-		const ci = Math.floor(c / CHUNK_COLS), i = c - ci * CHUNK_COLS;
-		const hops = dataStore.viewHops(s, ms, ci);
-		const h = hops ? hops.get(row.ttl) : null;
-		const n = h ? h.n[i] : 0;
-		const addrId = h && n > 0 ? h.addr[i] : ADDR_NONE;
+		const s = row.s;
+		const st = WaterfallView._combine(s, row.ttl, ms, ca, cb);
+		const n = st ? st.n : 0;
+		const addrId = st ? st.addr : ADDR_NONE;
 		const a = addrId !== ADDR_NONE ? s.addresses.get(addrId) : null;
 		let host;
 		if (row.ttl === 0) host = s.meta.displayName + (s.meta.target && s.meta.target !== s.meta.displayName ? ` [${s.meta.target}]` : '');
@@ -465,16 +618,16 @@ export class WaterfallView
 		else host = this._hopName(row) || 'No reply';
 		const sessions = dataStore.getSessions(this.channel);
 		const title = row.ttl === 0 ? host : `Hop ${row.ttl}${row.dest ? ' (destination)' : ''}: ${host}`;
-		const out = { title, group: sessions.length > 1 && row.ttl !== 0 ? s.meta.displayName : null, startMs: c * ms, endMs: (c + 1) * ms, n };
+		const out = { title, group: sessions.length > 1 && row.ttl !== 0 ? s.meta.displayName : null, startMs: t0, endMs: t1, n };
 		if (n > 0)
 		{
-			const lost = h.lost[i], succ = n - lost;
-			out.lost = lost;
+			const succ = n - st.lost;
+			out.lost = st.lost;
 			if (succ > 0)
 			{
-				out.avg = h.sum[i] / succ;
-				out.min = h.min[i];
-				out.max = h.max[i];
+				out.avg = st.sum / succ;
+				out.min = st.min;
+				out.max = st.max;
 			}
 		}
 		out.silent = row.silent;
@@ -501,7 +654,9 @@ class WaterfallScheduler
 		/** @type {Set<WaterfallView>} */
 		this.views = new Set();
 		this.dirty = new Set();
-		this.ms = DEFAULT_CELL_MS;
+		/** The time scale: column durations, newest first (see SCALES); the newest sets when columns step. */
+		this.levels = DEFAULT_SCALE.levels;
+		this.levelSet = new Set(this.levels);
 		this.raf = 0;
 		this.tickTimer = 0;
 		this.unsubscribe = null;
@@ -530,10 +685,11 @@ class WaterfallScheduler
 		}
 	}
 
-	setMsPerCol(ms)
+	setScale(levels)
 	{
-		if (ms === this.ms) return;
-		this.ms = ms;
+		if (levels.length === this.levels.length && levels.every((ms, k) => ms === this.levels[k])) return;
+		this.levels = levels;
+		this.levelSet = new Set(levels);
 		for (const v of this.views) this.dirty.add(v);
 		this._scheduleTick();
 		this._request();
@@ -550,7 +706,7 @@ class WaterfallScheduler
 	{
 		if (change.type === 'columns')
 		{
-			if (change.msPerCol !== this.ms) return; // another zoom level (a full graph's)
+			if (!this.levelSet.has(change.msPerCol)) return; // another zoom level (a full graph's)
 			const s = dataStore.sessions.get(change.sessionId);
 			if (s) this._invalidateChannel(s.channel);
 		}
@@ -563,13 +719,14 @@ class WaterfallScheduler
 		this._request();
 	}
 
-	/** Redraws everything when the next column begins. */
+	/** Redraws everything when the next column begins (the newest level's: coarser columns step on its boundaries too). */
 	_scheduleTick()
 	{
 		clearTimeout(this.tickTimer);
 		if (this.views.size === 0) return;
 		const now = socket.serverNow();
-		const next = (Math.floor(now / this.ms) + 1) * this.ms;
+		const ms = this.levels[0];
+		const next = (Math.floor(now / ms) + 1) * ms;
 		this.tickTimer = setTimeout(() =>
 		{
 			for (const v of this.views) this.dirty.add(v);
@@ -593,7 +750,7 @@ class WaterfallScheduler
 		this.dirty.clear();
 		for (const v of list)
 		{
-			try { v.draw(now, this.ms); }
+			try { v.draw(now, this.levels); }
 			catch (err) { console.error('Waterfall redraw failed', err); }
 		}
 		const dt = performance.now() - t0;
@@ -610,7 +767,7 @@ class WaterfallScheduler
 	{
 		const now = socket.serverNow();
 		const t0 = performance.now();
-		for (let k = 0; k < times; k++) for (const v of this.views) v.draw(now, this.ms);
+		for (let k = 0; k < times; k++) for (const v of this.views) v.draw(now, this.levels);
 		return { views: this.views.size, msPerPass: (performance.now() - t0) / times };
 	}
 }

@@ -46,6 +46,11 @@ namespace PingTracer
 		/// removed when the user stops it, but not when PingTracer closes.
 		/// </summary>
 		public List<string> runningConfigurations = new List<string>();
+		/// <summary>
+		/// Guids of the configurations in the order the user arranged them (the web interface's Reorder).  Configurations not
+		/// listed (all of them, until the user reorders) follow the listed ones in alphabetical order.
+		/// </summary>
+		public List<string> configurationOrder = new List<string>();
 
 		// --- PingTracer 3 monitoring/retention/persistence settings ---
 

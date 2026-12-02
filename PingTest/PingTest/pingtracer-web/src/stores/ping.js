@@ -159,6 +159,18 @@ export const usePingStore = defineStore('ping', () =>
 		});
 	}
 	function deleteConfig(guid) { socket.send({ action: 'deleteConfig', guid }); }
+	/** Saves the order of the configurations (a list of every guid); shown at once, confirmed by the server's new list. */
+	function setConfigurationOrder(guids)
+	{
+		if (!socket.send({ action: 'setConfigurationOrder', guids }))
+		{
+			showError('Not connected to PingTracer; the order was not saved.');
+			return false;
+		}
+		const rank = new Map(guids.map((g, i) => [g, i]));
+		configurations.value = configurations.value.slice().sort((a, b) => (rank.get(a.guid) ?? Infinity) - (rank.get(b.guid) ?? Infinity));
+		return true;
+	}
 	/** Changes the interval between pings (0: paused) of a running configuration without saving it, to preview an edit. */
 	function setPingInterval(guid, intervalMs) { socket.send({ action: 'setPingInterval', guid, intervalMs }); }
 	function saveSettings(s) { socket.send({ action: 'saveSettings', settings: s }); }
@@ -168,7 +180,7 @@ export const usePingStore = defineStore('ping', () =>
 	return {
 		connected, configurations, configurationsLoaded, defaultGuid, statuses, logMessages, errors, settings, history,
 		sessionsByChannel, channelErrors, runningCount,
-		connect, disconnect, subscribe, statusOf, configOf, sessionsOf, start, stop, saveConfig, deleteConfig, setPingInterval,
+		connect, disconnect, subscribe, statusOf, configOf, sessionsOf, start, stop, saveConfig, deleteConfig, setConfigurationOrder, setPingInterval,
 		saveSettings, listHistory, dismissError, showError,
 	};
 });

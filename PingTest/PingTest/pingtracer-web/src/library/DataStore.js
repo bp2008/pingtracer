@@ -15,7 +15,8 @@ import socket from './WebSocketService';
 export const CHUNK_COLS = 256;
 // 64 chunks x 256 columns is about a dozen screen widths per zoom level; roughly 5 KB per hop per chunk.
 const MAX_CHUNKS_PER_ZOOM = 64;
-const MAX_ZOOMS_PER_SESSION = 6;
+// A full graph uses a few as it zooms; the overview's stepped time scales use up to seven at once.
+const MAX_ZOOMS_PER_SESSION = 12;
 /**
  * The server answers one query at a time, in order, so more queries in flight would only commit it to work that may be
  * stale by the time it gets to it.  Two keep it busy without waiting for a round trip between queries.

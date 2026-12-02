@@ -43,7 +43,8 @@
 					</table>
 					<h4>The overview</h4>
 					<ul class="legend">
-						<li>Each running configuration is a waterfall: a row per host (each hop of a traced route, the destination twice as tall), a column per slice of time, the newest at the right. All waterfalls share one time scale, so the same column is the same moment in every one. Click a waterfall to open its full graph.</li>
+						<li>Each running configuration is a waterfall: a row per host (each hop of a traced route, the destination twice as tall), a column per slice of time, the newest at the right. All waterfalls share one time scale, so the same column is the same moment in every one. With a stepped time scale, older columns cover more time. Click a waterfall to open its full graph.</li>
+						<li>Right-click a configuration (or press and hold it on a touchscreen) to start, stop or edit it. Point at its name to see its hosts. ⇅ Reorder changes the order of the configurations.</li>
 						<li><span class="sw" style="background:#185418"></span><span class="sw" style="background:#409640"></span><span class="sw" style="background:#969600"></span><span class="sw" style="background:#f0e600"></span><span class="sw" style="background:#ff7800"></span>Average latency, from fast to the "bad" threshold, the "worse" threshold and beyond.</li>
 						<li><span class="sw" style="background:#ff0000"></span>Lost pings; partial loss blends the cell toward red. <span class="sw" style="background:#3e3e48"></span>A hop that does not answer pings while the destination does. <span class="sw" style="background:#1e1e26"></span>No results.</li>
 					</ul>

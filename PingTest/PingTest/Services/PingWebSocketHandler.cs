@@ -64,6 +64,7 @@ namespace PingTracer.Services
 		{
 			this.settings = settings;
 			settings.runningConfigurations ??= new List<string>();
+			settings.configurationOrder ??= new List<string>();
 			statusTimer = new Timer(_ =>
 			{
 				foreach (ConfigRuntime rt in runtimes.Values)
@@ -675,6 +676,9 @@ namespace PingTracer.Services
 					case "deleteConfig":
 						HandleDeleteConfig(msg.Value<string>("guid"));
 						break;
+					case "setConfigurationOrder":
+						HandleSetConfigurationOrder(msg["guids"] as JArray);
+						break;
 					case "setPingInterval":
 						{
 							// Previews an edited interval on the running configuration (and reverts it when the edit is cancelled).
@@ -1098,6 +1102,23 @@ namespace PingTracer.Services
 			Broadcast(Json(new { type = "configDeleted", guid }));
 		}
 
+		/// <summary>Saves the order the user arranged the configurations in (see <see cref="Settings.configurationOrder"/>).</summary>
+		private void HandleSetConfigurationOrder(JArray guids)
+		{
+			if (guids == null) return;
+			PingConfigurations all = new PingConfigurations();
+			all.Load();
+			HashSet<string> known = new HashSet<string>(all.configurations.Select(c => c.guid));
+			List<string> order = guids.Select(g => g.Type == JTokenType.String ? (string)g : null)
+				.Where(g => g != null && known.Contains(g)).Distinct().ToList();
+			lock (settingsLock)
+			{
+				settings.configurationOrder = order;
+				settings.Save();
+			}
+			Broadcast(BuildConfigurationsJson());
+		}
+
 		private void HandleSaveSettings(JToken t)
 		{
 			if (t == null) return;
@@ -1215,10 +1236,21 @@ namespace PingTracer.Services
 		{
 			PingConfigurations all = new PingConfigurations();
 			all.Load();
+			// In the user's order; those not in it (new ones) after, alphabetically (as loaded).
+			Dictionary<string, int> rank = new Dictionary<string, int>();
+			lock (settingsLock)
+				for (int i = 0; i < settings.configurationOrder.Count; i++)
+					rank[settings.configurationOrder[i]] = i;
+			List<PingConfiguration> ordered = all.configurations
+				.Select((c, i) => (c, i))
+				.OrderBy(x => rank.TryGetValue(x.c.guid ?? "", out int r) ? r : int.MaxValue)
+				.ThenBy(x => x.i)
+				.Select(x => x.c)
+				.ToList();
 			return Json(new
 			{
 				type = "configurations",
-				configurations = all.configurations.Select(ConfigJson).ToList(),
+				configurations = ordered.Select(ConfigJson).ToList(),
 				// The configuration a browser with no saved layout shows first.
 				defaultGuid = settings.lastLoadedConfigurationGuid,
 			});

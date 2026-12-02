@@ -125,6 +125,28 @@ mean dozens of configurations and hundreds of rows on screen, all updating live.
   them to pixels 0.59 ms, `putImageData` 0.15 ms, the rest 0.17 ms). Diagnostics: `__waterfalls.perf`,
   `__waterfalls.benchmark()`.
 
+### Second iteration (December 2026)
+
+- **Stepped time scales** ("1 s → 1 min", "1 s → 1 h", "5 s → 15 min", "1 min → 1 h"), offered beside the linear ones
+  as a prototype of the "older data denser" idea. A stepped scale is a list of column durations, each a whole multiple
+  of the one before; the columns are split evenly between them, the finest at the right (`planColumns` in
+  `Waterfall.js`). Each level reads its own zoom level of the DataStore's cache. Where two levels meet, the coarser
+  level's newest column is usually still filling up: it is built from the finer level's columns, so the levels cover
+  time with no gap or overlap (checked at thousands of instants for every scale), and each level steps left only when
+  one of its own columns completes. A redraw of 46 cards with the 7-level scale takes about 1.1 ms, as with a linear
+  one. The DataStore now keeps up to 12 zoom levels per session (was 6).
+- **Context menu** on every configuration of the overview (right-click, the keyboard's menu key, or a long press on a
+  touchscreen): open graph, start or stop, edit, reorder. Its header names the configuration's hosts, since a
+  touchscreen has no tooltip. `menuGesture.js` handles the long press (iOS Safari has no `contextmenu` event for it;
+  Android has, and both are handled once) and keeps the finger's release from also opening the graph.
+- **Configuration summary tooltip** on each name: every host, one per line, then the mode, ping rate and thresholds.
+- **Reorder:** a "Reorder" button replaces the overview with one list of every configuration, each with a drag handle
+  (only the handle takes over touches, so the list still scrolls; arrow keys, Home and End move the focused handle's
+  row). The list auto-scrolls near its edges; haptic feedback on grab, on passing a slot, and on drop
+  (`haptics.js`: the Vibration API, or an `<input switch>` toggle on iOS Safari 18+). The order is saved on the server
+  (`Settings.configurationOrder`, action `setConfigurationOrder`) and applies to every list of configurations,
+  including the graph pages' drop-down. Configurations not in the saved order (new ones) follow it alphabetically.
+
 Possible next steps: a "summary" subscription so the overview does not receive every ping (it matters at high ping
 rates or with hundreds of configurations); shifting each canvas by a column instead of repainting it at column
 boundaries; one WebGL canvas for the whole page if hundreds of cards are on screen; showing stopped configurations'
@@ -132,8 +154,10 @@ recent data.
 
 ### Open questions
 
-- How much history should a waterfall cover? (For now: a global choice of time per column; the span follows the card
-  width.)
+- How much history should a waterfall cover? (For now: a global choice of time scale, linear or stepped; the span
+  follows the card width.)
+- Stepped scales: should the levels get equal widths (as now) or should the newest get more? Should the boundaries
+  between levels be marked (a tick above the waterfall, or a time axis on the page)?
 - Should a cell show a column's average (as now) or its worst value? An average hides a single slow ping in a coarse
   column.
 - Is red for loss distinct enough from orange for very high latency, including for color-blind users?
