@@ -10,3 +10,4 @@
 - `src-tauri/`: the Rust backend (a Tauri 2 application).
 - `ui/`: the Vue user interface, embedded in the executable.
 - `build_win_release.cmd`: builds `Releases\windows-x64\PingTracer.exe`.
+- `build_win_debug.cmd`: builds an unoptimized `Releases\windows-x64-debug\PingTracer.exe` in seconds, for testing.
