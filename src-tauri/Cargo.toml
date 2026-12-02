@@ -43,7 +43,9 @@ windows-sys = { version = "0.61", features = [
 
 [profile.release]
 # Small and fast: whole-program optimization, size-oriented code, no unwinding tables, symbols stripped.
-codegen-units = 1
+# Measured 2026-12-02 (rebuild after a code change / exe size): codegen-units = 1 took 69 s for 4,691,456 bytes;
+# 16 (Cargo's default, compiled in parallel) takes 42 s for 4,752,384.  lto = "thin" took 15 s but made 5,115,392.
+codegen-units = 16
 lto = true
 opt-level = "s"
 panic = "abort"
