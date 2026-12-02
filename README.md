@@ -20,7 +20,9 @@ Not ported yet: the embedded web server (viewing PingTracer from a browser or an
 
 Windows x64: run `build_win_release.cmd`.  It needs [Rust](https://rustup.rs) (with the Visual Studio C++ build tools its installer asks for) and [Node.js](https://nodejs.org), and produces `Releases\windows-x64\PingTracer.exe`.
 
-Each platform needs its own executable, built on that platform.  Only Windows has a build script so far.
+For testing, `build_win_debug.cmd` makes an unoptimized build in `Releases\windows-x64-debug\PingTracer.exe`.  It rebuilds in seconds instead of most of a minute, and it opens a console window that shows the log.
+
+Each platform needs its own executable, built on that platform.  Only Windows has build scripts so far.
 
 ### Working on the user interface
 
@@ -39,6 +41,7 @@ Run `npm run dev` in `ui/` (the Vite development server, which reloads as you ed
 | `ui/` | The Vue user interface (Vite) |
 | `docs/` | Design notes from PingTracer 3's development |
 | `build_win_release.cmd` | Builds the Windows x64 executable |
+| `build_win_debug.cmd` | Builds an unoptimized Windows executable for testing |
 
 In `src-tauri/src/`:
 
