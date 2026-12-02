@@ -1,0 +1,234 @@
+//! Application settings, saved in settings.cfg in the data folder (the same file and format as the .NET build).
+
+use crate::configs::HostSettings;
+use crate::xml::{self, Element};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+pub const MIN_RETENTION_SECONDS: i64 = 600;
+pub const MAX_RETENTION_SECONDS: i64 = 400 * 86400;
+/// Largest log size limit (1 TB), in megabytes.
+pub const MAX_LOG_SIZE_LIMIT_MB: i32 = 1_000_000;
+
+/// A window's position and size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowParams {
+	pub x: i32,
+	pub y: i32,
+	pub w: i32,
+	pub h: i32,
+}
+
+/// The settings.  Fields keep the .NET names (in comments) where they differ, because those are the names in the file.
+#[derive(Clone, Debug)]
+pub struct Settings {
+	/// `pingPayloadSizeBytes`
+	pub ping_payload_size_bytes: i32,
+	/// `lastLoadedConfigurationGuid`: the most recently started configuration, shown first by a new window.
+	pub last_loaded_configuration_guid: Option<String>,
+	/// `runningConfigurations`: guids of the configurations that are running.  When PingTracer starts, it starts them again.
+	/// A configuration is removed when the user stops it, but not when PingTracer closes.
+	pub running_configurations: Vec<String>,
+	/// `configurationOrder`: guids in the order the user arranged them.  Configurations not listed follow, alphabetically.
+	pub configuration_order: Vec<String>,
+	/// `globalDataRetentionSeconds`: graph data to keep, in monitoring time, for configurations without their own setting.
+	pub global_data_retention_seconds: i64,
+	/// `logSizeLimitMB`: size limit of all the log files together, in megabytes of 1,000,000 bytes.
+	pub log_size_limit_mb: i32,
+	/// `maxHopsDefault`: largest TTL the route monitor will ever probe.
+	pub max_hops_default: i32,
+	/// `pingTimeoutMs`
+	pub ping_timeout_ms: i32,
+	/// `saveSessionData`: whether graph data is saved to disk.
+	pub save_session_data: bool,
+	/// `dataFlushIntervalSeconds`: how often graph data is written to disk.
+	pub data_flush_interval_seconds: i32,
+	/// `dataDirectory`: where data files are written; None means `data` in the data folder.
+	pub data_directory: Option<String>,
+	/// `hostHistory`: PingTracer 1.x and 2.x host settings, migrated to hosts.cfg once.
+	pub host_history: Vec<HostSettings>,
+	/// `appWindowParams`: the position and size of this build's window.  (The .NET build's `lastWindowParams` is its small
+	/// control window.)
+	pub app_window: Option<WindowParams>,
+
+	/// The file as it was loaded, so that elements this build does not use (such as the .NET build's web server settings)
+	/// are saved unchanged.
+	document: Element,
+}
+
+impl Default for Settings {
+	fn default() -> Self {
+		Settings {
+			ping_payload_size_bytes: 32,
+			last_loaded_configuration_guid: None,
+			running_configurations: Vec::new(),
+			configuration_order: Vec::new(),
+			global_data_retention_seconds: 30 * 86400,
+			log_size_limit_mb: 100,
+			max_hops_default: 30,
+			ping_timeout_ms: 4000,
+			save_session_data: true,
+			data_flush_interval_seconds: 60,
+			data_directory: None,
+			host_history: Vec::new(),
+			app_window: None,
+			document: Element::new("Settings"),
+		}
+	}
+}
+
+impl Settings {
+	/// Loads settings.cfg, or returns the defaults if it does not exist or cannot be read.
+	pub fn load() -> Settings {
+		match xml::load_file(&settings_file_path()) {
+			Ok(Some(doc)) => Settings::from_element(doc),
+			Ok(None) => Settings::default(),
+			Err(e) => {
+				crate::logger::info(format!("Unable to read settings.cfg ({e}); using the default settings."));
+				Settings::default()
+			}
+		}
+	}
+
+	fn from_element(doc: Element) -> Settings {
+		let d = Settings::default();
+		let window = doc.child("appWindowParams").map(|w| WindowParams {
+			x: w.get_i32("X", 0),
+			y: w.get_i32("Y", 0),
+			w: w.get_i32("W", 0),
+			h: w.get_i32("H", 0),
+		});
+		Settings {
+			ping_payload_size_bytes: doc.get_i32("pingPayloadSizeBytes", d.ping_payload_size_bytes),
+			last_loaded_configuration_guid: doc.get_string("lastLoadedConfigurationGuid").filter(|s| !s.is_empty()),
+			running_configurations: doc.get_string_list("runningConfigurations"),
+			configuration_order: doc.get_string_list("configurationOrder"),
+			global_data_retention_seconds: doc.get_i64("globalDataRetentionSeconds", d.global_data_retention_seconds),
+			log_size_limit_mb: doc.get_i32("logSizeLimitMB", d.log_size_limit_mb),
+			max_hops_default: doc.get_i32("maxHopsDefault", d.max_hops_default),
+			ping_timeout_ms: doc.get_i32("pingTimeoutMs", d.ping_timeout_ms),
+			save_session_data: doc.get_bool("saveSessionData", d.save_session_data),
+			data_flush_interval_seconds: doc.get_i32("dataFlushIntervalSeconds", d.data_flush_interval_seconds),
+			data_directory: doc.get_string("dataDirectory").filter(|s| !s.trim().is_empty()),
+			host_history: doc.child("hostHistory").map(|h| h.children_named("HostSettings").map(HostSettings::from_element).collect()).unwrap_or_default(),
+			app_window: window.filter(|w| w.w > 0 && w.h > 0),
+			document: doc,
+		}
+	}
+
+	/// Saves settings.cfg.  Logs a failure (as the .NET build, which ignores it).
+	pub fn save(&mut self) -> bool {
+		let mut doc = std::mem::take(&mut self.document);
+		if doc.name.is_empty() {
+			doc = Element::new("Settings");
+		}
+		doc.set("pingPayloadSizeBytes", self.ping_payload_size_bytes);
+		doc.set_opt_string("lastLoadedConfigurationGuid", &self.last_loaded_configuration_guid);
+		doc.set_string_list("runningConfigurations", &self.running_configurations);
+		doc.set_string_list("configurationOrder", &self.configuration_order);
+		doc.set("globalDataRetentionSeconds", self.global_data_retention_seconds);
+		doc.set("logSizeLimitMB", self.log_size_limit_mb);
+		doc.set("maxHopsDefault", self.max_hops_default);
+		doc.set("pingTimeoutMs", self.ping_timeout_ms);
+		doc.set("saveSessionData", self.save_session_data);
+		doc.set("dataFlushIntervalSeconds", self.data_flush_interval_seconds);
+		doc.set_opt_string("dataDirectory", &self.data_directory);
+		let mut history = Element::new("hostHistory");
+		history.children = self.host_history.iter().map(HostSettings::to_element).collect();
+		doc.set_child(history);
+		match self.app_window {
+			Some(w) => {
+				let mut e = Element::new("appWindowParams");
+				e.children = vec![
+					Element::with_text("X", w.x.to_string()),
+					Element::with_text("Y", w.y.to_string()),
+					Element::with_text("W", w.w.to_string()),
+					Element::with_text("H", w.h.to_string()),
+				];
+				doc.set_child(e);
+			}
+			None => doc.children.retain(|c| c.name != "appWindowParams"),
+		}
+		let result = xml::save_file(&settings_file_path(), &doc);
+		self.document = doc;
+		match result {
+			Ok(()) => true,
+			Err(e) => {
+				crate::logger::debug("Unable to save settings.cfg", e);
+				false
+			}
+		}
+	}
+
+	/// The directory holding every configuration's data directory.
+	pub fn data_root(&self) -> PathBuf {
+		match &self.data_directory {
+			Some(d) => PathBuf::from(d),
+			None => data_folder().join("data"),
+		}
+	}
+
+	/// The graph data retention that applies to a configuration, in seconds of monitoring time: its own, or the global one.
+	pub fn retention_seconds_for(&self, override_seconds: i64) -> i64 {
+		if override_seconds > 0 { override_seconds } else { self.global_data_retention_seconds }
+	}
+}
+
+/// The settings, shared by everything that reads or changes them.  `Arc<Mutex<..>>`: a reference-counted pointer to data
+/// that one thread at a time may use.
+pub type SharedSettings = std::sync::Arc<std::sync::Mutex<Settings>>;
+
+static DATA_FOLDER: OnceLock<PathBuf> = OnceLock::new();
+
+/// Sets the data folder.  Call once, at startup.  `override_folder` comes from the `--data` command line argument.
+///
+/// The data folder holds settings, configurations, logs and graph data: the override if given, else the current directory if
+/// it has a settings.cfg (portable mode), else %APPDATA%/PingTracer (on Windows; the platform's configuration directory
+/// elsewhere).
+pub fn init_data_folder(override_folder: Option<&str>) -> &'static Path {
+	DATA_FOLDER.get_or_init(|| {
+		if let Some(f) = override_folder.filter(|f| !f.trim().is_empty()) {
+			return std::path::absolute(f).unwrap_or_else(|_| PathBuf::from(f));
+		}
+		if let Ok(cwd) = std::env::current_dir() {
+			if cwd.join("settings.cfg").is_file() {
+				return cwd;
+			}
+		}
+		app_data_dir().join("PingTracer")
+	})
+}
+
+/// The data folder (see [`init_data_folder`]).
+pub fn data_folder() -> &'static Path {
+	init_data_folder(None)
+}
+
+pub fn settings_file_path() -> PathBuf {
+	data_folder().join("settings.cfg")
+}
+
+fn app_data_dir() -> PathBuf {
+	#[cfg(windows)]
+	{
+		if let Some(p) = std::env::var_os("APPDATA") {
+			return PathBuf::from(p);
+		}
+	}
+	#[cfg(target_os = "macos")]
+	{
+		if let Some(h) = std::env::var_os("HOME") {
+			return PathBuf::from(h).join("Library/Application Support");
+		}
+	}
+	#[cfg(all(unix, not(target_os = "macos")))]
+	{
+		if let Some(x) = std::env::var_os("XDG_CONFIG_HOME") {
+			return PathBuf::from(x);
+		}
+		if let Some(h) = std::env::var_os("HOME") {
+			return PathBuf::from(h).join(".config");
+		}
+	}
+	std::env::current_dir().unwrap_or_default()
+}

@@ -1,5 +1,5 @@
 /**
- * WebSocket connection to the PingTracer server.
+ * Connection to the PingTracer server: a WebSocket, or Tauri IPC inside the PingTracer application.
  *
  * Control plane: JSON text frames, dispatched to listeners by their `type` field.
  * Data plane: binary frames.  Live ping batches are handed to the `live` listeners as a DataView (parsed by the
@@ -23,6 +23,9 @@ const QUERY_TIMEOUT_MS = 30000;
 /** How long the last subscription to a channel lingers after it ends (see subscribe). */
 const UNSUBSCRIBE_DELAY_MS = 1000;
 
+/** True inside the PingTracer application (Tauri), which talks to the page over IPC instead of a WebSocket. */
+const isTauri = typeof window !== 'undefined' && !!window.__TAURI_INTERNALS__;
+
 function clientClock()
 {
 	return performance.timeOrigin + performance.now();
@@ -33,6 +36,9 @@ class PingTracerSocket
 	constructor()
 	{
 		this.ws = null;
+		/** The Tauri IPC connection: { invoke, client, outbox, sending }, while connected that way. */
+		this.tauri = null;
+		this.tauriConnecting = false;
 		this.listeners = new Map();
 		this.reconnectTimer = null;
 		this.reconnectDelay = 500;
@@ -54,6 +60,11 @@ class PingTracerSocket
 	connect()
 	{
 		this.shouldConnect = true;
+		if (isTauri)
+		{
+			this._connectTauri();
+			return;
+		}
 		if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING))
 			return;
 		const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -61,50 +72,116 @@ class PingTracerSocket
 		ws.binaryType = 'arraybuffer';
 		this.ws = ws;
 
-		ws.onopen = () =>
-		{
-			this.connected = true;
-			this.reconnectDelay = 500;
-			this.clockSamples = [];
-			for (const channel of this.channels.keys()) this.send({ action: 'subscribe', channel });
-			this._emit('connected');
-			this._startClockSync();
-		};
-		ws.onmessage = (e) =>
-		{
-			if (e.data instanceof ArrayBuffer)
-			{
-				try { this._handleBinary(e.data); }
-				catch (err) { console.error('Failed to decode binary frame', err); }
-				return;
-			}
-			let msg;
-			try { msg = JSON.parse(e.data); }
-			catch (err) { console.error('Bad JSON frame', err); return; }
-			if (msg.type === 'time')
-				this._handleTime(msg);
-			else if (msg.type === 'hello' || msg.type === 'status')
-				this._roughClock(msg.serverTime);
-			this._emit(msg.type, msg);
-		};
+		ws.onopen = () => this._onOpen();
+		ws.onmessage = (e) => this._onFrame(e.data);
 		ws.onclose = () =>
 		{
 			if (this.ws !== ws) return;
 			this.ws = null;
-			const wasConnected = this.connected;
-			this.connected = false;
-			clearInterval(this.clockTimer);
-			this.clockTimer = null;
-			for (const p of this.pendingQueries.values())
-			{
-				clearTimeout(p.timer);
-				p.reject(new Error('Connection closed'));
-			}
-			this.pendingQueries.clear();
-			if (wasConnected) this._emit('disconnected');
-			if (this.shouldConnect) this._scheduleReconnect();
+			this._onClose();
 		};
 		ws.onerror = () => { /* onclose follows */ };
+	}
+
+	/**
+	 * Connects through Tauri's IPC when the page runs inside the PingTracer application: the same messages as over the
+	 * WebSocket, received through an IPC channel (JSON arrives as an object, binary frames as an ArrayBuffer) and sent with
+	 * the `send` command.
+	 */
+	async _connectTauri()
+	{
+		if (this.tauri || this.tauriConnecting) return;
+		this.tauriConnecting = true;
+		const early = [];
+		let ready = false;
+		try
+		{
+			const { invoke, Channel } = await import('@tauri-apps/api/core');
+			const channel = new Channel();
+			// Messages sent before `connect` returns are handled after onopen, as over a WebSocket.
+			channel.onmessage = (data) =>
+			{
+				if (ready) this._onFrame(data);
+				else early.push(data);
+			};
+			const client = await invoke('connect', { onMessage: channel });
+			this.tauri = { invoke, client, outbox: [], sending: false };
+		}
+		catch (err)
+		{
+			console.error('Unable to connect to PingTracer', err);
+			this.tauriConnecting = false;
+			if (this.shouldConnect) this._scheduleReconnect();
+			return;
+		}
+		this.tauriConnecting = false;
+		this._onOpen();
+		ready = true;
+		for (const data of early) this._onFrame(data);
+	}
+
+	/** Sends the queued messages in one call, after the previous call has finished, so they arrive in order. */
+	async _flushTauri()
+	{
+		const t = this.tauri;
+		if (!t || t.sending || t.outbox.length === 0) return;
+		t.sending = true;
+		const messages = t.outbox;
+		t.outbox = [];
+		try { await t.invoke('send', { client: t.client, messages }); }
+		catch (err) { console.error('Failed to send to PingTracer', err); }
+		t.sending = false;
+		if (t.outbox.length > 0) this._flushTauri();
+	}
+
+	_onOpen()
+	{
+		this.connected = true;
+		this.reconnectDelay = 500;
+		this.clockSamples = [];
+		for (const channel of this.channels.keys()) this.send({ action: 'subscribe', channel });
+		this._emit('connected');
+		this._startClockSync();
+	}
+
+	/** A message from the server: an ArrayBuffer (binary frame), JSON text, or (over Tauri IPC) an object. */
+	_onFrame(data)
+	{
+		if (Array.isArray(data)) data = new Uint8Array(data).buffer;
+		else if (ArrayBuffer.isView(data)) data = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+		if (data instanceof ArrayBuffer)
+		{
+			try { this._handleBinary(data); }
+			catch (err) { console.error('Failed to decode binary frame', err); }
+			return;
+		}
+		let msg = data;
+		if (typeof data === 'string')
+		{
+			try { msg = JSON.parse(data); }
+			catch (err) { console.error('Bad JSON frame', err); return; }
+		}
+		if (msg.type === 'time')
+			this._handleTime(msg);
+		else if (msg.type === 'hello' || msg.type === 'status')
+			this._roughClock(msg.serverTime);
+		this._emit(msg.type, msg);
+	}
+
+	_onClose()
+	{
+		const wasConnected = this.connected;
+		this.connected = false;
+		clearInterval(this.clockTimer);
+		this.clockTimer = null;
+		for (const p of this.pendingQueries.values())
+		{
+			clearTimeout(p.timer);
+			p.reject(new Error('Connection closed'));
+		}
+		this.pendingQueries.clear();
+		if (wasConnected) this._emit('disconnected');
+		if (this.shouldConnect) this._scheduleReconnect();
 	}
 
 	disconnect()
@@ -113,6 +190,13 @@ class PingTracerSocket
 		clearTimeout(this.reconnectTimer);
 		this.reconnectTimer = null;
 		if (this.ws) this.ws.close();
+		if (this.tauri)
+		{
+			const t = this.tauri;
+			this.tauri = null;
+			t.invoke('disconnect', { client: t.client }).catch(() => { });
+			this._onClose();
+		}
 	}
 
 	_scheduleReconnect()
@@ -128,6 +212,13 @@ class PingTracerSocket
 
 	send(obj)
 	{
+		if (this.tauri)
+		{
+			this.tauri.outbox.push(JSON.stringify(obj));
+			// Messages sent in the same task go together in one call.
+			if (this.tauri.outbox.length === 1) queueMicrotask(() => this._flushTauri());
+			return true;
+		}
 		if (this.ws && this.ws.readyState === WebSocket.OPEN)
 		{
 			this.ws.send(JSON.stringify(obj));

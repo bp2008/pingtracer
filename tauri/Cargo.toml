@@ -1,0 +1,50 @@
+[package]
+name = "pingtracer"
+version = "3.0.0-dev"
+description = "PingTracer: continuous traceroute monitoring"
+authors = ["Brian Pearce"]
+edition = "2024"
+rust-version = "1.92"
+
+# The binary is named PingTracer(.exe), like the .NET build.
+[[bin]]
+name = "PingTracer"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Tauri runs on tokio already; these features add nothing that is not compiled in anyway.
+tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
+# Brotli for the .ptrc data files (the same format the .NET build writes).  Tauri already contains the decompressor.
+brotli = { version = "9", default-features = false, features = ["std"] }
+# Reads and writes settings.cfg and hosts.cfg, which the .NET build writes with XmlSerializer.
+quick-xml = "0.42"
+# Reverse DNS (getnameinfo) on every platform.
+dns-lookup = "4"
+
+[target.'cfg(windows)'.dependencies]
+# Declarations only (no code): ICMP (IcmpSendEcho2), thread pool waits, DNS queries, file locking.
+windows-sys = { version = "0.61", features = [
+	"Win32_Foundation",
+	"Win32_NetworkManagement_IpHelper",
+	"Win32_Networking_WinSock",
+	"Win32_NetworkManagement_Dns",
+	"Win32_Security",
+	"Win32_System_Threading",
+	"Win32_System_Memory",
+	"Win32_System_Time",
+	"Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+# Small and fast: whole-program optimization, size-oriented code, no unwinding tables, symbols stripped.
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

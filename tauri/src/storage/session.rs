@@ -1,0 +1,557 @@
+//! All data collected while monitoring one target: one [`HopSeries`] per TTL, the table of responding addresses, and route
+//! events.
+//!
+//! Thread safety: the data is in a [`SessionState`] behind a mutex.  Events are delivered to listeners while the mutex is
+//! held, so that they observe changes in exactly the order they happened; listeners must therefore do nothing but queue
+//! work, and must not lock the session again (Rust's mutex is not re-entrant: that would deadlock).  They receive the
+//! locked state as an argument for anything they need to read.
+
+use super::hop_series::{ColumnStats, HopSeries};
+use super::records::*;
+use crate::clock;
+use crate::ping::Pinger;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+
+/// An address reappearing at a hop after this long without being seen there produces a new route event.
+pub const ADDRESS_REAPPEAR_MS: i64 = 10 * 60 * 1000;
+/// New addresses at a hop within this long after the hop first replied are considered part of route discovery.
+pub const HOP_LEARNING_MS: i64 = 30 * 1000;
+const MAX_ROUTE_EVENTS: usize = 100_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SessionMode {
+	/// Every TTL from 1 to the destination is pinged each cycle (continuous traceroute).
+	TraceRoute = 1,
+	/// Only the destination is pinged.  Data is stored in TTL slot 0.
+	Direct = 2,
+}
+
+impl SessionMode {
+	pub fn from_u8(v: u8) -> SessionMode {
+		if v == 2 { SessionMode::Direct } else { SessionMode::TraceRoute }
+	}
+	pub fn json_name(self) -> &'static str {
+		match self {
+			SessionMode::Direct => "direct",
+			SessionMode::TraceRoute => "trace",
+		}
+	}
+}
+
+/// Something that happened to a session.  Delivered to listeners with the session locked.
+pub enum SessionEvent<'a> {
+	/// A pending record was completed.
+	SampleCompleted { ttl: u8, sample: PingSample },
+	/// A completed record was voided.  Carries the record as it was before.
+	SampleVoided { ttl: u8, previous: PingSample },
+	AddressAdded { id: u16, ip: IpAddr },
+	HostnameResolved { id: u16, host: &'a str },
+	RouteEvent(RouteEvent),
+	/// The destination TTL, replied TTLs, interval, timeout, history, or running or paused state changed.
+	StateChanged,
+}
+
+/// Receives a session's events.  `Send + Sync` means it can be shared between threads (the compiler checks this).
+pub trait SessionListener: Send + Sync {
+	fn on_event(&self, session: &MonitoringSession, state: &SessionState, event: &SessionEvent);
+}
+
+#[derive(Default)]
+struct HopRouteState {
+	first_reply_ms: Option<i64>,
+	last_seen: HashMap<u16, i64>,
+}
+
+/// The mutable data of a session.  Read it through [`MonitoringSession::lock`].
+pub struct SessionState {
+	/// The address being pinged.  May change when the host name resolves differently.
+	pub target: IpAddr,
+	pub display_name: String,
+	/// Earliest time that data is kept for (Unix ms).  Advances as old data is pruned.
+	pub data_start_unix_ms: i64,
+	/// Periods between runs during which nothing was monitored (Unix ms, ascending), for drawing.
+	pub gaps: Vec<(i64, i64)>,
+	/// Every address this session has pinged as its destination, oldest first.
+	pub targets: Vec<IpAddr>,
+	pub is_running: bool,
+	/// Running, but sending no pings (the ping rate is 0).
+	pub is_paused: bool,
+	pub interval_ms: i32,
+	pub timeout_ms: i32,
+	/// TTL at which the destination replies, or 0 if unknown.  Always 0 in Direct mode.
+	pub destination_ttl: u8,
+	/// Session time of the last record (approximate session end for loaded sessions).
+	pub last_record_time_ms: i64,
+	pub addresses: AddressTable,
+	hops: Vec<Option<HopSeries>>,
+	replied: [bool; 256],
+	route_state: Vec<Option<HopRouteState>>,
+	route_events: Vec<RouteEvent>,
+	/// A longer timeout that pings sent before the timeout was lowered may still be waiting for, and until when.
+	earlier_timeout_ms: i32,
+	earlier_timeout_until_ms: i64,
+	/// Looks up host names of new addresses (None disables lookups).
+	hostname_resolver: Option<Arc<dyn Pinger>>,
+	listeners: Arc<Vec<(u64, Arc<dyn SessionListener>)>>,
+}
+
+impl SessionState {
+	pub fn hop(&self, ttl: u8) -> Option<&HopSeries> {
+		self.hops[ttl as usize].as_ref()
+	}
+
+	/// Series that exist, in TTL order.
+	pub fn hops(&self) -> impl Iterator<Item = &HopSeries> {
+		self.hops.iter().flatten()
+	}
+
+	/// TTLs that have ever replied, ascending.
+	pub fn replied_ttls(&self) -> Vec<u8> {
+		(0..=255u8).filter(|&t| self.replied[t as usize]).collect()
+	}
+
+	pub fn route_events(&self) -> &[RouteEvent] {
+		&self.route_events
+	}
+}
+
+static NEXT_ID: AtomicU32 = AtomicU32::new(0);
+static NEXT_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
+
+pub struct MonitoringSession {
+	/// Unique in the process; the user interface refers to sessions by it.
+	pub id: u32,
+	/// Origin of the session times.  For a session rebuilt from saved segments, the start of the oldest one.
+	pub start_unix_ms: i64,
+	pub mode: SessionMode,
+	/// Which host entry of a configuration this session belongs to (its text, trimmed and lower-cased).
+	pub host_key: String,
+	/// True if loaded from a file to view, never to receive new data.
+	pub read_only: bool,
+	state: Mutex<SessionState>,
+}
+
+/// Normalizes a configuration host entry into a host key.
+pub fn normalize_host_key(host: &str) -> String {
+	host.trim().to_lowercase()
+}
+
+impl MonitoringSession {
+	pub fn new(
+		target: IpAddr,
+		display_name: &str,
+		mode: SessionMode,
+		interval_ms: i32,
+		timeout_ms: i32,
+		start_unix_ms: i64,
+		read_only: bool,
+		host_key: Option<&str>,
+	) -> Arc<MonitoringSession> {
+		let start = if start_unix_ms > 0 { start_unix_ms } else { clock::now_unix_ms() };
+		Arc::new(MonitoringSession {
+			id: NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1,
+			start_unix_ms: start,
+			mode,
+			host_key: match host_key {
+				Some(k) if !k.trim().is_empty() => k.to_string(),
+				_ => normalize_host_key(&target.to_string()),
+			},
+			read_only,
+			state: Mutex::new(SessionState {
+				target,
+				display_name: if display_name.trim().is_empty() { target.to_string() } else { display_name.to_string() },
+				data_start_unix_ms: start,
+				gaps: Vec::new(),
+				targets: vec![target],
+				is_running: false,
+				is_paused: false,
+				interval_ms,
+				timeout_ms,
+				destination_ttl: 0,
+				last_record_time_ms: 0,
+				addresses: AddressTable::default(),
+				hops: (0..256).map(|_| None).collect(),
+				replied: [false; 256],
+				route_state: (0..256).map(|_| None).collect(),
+				route_events: Vec::new(),
+				earlier_timeout_ms: 0,
+				earlier_timeout_until_ms: i64::MIN,
+				hostname_resolver: None,
+				listeners: Arc::new(Vec::new()),
+			}),
+		})
+	}
+
+	/// Locks the session's data.  Hold the guard briefly; never lock a session from within a listener.
+	pub fn lock(&self) -> MutexGuard<'_, SessionState> {
+		// A poisoned mutex (a thread panicked while holding it) is still usable; the data is plain values.
+		self.state.lock().unwrap_or_else(|e| e.into_inner())
+	}
+
+	/// Current session time in milliseconds.
+	pub fn now_ms(&self) -> i64 {
+		(clock::now_unix_ms() - self.start_unix_ms).max(0)
+	}
+
+	pub fn to_unix_ms(&self, session_ms: i64) -> i64 {
+		self.start_unix_ms + session_ms
+	}
+
+	fn emit(&self, st: &SessionState, event: SessionEvent) {
+		for (_, l) in st.listeners.iter() {
+			l.on_event(self, st, &event);
+		}
+	}
+
+	/// Adds a listener; returns an id for [`remove_listener`](Self::remove_listener).
+	pub fn add_listener(&self, listener: Arc<dyn SessionListener>) -> u64 {
+		let id = NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
+		let mut st = self.lock();
+		let mut list: Vec<_> = st.listeners.iter().cloned().collect();
+		list.push((id, listener));
+		st.listeners = Arc::new(list);
+		id
+	}
+
+	pub fn remove_listener(&self, id: u64) {
+		let mut st = self.lock();
+		if st.listeners.iter().any(|(i, _)| *i == id) {
+			let list: Vec<_> = st.listeners.iter().filter(|(i, _)| *i != id).cloned().collect();
+			st.listeners = Arc::new(list);
+		}
+	}
+
+	pub fn set_hostname_resolver(&self, resolver: Option<Arc<dyn Pinger>>) {
+		self.lock().hostname_resolver = resolver;
+	}
+
+	// ----- Recording -----
+
+	/// Records that a ping is being sent now to the given TTL, returning a handle used to complete it.
+	pub fn begin_ping(&self, st: &mut SessionState, ttl: u8) -> RecordHandle {
+		let now = self.now_ms();
+		if now > st.last_record_time_ms {
+			st.last_record_time_ms = now;
+		}
+		st.hops[ttl as usize].get_or_insert_with(|| HopSeries::new(ttl)).begin(now)
+	}
+
+	/// Completes a pending ping.  `from` is the replying address (None for loss).  Returns false if the record no longer
+	/// exists or was already completed.
+	pub fn complete_ping(self: &Arc<Self>, st: &mut SessionState, ttl: u8, handle: RecordHandle, success: bool, rtt_ms: i64, from: Option<IpAddr>) -> bool {
+		if st.hops[ttl as usize].is_none() {
+			return false;
+		}
+		let (mut addr, mut rtt) = (ADDR_NONE, RTT_LOST);
+		if success {
+			addr = from.map(|ip| self.get_address_id(st, ip)).unwrap_or(ADDR_NONE);
+			rtt = clamp_rtt(rtt_ms);
+		}
+		let Some(completed) = st.hops[ttl as usize].as_mut().unwrap().complete(handle, rtt, addr) else { return false };
+		if success {
+			self.on_reply(st, ttl, addr, completed.time_ms);
+		}
+		self.emit(st, SessionEvent::SampleCompleted { ttl, sample: completed });
+		true
+	}
+
+	/// Voids a record (completed or pending) so that it is excluded from all statistics.
+	pub fn void_ping(&self, st: &mut SessionState, ttl: u8, handle: RecordHandle) -> bool {
+		let Some(hop) = st.hops[ttl as usize].as_mut() else { return false };
+		let Some(previous) = hop.make_void(handle) else { return false };
+		let no_replies_left = hop.reply_count == 0;
+		if previous.is_completed() {
+			self.emit(st, SessionEvent::SampleVoided { ttl, previous });
+		}
+		if previous.is_success() && no_replies_left && st.replied[ttl as usize] {
+			// The only replies at this TTL turned out to be bogus (e.g. echoes from beyond the destination).
+			st.replied[ttl as usize] = false;
+			self.emit(st, SessionEvent::StateChanged);
+		}
+		true
+	}
+
+	/// Appends completed records for one TTL (disk loading).
+	pub fn load_records(&self, ttl: u8, records: &[PingSample]) {
+		if records.is_empty() {
+			return;
+		}
+		let mut st = self.lock();
+		let st = &mut *st;
+		let hop = st.hops[ttl as usize].get_or_insert_with(|| HopSeries::new(ttl));
+		for r in records {
+			hop.append_completed(*r);
+			if r.time_ms > st.last_record_time_ms {
+				st.last_record_time_ms = r.time_ms;
+			}
+			if r.is_success() {
+				st.replied[ttl as usize] = true;
+			}
+		}
+	}
+
+	/// Adds an address without starting a host name lookup (disk loading).  Returns its id.
+	pub fn load_address(&self, ip: IpAddr) -> u16 {
+		self.lock().addresses.get_or_add(ip).0
+	}
+
+	pub fn load_hostname(&self, id: u16, host: &str) {
+		self.lock().addresses.set_hostname(id, host.to_string());
+	}
+
+	/// Sets the destination TTL without recording a route event (disk loading).
+	pub fn load_destination_ttl(&self, ttl: u8) {
+		self.lock().destination_ttl = if self.mode == SessionMode::Direct { 0 } else { ttl };
+	}
+
+	pub fn load_route_event(&self, e: RouteEvent) {
+		let mut st = self.lock();
+		st.route_events.push(e);
+		if e.kind == RouteEventKind::DestinationTtl && self.mode != SessionMode::Direct {
+			st.destination_ttl = e.ttl;
+		}
+		Self::apply_target_event(&mut st, e);
+		if e.time_ms > st.last_record_time_ms {
+			st.last_record_time_ms = e.time_ms;
+		}
+	}
+
+	/// Records that an address was this session's destination at some time (disk loading).
+	pub fn note_target(&self, ip: IpAddr) {
+		let mut st = self.lock();
+		if !st.targets.contains(&ip) {
+			st.targets.push(ip);
+		}
+	}
+
+	/// For a loaded or imported Target event, makes its address the current target.
+	fn apply_target_event(st: &mut SessionState, e: RouteEvent) {
+		if e.kind != RouteEventKind::Target {
+			return;
+		}
+		if let Some(ip) = st.addresses.address(e.value) {
+			st.target = ip;
+			if !st.targets.contains(&ip) {
+				st.targets.push(ip);
+			}
+		}
+	}
+
+	fn get_address_id(self: &Arc<Self>, st: &mut SessionState, ip: IpAddr) -> u16 {
+		let (id, added) = st.addresses.get_or_add(ip);
+		if added {
+			self.emit(st, SessionEvent::AddressAdded { id, ip });
+			self.start_hostname_lookup(st, id, ip);
+		}
+		id
+	}
+
+	/// Ensures an address is in the table (e.g. the target) and returns its id.
+	pub fn ensure_address(self: &Arc<Self>, ip: IpAddr) -> u16 {
+		let mut st = self.lock();
+		self.get_address_id(&mut st, ip)
+	}
+
+	fn on_reply(&self, st: &mut SessionState, ttl: u8, addr: u16, time_ms: i64) {
+		if !st.replied[ttl as usize] {
+			st.replied[ttl as usize] = true;
+			self.emit(st, SessionEvent::StateChanged);
+		}
+		let rs = st.route_state[ttl as usize].get_or_insert_with(HopRouteState::default);
+		let first = *rs.first_reply_ms.get_or_insert(time_ms);
+		let new_event = match rs.last_seen.get(&addr) {
+			Some(&last) => time_ms - last > ADDRESS_REAPPEAR_MS,
+			None => true,
+		};
+		rs.last_seen.insert(addr, time_ms);
+		if new_event {
+			let initial = time_ms - first < HOP_LEARNING_MS;
+			self.add_route_event(st, RouteEvent { time_ms, kind: RouteEventKind::HopAddress, ttl, value: addr, initial });
+		}
+	}
+
+	fn add_route_event(&self, st: &mut SessionState, e: RouteEvent) {
+		if st.route_events.len() >= MAX_ROUTE_EVENTS {
+			st.route_events.drain(..MAX_ROUTE_EVENTS / 10);
+		}
+		st.route_events.push(e);
+		self.emit(st, SessionEvent::RouteEvent(e));
+	}
+
+	/// Sets the destination TTL, recording a route event when it changes.  `initial`: part of route discovery rather than
+	/// a route change.
+	pub fn set_destination_ttl(&self, st: &mut SessionState, ttl: u8, initial: bool) {
+		if ttl == st.destination_ttl {
+			return;
+		}
+		let old = st.destination_ttl;
+		st.destination_ttl = ttl;
+		let e = RouteEvent { time_ms: self.now_ms(), kind: RouteEventKind::DestinationTtl, ttl, value: old as u16, initial: initial || old == 0 };
+		self.add_route_event(st, e);
+		self.emit(st, SessionEvent::StateChanged);
+	}
+
+	pub fn set_running(&self, running: bool) {
+		let mut st = self.lock();
+		if st.is_running != running {
+			st.is_running = running;
+			self.emit(&st, SessionEvent::StateChanged);
+		}
+	}
+
+	pub fn set_paused(&self, paused: bool) {
+		let mut st = self.lock();
+		if st.is_paused != paused {
+			st.is_paused = paused;
+			self.emit(&st, SessionEvent::StateChanged);
+		}
+	}
+
+	/// Updates the target: before a resumed run, or during a run when the host name resolves to a different address.  A
+	/// different address is recorded as a Target route event, and the monitor pings it from its next cycle on.  Returns
+	/// true if the address changed.
+	pub fn update_target(self: &Arc<Self>, target: IpAddr, display_name: &str, timeout_ms: Option<i32>) -> bool {
+		let mut st = self.lock();
+		let changed = target != st.target;
+		if changed {
+			let id = self.get_address_id(&mut st, target);
+			st.target = target;
+			if !st.targets.contains(&target) {
+				st.targets.push(target);
+			}
+			let e = RouteEvent { time_ms: self.now_ms(), kind: RouteEventKind::Target, ttl: 0, value: id, initial: false };
+			self.add_route_event(&mut st, e);
+		}
+		if !display_name.trim().is_empty() {
+			st.display_name = display_name.to_string();
+		}
+		if let Some(t) = timeout_ms {
+			self.set_timeout_locked(&mut st, t);
+		}
+		self.emit(&st, SessionEvent::StateChanged);
+		changed
+	}
+
+	/// Changes the ping timeout (the monitor's own timeout is changed separately).
+	pub fn set_timeout_ms(&self, timeout_ms: i32) {
+		let mut st = self.lock();
+		if timeout_ms == st.timeout_ms {
+			return;
+		}
+		self.set_timeout_locked(&mut st, timeout_ms);
+		self.emit(&st, SessionEvent::StateChanged);
+	}
+
+	fn set_timeout_locked(&self, st: &mut SessionState, timeout_ms: i32) {
+		let longest = self.longest_pending_timeout_ms(st);
+		if timeout_ms < longest {
+			// Pings already sent keep the longer timeout; remember it until they have all had their chance to finish.
+			st.earlier_timeout_ms = longest;
+			st.earlier_timeout_until_ms = self.now_ms() + longest as i64;
+		}
+		st.timeout_ms = timeout_ms;
+	}
+
+	/// The longest time a ping sent recently may still be waiting for its result.  Records older than this (plus a margin)
+	/// will not change any more.
+	pub fn longest_pending_timeout_ms(&self, st: &SessionState) -> i32 {
+		if self.now_ms() < st.earlier_timeout_until_ms { st.timeout_ms.max(st.earlier_timeout_ms) } else { st.timeout_ms }
+	}
+
+	/// Forgets which addresses each hop has answered from, so that a resumed run treats the route it finds as discovery.
+	pub fn reset_route_tracking(&self) {
+		let mut st = self.lock();
+		for r in st.route_state.iter_mut() {
+			*r = None;
+		}
+	}
+
+	/// Sets the data start and the gaps between runs, notifying listeners if they changed.
+	pub fn set_history(&self, data_start_unix_ms: i64, gaps: Vec<(i64, i64)>) {
+		let mut st = self.lock();
+		if data_start_unix_ms == st.data_start_unix_ms && gaps == st.gaps {
+			return;
+		}
+		st.data_start_unix_ms = data_start_unix_ms;
+		st.gaps = gaps;
+		self.emit(&st, SessionEvent::StateChanged);
+	}
+
+	pub fn set_interval_ms(&self, interval_ms: i32) {
+		let mut st = self.lock();
+		if st.interval_ms != interval_ms {
+			st.interval_ms = interval_ms;
+			self.emit(&st, SessionEvent::StateChanged);
+		}
+	}
+
+	// ----- Query / prune -----
+
+	/// Aggregates every hop into time-aligned columns: (ttl, stats, non-empty column count) for hops with data.
+	pub fn query(&self, st: &mut SessionState, start_col: i64, ms_per_col: i64, col_count: usize) -> Vec<(u8, ColumnStats, usize)> {
+		let mut results = Vec::new();
+		if ms_per_col <= 0 || col_count == 0 {
+			return results;
+		}
+		for h in st.hops.iter_mut().flatten() {
+			if h.count == 0 {
+				continue;
+			}
+			let mut stats = ColumnStats::new(col_count);
+			let non_empty = h.aggregate(self.start_unix_ms, start_col, ms_per_col, &mut stats);
+			if non_empty > 0 {
+				results.push((h.ttl, stats, non_empty));
+			}
+		}
+		results
+	}
+
+	/// Discards data recorded before `cutoff_unix_ms`.  Records are dropped in whole chunks, so a little older data may remain.
+	pub fn prune_before_unix(&self, cutoff_unix_ms: i64) {
+		if cutoff_unix_ms <= self.start_unix_ms {
+			return;
+		}
+		let cutoff = cutoff_unix_ms - self.start_unix_ms;
+		let mut st = self.lock();
+		for h in st.hops.iter_mut().flatten() {
+			h.prune_older_than(cutoff);
+		}
+		let remove = st.route_events.iter().take_while(|e| e.time_ms < cutoff).count();
+		st.route_events.drain(..remove);
+	}
+
+	// ----- Reverse DNS -----
+
+	fn start_hostname_lookup(self: &Arc<Self>, st: &mut SessionState, id: u16, ip: IpAddr) {
+		let Some(resolver) = st.hostname_resolver.clone() else { return };
+		if let Some(cached) = DNS_CACHE.lock().unwrap().get(&ip).cloned() {
+			if !cached.is_empty() {
+				st.addresses.set_hostname(id, cached.clone());
+				self.emit(st, SessionEvent::HostnameResolved { id, host: &cached });
+			}
+			return;
+		}
+		let session = Arc::clone(self);
+		// Runs on the async runtime; the lookup itself runs on a blocking thread (see Pinger::reverse_lookup).
+		tauri::async_runtime::spawn(async move {
+			let host = {
+				let _permit = DNS_CONCURRENCY.acquire().await;
+				resolver.reverse_lookup(ip).await
+			};
+			let host = host.filter(|h| !h.trim().is_empty() && *h != ip.to_string()).unwrap_or_default();
+			DNS_CACHE.lock().unwrap().insert(ip, host.clone());
+			if !host.is_empty() {
+				let mut st = session.lock();
+				st.addresses.set_hostname(id, host.clone());
+				session.emit(&st, SessionEvent::HostnameResolved { id, host: &host });
+			}
+		});
+	}
+}
+
+static DNS_CACHE: LazyLock<Mutex<HashMap<IpAddr, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static DNS_CONCURRENCY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);

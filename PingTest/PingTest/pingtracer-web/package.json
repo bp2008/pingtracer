@@ -13,6 +13,7 @@
     "format": "prettier --write --experimental-cli src/"
   },
   "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
     "pinia": "^4.1.0",
     "vue": "^3.5.46",
     "vue-router": "^5.5.1"

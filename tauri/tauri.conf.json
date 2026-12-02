@@ -1,0 +1,22 @@
+{
+	"$schema": "https://schema.tauri.app/config/2",
+	"productName": "PingTracer",
+	"version": "3.0.0",
+	"identifier": "com.bp2008.pingtracer",
+	"build": {
+		"frontendDist": "../PingTest/PingTest/pingtracer-web/dist",
+		"devUrl": "http://localhost:5173",
+		"beforeDevCommand": { "script": "npm run dev", "cwd": "../PingTest/PingTest/pingtracer-web", "wait": false },
+		"beforeBuildCommand": { "script": "npm run build", "cwd": "../PingTest/PingTest/pingtracer-web" }
+	},
+	"app": {
+		"windows": [],
+		"security": {
+			"csp": null
+		}
+	},
+	"bundle": {
+		"active": false,
+		"icon": ["icons/icon.ico"]
+	}
+}
