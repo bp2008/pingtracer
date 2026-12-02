@@ -5,7 +5,7 @@ import { ref, watch } from 'vue';
  * The page's layout: a tree of panes, each showing one configuration (or a saved session), split side by side or one
  * above the other with draggable borders.  Kept in localStorage, so each browser has its own layout.
  *
- * This grid is an experiment (see ui-roadmap.md); it is expected to give way to an overview page of waterfalls.
+ * This grid is an experiment (see ui-roadmap.md), shown at #/panes; the overview of waterfalls (OverviewPage) is the homepage.
  *
  * Nodes:
  *   { type: 'pane', id, guid, file }   guid: the configuration shown; file: a saved session being viewed instead (or null)

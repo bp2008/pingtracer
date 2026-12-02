@@ -2,7 +2,7 @@
 	<div class="pane" :class="{ active: isActive && multiple }" @pointerdown.capture="activate" @focusin="activate">
 		<ToolBar :configurations="store.configurations" :statuses="store.statuses" :selectedConfigGuid="pane.guid"
 			:isRunning="status.isRunning" :starting="status.starting" :status="status.status" :sentCount="status.sent" :lostCount="status.lost"
-			:connected="store.connected" :viewingHistory="viewingHistory" :canClose="multiple" :view="view"
+			:connected="store.connected" :viewingHistory="viewingHistory" :canClose="multiple" :canSplit="!standalone" :view="view"
 			@selectConfig="selectConfig" @start="store.start(pane.guid)" @stop="store.stop(pane.guid)"
 			@editConfig="editCurrentConfig" @newConfig="newConfig"
 			@zoomIn="graph('zoomIn')" @zoomOut="graph('zoomOut')" @fitAll="graph('fitAll')" @goLive="graph('goLive')"
@@ -49,9 +49,16 @@ export default {
 	name: 'PingPane',
 	components: { ToolBar, GraphView, ConfigEditor, HistoryDialog },
 	props: {
-		/** The layout node: { id, guid, file } (see stores/layout.js). */
+		/** The layout node: { id, guid, file } (see stores/layout.js), or the page's own when standalone. */
 		pane: { type: Object, required: true },
+		/**
+		 * True when the pane is a page of its own (one configuration's graph, opened from the overview) rather than part of
+		 * the layout of panes.  Then changes to what it shows are emitted for the page to make: `selectConfig` (guid) and
+		 * `patch` ({ file }).
+		 */
+		standalone: Boolean,
 	},
+	emits: ['selectConfig', 'patch'],
 	setup()
 	{
 		return { store: usePingStore(), layout: useLayoutStore() };
@@ -77,7 +84,7 @@ export default {
 		status() { return this.store.statusOf(this.pane.guid); },
 		config() { return this.store.configOf(this.pane.guid); },
 		sessions() { return this.store.sessionsOf(this.channel); },
-		multiple() { return this.layout.paneCount() > 1; },
+		multiple() { return !this.standalone && this.layout.paneCount() > 1; },
 		isActive() { return this.layout.activePaneId === this.pane.id; },
 		historyTitle()
 		{
@@ -149,7 +156,7 @@ export default {
 	mounted()
 	{
 		this.layout.handlers.set(this.pane.id, { owner: this, onKeyDown: (e) => this.onKeyDown(e), dialogOpen: () => this.showConfigEditor || this.showHistory });
-		if (!this.layout.activePaneId) this.activate();
+		if (this.standalone || !this.layout.activePaneId) this.activate();
 	},
 	beforeUnmount()
 	{
@@ -179,7 +186,14 @@ export default {
 
 		selectConfig(guid)
 		{
-			this.layout.setPane(this.pane.id, { file: null, guid: guid || null });
+			if (this.standalone) this.$emit('selectConfig', guid || null);
+			else this.layout.setPane(this.pane.id, { file: null, guid: guid || null });
+		},
+		/** Changes what the pane shows: { file }. */
+		patch(p)
+		{
+			if (this.standalone) this.$emit('patch', p);
+			else this.layout.setPane(this.pane.id, p);
 		},
 		/** A new pane shows the first configuration no other pane shows, preferring running ones. */
 		split(dir)
@@ -193,12 +207,12 @@ export default {
 
 		openHistory(fileName)
 		{
-			this.layout.setPane(this.pane.id, { file: fileName });
+			this.patch({ file: fileName });
 			this.showHistory = false;
 		},
 		closeHistory()
 		{
-			this.layout.setPane(this.pane.id, { file: null });
+			this.patch({ file: null });
 		},
 
 		closeEditors()

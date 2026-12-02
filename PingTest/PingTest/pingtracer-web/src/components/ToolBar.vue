@@ -48,8 +48,10 @@
 
 		<span ref="layout" class="item" :class="{ gone: hidden.layout }">
 			<button class="btn" @click="$emit('showHistory')" title="Open a saved session in this pane">History</button>
-			<button class="btn icon" @click="$emit('splitRight')" title="Split: add a pane to the right">◫</button>
-			<button class="btn icon" @click="$emit('splitDown')" title="Split: add a pane below">⊟</button>
+			<template v-if="canSplit">
+				<button class="btn icon" @click="$emit('splitRight')" title="Split: add a pane to the right">◫</button>
+				<button class="btn icon" @click="$emit('splitDown')" title="Split: add a pane below">⊟</button>
+			</template>
 			<button v-if="canClose" class="btn icon" @click="$emit('close')" title="Close this pane">✕</button>
 		</span>
 
@@ -89,8 +91,10 @@
 				<template v-if="hidden.layout">
 					<div class="m-sep"></div>
 					<button class="m-item" role="menuitem" @click="act('showHistory')"><span class="m-ico">⟲</span>History…</button>
-					<button class="m-item" role="menuitem" @click="act('splitRight')"><span class="m-ico">◫</span>Split: add a pane to the right</button>
-					<button class="m-item" role="menuitem" @click="act('splitDown')"><span class="m-ico">⊟</span>Split: add a pane below</button>
+					<template v-if="canSplit">
+						<button class="m-item" role="menuitem" @click="act('splitRight')"><span class="m-ico">◫</span>Split: add a pane to the right</button>
+						<button class="m-item" role="menuitem" @click="act('splitDown')"><span class="m-ico">⊟</span>Split: add a pane below</button>
+					</template>
 					<button v-if="canClose" class="m-item" role="menuitem" @click="act('close')"><span class="m-ico">✕</span>Close this pane</button>
 				</template>
 			</div>
@@ -140,6 +144,8 @@ export default {
 		connected: Boolean,
 		viewingHistory: Boolean,
 		canClose: Boolean,
+		/** False on a page that shows one graph (no layout of panes to split). */
+		canSplit: { type: Boolean, default: true },
 		view: { type: Object, default: () => ({ live: true, msPerCol: 500, widthPx: 1000, dpr: 1, startMs: 0, endMs: 0 }) },
 	},
 	emits: ['selectConfig', 'editConfig', 'newConfig', 'start', 'stop', 'zoomIn', 'zoomOut', 'fitAll', 'goLive', 'showHistory', 'splitRight', 'splitDown', 'close'],

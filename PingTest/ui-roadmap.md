@@ -1,8 +1,8 @@
 # PingTracer UI roadmap: many configurations, dense displays
 
 Design notes for whoever builds the next generations of PingTracer's web interface. They record where the user wants
-the interface to go and the reasoning so far. Nothing here is a fixed specification; the sections on the waterfall
-homepage and process discovery describe ideas that have not been built.
+the interface to go and the reasoning so far. Nothing here is a fixed specification. A first version of the waterfall
+homepage was built in December 2026 (see "Built so far" under it); process discovery has not been built.
 
 ## Where this started (November 2026)
 
@@ -92,9 +92,51 @@ mean dozens of configurations and hundreds of rows on screen, all updating live.
 - Layout: flowing cards (CSS grid with auto-fill) sized to the waterfall, with the configuration name and a one-line
   summary (current latency, recent loss) above each.
 
+### Built so far (December 2026, first iteration)
+
+- **Pages, by the address's hash:** `#/` is the overview (the homepage), `#/config/<guid>` one configuration's full
+  graph (a standalone `PingPane`, without the split buttons; the header's "‹ Overview" link or the browser's Back
+  returns), and `#/panes` the grid of panes, kept as it was.
+- **Cards** (`WaterfallCard.vue`, `OverviewPage.vue`): every running configuration, in a CSS grid of cards at least
+  300 px wide; the name, a dot colored by recent health, the destination's recent round trip time (the slowest
+  destination, with several) and the loss over the columns in view. Configurations that are not running are listed
+  below as a compact line each with a Start button; they show no waterfall, because subscribing to them would make the
+  server load their saved data.
+- **One time scale for every waterfall,** chosen on the overview (1 s to 1 h per column, 5 s by default, kept in
+  `localStorage`), so a column is the same moment in every card. Cells are 2 CSS px wide rounded to whole device
+  pixels; the cards in a row of the grid are equally wide, so they show the same span.
+- **Rows:** a direct host is one row; a traced route shows every hop that has ever answered, plus the destination
+  (twice as tall as a hop). An unreached destination is the first hop beyond the last one that answers, as in the full
+  graph. A waterfall is 48 CSS px tall unless its rows need more (each row is at least one cell tall). Several hosts
+  in one configuration are separated by a line.
+- **Colors** (`Waterfall.js`): average latency on a ramp dark green → the full graph's green (half the "bad"
+  threshold) → olive ("bad") → yellow ("worse") → orange (the upper limit, or 1.5 × "worse"); lost pings red, partial
+  loss blended toward red (35 % for the first lost ping, more with more loss); a hop with no replies while the
+  destination answers gray; no results dark gray; not monitoring near-black. A result fills forward into empty
+  columns up to one ping interval, or up to the spacing of the row's last two results (at most 30 s), so slow pings and
+  the route tracer's sparse probes of an unreached destination still make a solid row.
+- **Data:** no new protocol. A card subscribes to its configuration's channel and reads the DataStore's column cache
+  at the overview's time scale (with `ensure(..., prefetch = false)`), so opening a card's full graph reuses the
+  subscription and the cache.
+- **Drawing:** one 2D canvas per card at exact device size, painted with one `putImageData`; one scheduler for the
+  page redraws only the cards whose channel changed, in one animation frame, plus every card once per column
+  boundary. No animation loop runs between columns. Measured at 125 % scaling with 45 running configurations
+  (45,000 cells, 1.1 million device pixels): a redraw of every card takes 1.25 ms (gathering cells 0.33 ms, expanding
+  them to pixels 0.59 ms, `putImageData` 0.15 ms, the rest 0.17 ms). Diagnostics: `__waterfalls.perf`,
+  `__waterfalls.benchmark()`.
+
+Possible next steps: a "summary" subscription so the overview does not receive every ping (it matters at high ping
+rates or with hundreds of configurations); shifting each canvas by a column instead of repainting it at column
+boundaries; one WebGL canvas for the whole page if hundreds of cards are on screen; showing stopped configurations'
+recent data.
+
 ### Open questions
 
-- How much history should a waterfall cover, and should the user be able to change it globally?
+- How much history should a waterfall cover? (For now: a global choice of time per column; the span follows the card
+  width.)
+- Should a cell show a column's average (as now) or its worst value? An average hides a single slow ping in a coarse
+  column.
+- Is red for loss distinct enough from orange for very high latency, including for color-blind users?
 - Should waterfalls of traced routes show every hop, or only the destination plus hops that are misbehaving?
 - How should automatically discovered destinations (from process monitoring) be grouped: one waterfall per process
   with a row per remote host, or one waterfall per remote host?

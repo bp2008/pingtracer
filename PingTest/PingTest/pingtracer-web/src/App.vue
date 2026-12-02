@@ -2,6 +2,10 @@
 	<div class="app">
 		<div class="header">
 			<span class="app-name">PingTracer</span>
+			<nav class="nav">
+				<a href="#/" :class="{ on: route.view === 'overview' }" title="Every running configuration at a glance">{{ route.view === 'config' ? '‹ Overview' : 'Overview' }}</a>
+				<a href="#/panes" :class="{ on: route.view === 'panes' }" title="Full graphs side by side, in panes you can split">Panes</a>
+			</nav>
 			<span class="running" :class="{ none: store.runningCount === 0 }" :title="runningTitle">
 				{{ store.runningCount === 0 ? 'Nothing running' : store.runningCount === 1 ? '1 configuration running' : `${store.runningCount} configurations running` }}
 			</span>
@@ -12,7 +16,11 @@
 			<span class="conn" :class="{ ok: store.connected }" :title="store.connected ? 'Connected to PingTracer' : 'Not connected — retrying…'"></span>
 		</div>
 
-		<LayoutView />
+		<OverviewPage v-if="route.view === 'overview'" @open="openConfig" />
+		<div v-else-if="route.view === 'config'" class="single">
+			<PingPane :pane="singlePane" standalone @selectConfig="openConfig" @patch="p => Object.assign(singlePane, p)" />
+		</div>
+		<LayoutView v-else />
 
 		<LogViewer v-if="showLog" :messages="store.logMessages" @close="closeLog" />
 
@@ -33,6 +41,12 @@
 						<tr><td>◫ ⊟ ✕ in a pane's toolbar</td><td>Split the pane (a new pane to the right or below) or close it. Drag the borders between panes to resize them. Keys go to the pane last clicked.</td></tr>
 						<tr><td>☰ in a pane's toolbar</td><td>The controls that do not fit in a narrow pane.</td></tr>
 					</table>
+					<h4>The overview</h4>
+					<ul class="legend">
+						<li>Each running configuration is a waterfall: a row per host (each hop of a traced route, the destination twice as tall), a column per slice of time, the newest at the right. All waterfalls share one time scale, so the same column is the same moment in every one. Click a waterfall to open its full graph.</li>
+						<li><span class="sw" style="background:#185418"></span><span class="sw" style="background:#409640"></span><span class="sw" style="background:#969600"></span><span class="sw" style="background:#f0e600"></span><span class="sw" style="background:#ff7800"></span>Average latency, from fast to the "bad" threshold, the "worse" threshold and beyond.</li>
+						<li><span class="sw" style="background:#ff0000"></span>Lost pings; partial loss blends the cell toward red. <span class="sw" style="background:#3e3e48"></span>A hop that does not answer pings while the destination does. <span class="sw" style="background:#1e1e26"></span>No results.</li>
+					</ul>
 					<h4>Reading the graph</h4>
 					<ul class="legend">
 						<li><span class="sw" style="background:#409640"></span><span class="sw" style="background:#969600"></span><span class="sw" style="background:#f0e600"></span>Latency below the "bad" threshold, above it, and above the "worse" threshold. When several pings share a pixel, the solid bar is the average and the dimmer extension reaches the maximum.</li>
@@ -61,18 +75,31 @@
 
 <script>
 import LayoutView from '@/components/LayoutView.vue';
+import OverviewPage from '@/components/OverviewPage.vue';
+import PingPane from '@/components/PingPane.vue';
 import LogViewer from '@/components/LogViewer.vue';
 import SettingsDialog from '@/components/SettingsDialog.vue';
 import { usePingStore } from '@/stores/ping';
 import { useLayoutStore } from '@/stores/layout';
 
+/** Reads the page shown from the address's hash: #/ (the overview), #/config/<guid> (one graph) or #/panes. */
+function parseRoute()
+{
+	const h = location.hash.replace(/^#\/?/, '');
+	const m = /^config\/([^/?#]+)/.exec(h);
+	if (m) return { view: 'config', guid: decodeURIComponent(m[1]) };
+	if (h === 'panes') return { view: 'panes', guid: null };
+	return { view: 'overview', guid: null };
+}
+
 /**
- * The page: a header with what is global (event log, settings, help, connection) and a layout of panes, each showing
- * one configuration (see LayoutView and PingPane).
+ * The page: a header with what is global (event log, settings, help, connection) and one of three views: the overview
+ * of every running configuration (the homepage, see OverviewPage), one configuration's full graph (opened from the
+ * overview), or the layout of panes, each showing a configuration (see LayoutView and PingPane).
  */
 export default {
 	name: 'App',
-	components: { LayoutView, LogViewer, SettingsDialog },
+	components: { LayoutView, OverviewPage, PingPane, LogViewer, SettingsDialog },
 	setup()
 	{
 		return { store: usePingStore(), layout: useLayoutStore() };
@@ -84,6 +111,9 @@ export default {
 			showSettings: false,
 			showHelp: false,
 			logSeen: 0,
+			route: parseRoute(),
+			/** The pane of the one-graph page (not part of the layout of panes). */
+			singlePane: { id: 'single', guid: null, file: null },
 		};
 	},
 	computed: {
@@ -95,9 +125,22 @@ export default {
 		},
 	},
 	watch: {
+		route: {
+			immediate: true,
+			handler(r)
+			{
+				if (r.view === 'config' && r.guid !== this.singlePane.guid)
+				{
+					this.singlePane.guid = r.guid;
+					this.singlePane.file = null;
+				}
+			},
+		},
 		'store.configurations'(list)
 		{
 			const known = new Set(list.map(c => c.guid));
+			// The configuration on the one-graph page was deleted: back to the overview.
+			if (this.route.view === 'config' && !known.has(this.route.guid)) this.openOverview();
 			for (const p of this.layout.panes())
 				if (p.guid && !known.has(p.guid)) this.layout.setPane(p.id, { guid: null });
 			// A browser with no saved layout starts with the configuration the server suggests (the last one started).
@@ -119,15 +162,24 @@ export default {
 		this.store.connect();
 		window.addEventListener('beforeunload', this.onUnload);
 		window.addEventListener('keydown', this.onGlobalKey);
+		window.addEventListener('hashchange', this.onHashChange);
 	},
 	beforeUnmount()
 	{
 		window.removeEventListener('beforeunload', this.onUnload);
 		window.removeEventListener('keydown', this.onGlobalKey);
+		window.removeEventListener('hashchange', this.onHashChange);
 		this.store.disconnect();
 	},
 	methods: {
 		onUnload() { this.store.disconnect(); },
+		onHashChange() { this.route = parseRoute(); },
+		openConfig(guid)
+		{
+			if (guid) location.hash = '#/config/' + encodeURIComponent(guid);
+			else this.openOverview();
+		},
+		openOverview() { location.hash = '#/'; },
 		/** The pane that keys go to: the last one clicked, or the first. */
 		activePane()
 		{
@@ -138,7 +190,7 @@ export default {
 		{
 			// Route graph navigation keys to the active pane's graph even when it does not have focus (unless typing in a field or a dialog is open).
 			if (this.showSettings) return;
-			const pane = this.activePane();
+			const pane = this.route.view === 'overview' ? null : this.activePane();
 			if (pane && pane.dialogOpen()) return;
 			if (e.key === 'Escape' && this.showHelp) { this.showHelp = false; return; }
 			const t = e.target;
@@ -189,6 +241,17 @@ export default {
 	min-height: 26px;
 }
 .app-name { flex-shrink: 0; font-weight: 600; color: #b8bcd8; letter-spacing: 0.02em; }
+.nav { display: flex; gap: 2px; flex-shrink: 0; }
+.nav a {
+	color: #9a9eb4;
+	text-decoration: none;
+	padding: 1px 8px;
+	border-radius: 3px;
+	line-height: 18px;
+}
+.nav a:hover { background: #22222e; color: #dcdce8; }
+.nav a.on { background: #26304a; color: #e6ecff; }
+.single { flex: 1; min-height: 0; display: flex; }
 .running { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #8fe38f; }
 .running.none { color: #7c7c8c; }
 .header .spacer { flex: 1; }

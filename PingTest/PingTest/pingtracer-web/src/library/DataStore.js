@@ -531,9 +531,9 @@ class DataStore
 	 * The chunks named by a viewer's latest call for a session (the view plus one chunk on each side) are the ones it
 	 * wants.  Queries still waiting to be sent for chunks that no viewer wants any more are dropped, so after a quick
 	 * series of zoom steps or a jump the server works only on what is on screen now.  (Several graphs can show the same
-	 * session; `viewer` tells them apart.)
+	 * session; `viewer` tells them apart.)  A viewer that never pans (a waterfall) passes `prefetch` false.
 	 */
-	ensure(sessionId, msPerCol, c0, c1, serverNow, viewer = null)
+	ensure(sessionId, msPerCol, c0, c1, serverNow, viewer = null, prefetch = true)
 	{
 		const s = this.sessions.get(sessionId);
 		if (!s) return true;
@@ -545,9 +545,10 @@ class DataStore
 		let allLoaded = true;
 		const urgent = [];
 		let run = null; // consecutive visible chunks to load: one query, so they appear together
-		const prefetch = [];
+		const prefetches = [];
 		// Prefetch one chunk on each side so panning does not immediately hit unloaded data.
-		for (let ci = first - 1; ci <= last + 1; ci++)
+		const side = prefetch ? 1 : 0;
+		for (let ci = first - side; ci <= last + side; ci++)
 		{
 			let chunk = z.chunks.get(ci);
 			if (!chunk)
@@ -584,13 +585,13 @@ class DataStore
 			else
 			{
 				run = null;
-				if (queue) prefetch.push([chunk]);
+				if (queue) prefetches.push([chunk]);
 			}
 			if (visible && chunk.state !== LOADED) allLoaded = false;
 		}
 		if (urgent.length > 0) this.queryQueue.unshift(...urgent.map(chunks => ({ s, z, chunks })));
-		for (const chunks of prefetch) this.queryQueue.push({ s, z, chunks });
-		if (urgent.length > 0 || prefetch.length > 0) this._pumpQueries();
+		for (const chunks of prefetches) this.queryQueue.push({ s, z, chunks });
+		if (urgent.length > 0 || prefetches.length > 0) this._pumpQueries();
 		this._evict(z);
 		return allLoaded;
 	}
