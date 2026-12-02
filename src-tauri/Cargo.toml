@@ -42,11 +42,13 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [profile.release]
-# Small and fast: whole-program optimization, size-oriented code, no unwinding tables, symbols stripped.
-# Measured 2026-12-02 (rebuild after a code change / exe size): codegen-units = 1 took 69 s for 4,691,456 bytes;
-# 16 (Cargo's default, compiled in parallel) takes 42 s for 4,752,384.  lto = "thin" took 15 s but made 5,115,392.
-codegen-units = 16
+# Fast and fairly small: whole-program optimization in one unit, speed-oriented code, no unwinding tables, symbols
+# stripped.  Measured 2026-12-02 against "s" (4.69 MB): this is 5.85 MB and uses about 22% less CPU opening .ptrc files
+# and 7% less drawing graphs from them.  "z" saves another 0.55 MB but is 22% / 59% slower than "s"; opt-level 3,
+# codegen-units = 16, thin LTO and per-crate opt-levels were bigger and no faster.  Steady pinging and memory use
+# were the same for every setting.  A full release build takes about 2 minutes.
+codegen-units = 1
 lto = true
-opt-level = "s"
+opt-level = 2
 panic = "abort"
 strip = true
