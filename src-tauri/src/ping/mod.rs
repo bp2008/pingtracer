@@ -1,6 +1,9 @@
 //! Sending pings.  [`Pinger`] is implemented by the operating system's ICMP (Windows: IcmpSendEcho2, which reports accurate
-//! round trip times for "TTL expired" replies) and by a simulated network for demonstrations and testing.
+//! round trip times for "TTL expired" replies; Linux: unprivileged ping sockets) and by a simulated network for
+//! demonstrations and testing.
 
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod simulated;
 #[cfg(windows)]
 pub mod windows;
@@ -53,18 +56,22 @@ pub fn system_pinger(payload_size: std::sync::Arc<dyn Fn() -> usize + Send + Syn
 	{
 		std::sync::Arc::new(windows::IcmpPinger::new(payload_size))
 	}
-	#[cfg(not(windows))]
+	#[cfg(target_os = "linux")]
+	{
+		std::sync::Arc::new(linux::IcmpPinger::new(payload_size))
+	}
+	#[cfg(not(any(windows, target_os = "linux")))]
 	{
 		let _ = payload_size;
 		std::sync::Arc::new(Unsupported)
 	}
 }
 
-/// Placeholder until Linux and macOS have their ICMP implementation (unprivileged datagram ICMP sockets).
-#[cfg(not(windows))]
+/// Placeholder until macOS and other systems have an ICMP implementation: every ping is lost.
+#[cfg(not(any(windows, target_os = "linux")))]
 struct Unsupported;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl Pinger for Unsupported {
 	fn ping(&self, _target: IpAddr, _ttl: u8, timeout_ms: u32) -> BoxFuture<PingOutcome> {
 		Box::pin(async move {

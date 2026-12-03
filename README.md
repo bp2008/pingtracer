@@ -14,7 +14,14 @@ The `tauri` branch is a port of PingTracer 3 (the `master` branch, C# on .NET 10
 
 It shares its data folder format with the .NET build (`settings.cfg`, `hosts.cfg`, `.ptrc` graph data, `Logs/`, and the lock files), so either build can open the other's data, though not both at once.
 
-Not ported yet: the embedded web server (viewing PingTracer from a browser or another computer), the Windows service, and pinging on Linux and macOS (pings there are reported as lost until it is written).
+Not ported yet: the embedded web server (viewing PingTracer from a browser or another computer), the Windows service, and pinging on macOS (pings there are reported as lost until it is written).
+
+### Pinging on Linux
+
+PingTracer needs no root.  It sends pings with the unprivileged "ping sockets" Linux offers to the groups in the kernel setting `net.ipv4.ping_group_range`, which most distributions open to everyone.  Ubuntu 24.04 and the distributions based on it (such as Linux Mint 22) leave it closed, and then PingTracer uses raw ICMP sockets instead, which need the `CAP_NET_RAW` capability.  If neither works, every ping is reported as lost and the log says why.  Either fix works:
+
+- Give PingTracer the capability, as `ping` itself has it (again after replacing the file): `sudo setcap cap_net_raw=ep ./PingTracer`
+- Or allow ping sockets for every user: `sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"`, and to keep it after a restart, put `net.ipv4.ping_group_range = 0 2147483647` in a file in `/etc/sysctl.d/`.
 
 ## Building
 
