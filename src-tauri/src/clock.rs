@@ -145,47 +145,72 @@ pub mod local {
 		}
 	}
 
-	#[cfg(not(windows))]
+	#[cfg(unix)]
 	mod imp {
-		//! Without the operating system's time zone database this falls back to UTC.  (Linux and macOS support will use
-		//! libc's localtime_r/mktime.)
+		//! The C library's localtime_r and mktime, which follow the system time zone (/etc/localtime, or the TZ
+		//! environment variable) with its daylight saving rules for each date.
 		use super::LocalTime;
 
 		pub fn from_unix_ms(unix_ms: i64) -> LocalTime {
-			let secs = unix_ms.div_euclid(1000);
-			let days = secs.div_euclid(86400);
-			let rem = secs.rem_euclid(86400) as u32;
-			let (y, m, d) = civil_from_days(days);
-			LocalTime { year: y, month: m, day: d, hour: rem / 3600, minute: rem / 60 % 60, second: rem % 60 }
+			let t = unix_ms.div_euclid(1000) as libc::time_t;
+			// SAFETY: localtime_r writes one tm (plain data, valid when zeroed) and returns null on failure.
+			unsafe {
+				let mut tm: libc::tm = std::mem::zeroed();
+				if libc::localtime_r(&t, &mut tm).is_null() {
+					libc::gmtime_r(&t, &mut tm);
+				}
+				LocalTime {
+					year: tm.tm_year + 1900,
+					month: (tm.tm_mon + 1) as u32,
+					day: tm.tm_mday as u32,
+					hour: tm.tm_hour as u32,
+					minute: tm.tm_min as u32,
+					second: tm.tm_sec as u32,
+				}
+			}
 		}
 
 		pub fn to_unix_ms(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {
-			let days = days_from_civil(year, month, day);
-			(days * 86400 + (hour * 3600 + minute * 60 + second) as i64) * 1000
+			// SAFETY: mktime reads and normalizes one tm (plain data, valid when zeroed).
+			unsafe {
+				let mut tm: libc::tm = std::mem::zeroed();
+				tm.tm_year = year - 1900;
+				tm.tm_mon = month as i32 - 1;
+				tm.tm_mday = day as i32;
+				tm.tm_hour = hour as i32;
+				tm.tm_min = minute as i32;
+				tm.tm_sec = second as i32;
+				tm.tm_isdst = -1; // let the time zone rules say whether daylight saving time applies
+				libc::mktime(&mut tm) as i64 * 1000
+			}
 		}
+	}
+}
 
-		// Howard Hinnant's algorithms for the proleptic Gregorian calendar.
-		fn civil_from_days(z: i64) -> (i32, u32, u32) {
-			let z = z + 719_468;
-			let era = z.div_euclid(146_097);
-			let doe = z.rem_euclid(146_097);
-			let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-			let y = yoe + era * 400;
-			let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-			let mp = (5 * doy + 2) / 153;
-			let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-			let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-			((if m <= 2 { y + 1 } else { y }) as i32, m, d)
-		}
+#[cfg(all(test, unix))]
+mod tests {
+	use super::local::*;
 
-		fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
-			let y = if m <= 2 { y as i64 - 1 } else { y as i64 };
-			let era = y.div_euclid(400);
-			let yoe = y.rem_euclid(400);
-			let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
-			let doy = (153 * mp + 2) / 5 + d as i64 - 1;
-			let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-			era * 146_097 + doe - 719_468
+	/// Local times and day boundaries in a zone with daylight saving time, including the 23- and 25-hour days.
+	#[test]
+	fn denver_time_zone() {
+		// SAFETY: this test is the only one that uses the time zone; tzset makes the C library read TZ again.
+		unsafe {
+			std::env::set_var("TZ", "America/Denver");
 		}
+		unsafe extern "C" {
+			fn tzset();
+		}
+		unsafe { tzset() };
+		let t = from_unix_ms(1_782_907_200_000); // 2026-07-01 12:00 UTC
+		assert_eq!((t.year, t.month, t.day, t.hour, t.minute), (2026, 7, 1, 6, 0)); // MDT, UTC-6
+		let t = from_unix_ms(1_796_126_400_000); // 2026-12-01 12:00 UTC
+		assert_eq!((t.year, t.month, t.day, t.hour), (2026, 12, 1, 5)); // MST, UTC-7
+		// 2026-03-08 (daylight saving time starts): midnight is 07:00 UTC, and the next midnight 23 hours later.
+		assert_eq!(day_start_unix_ms(1_772_996_400_000), 1_772_953_200_000);
+		assert_eq!(next_midnight_unix_ms(1_772_996_400_000), 1_773_036_000_000);
+		// 2026-11-01 (it ends): a 25-hour day.
+		assert_eq!(next_midnight_unix_ms(1_793_512_800_000) - 1_793_512_800_000, 25 * 3_600_000);
+		assert_eq!(next_midnight_unix_ms(1_793_512_800_000), 1_793_602_800_000);
 	}
 }

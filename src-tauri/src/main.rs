@@ -167,6 +167,8 @@ fn main() {
 			}
 			b.build()?;
 			setup_hub.start();
+			#[cfg(unix)]
+			exit_on_signals(app.handle().clone());
 			Ok(())
 		})
 		.build(tauri::generate_context!())
@@ -191,6 +193,36 @@ fn main() {
 			logger::info(format!("Monitoring stopped and all data saved in {} ms.", started.elapsed().as_millis()));
 		}
 		_ => {}
+	});
+}
+
+/// Exits gracefully, saving all data as when the window is closed, when the process is asked to stop: SIGTERM (`kill`,
+/// systemd stopping a service, a shutdown), SIGINT (Ctrl+C in a terminal) or SIGHUP (its terminal closed).  A second
+/// signal while that is under way ends the process at once.
+#[cfg(unix)]
+fn exit_on_signals(app: tauri::AppHandle) {
+	use tokio::signal::unix::{SignalKind, signal};
+	tauri::async_runtime::spawn(async move {
+		let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt()), signal(SignalKind::hangup())) else {
+			logger::info("Could not listen for stop signals; SIGTERM will end PingTracer without saving.");
+			return;
+		};
+		let mut stopping = false;
+		loop {
+			// Whichever signal comes first.
+			let name = tokio::select! {
+				_ = term.recv() => "SIGTERM",
+				_ = int.recv() => "SIGINT",
+				_ = hup.recv() => "SIGHUP",
+			};
+			if stopping {
+				logger::info(format!("Received {name} again: exiting without waiting."));
+				std::process::exit(1);
+			}
+			stopping = true;
+			logger::info(format!("Received {name}: stopping."));
+			app.exit(0);
+		}
 	});
 }
 

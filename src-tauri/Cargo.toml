@@ -27,12 +27,12 @@ quick-xml = "0.42"
 # Reverse DNS (getnameinfo) on every platform.
 dns-lookup = "4"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# ICMP ping sockets (socket options and error queues that the standard library does not cover).  Already compiled in
-# for Tauri and tokio.
+[target.'cfg(unix)'.dependencies]
+# ICMP sockets (socket options and error queues that the standard library does not cover) and local time.  Already
+# compiled in for Tauri and tokio.
 libc = "0.2"
-# AsyncFd: waits for ping sockets on tokio's event loop.
-tokio = { version = "1", features = ["net"] }
+# net: AsyncFd, which waits for ping sockets on tokio's event loop.  signal: stopping gracefully on SIGTERM and SIGINT.
+tokio = { version = "1", features = ["net", "signal"] }
 
 [target.'cfg(windows)'.dependencies]
 # Declarations only (no code): ICMP (IcmpSendEcho2), thread pool waits, DNS queries, file locking.
