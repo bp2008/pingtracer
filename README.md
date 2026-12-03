@@ -22,7 +22,9 @@ Windows x64: run `build_win_release.cmd`.  It needs [Rust](https://rustup.rs) (w
 
 For testing, `build_win_debug.cmd` makes an unoptimized build in `Releases\windows-x64-debug\PingTracer.exe`.  It rebuilds in seconds instead of most of a minute, and it opens a console window that shows the log.
 
-Each platform needs its own executable, built on that platform.  Only Windows has build scripts so far.
+Linux: run `build_linux_release.sh`.  It needs Rust, Node.js and Tauri's build packages (the script lists the Debian and Ubuntu ones), and produces `Releases/linux-x86_64/PingTracer`.  That needs WebKitGTK 4.1 and glibc 2.34 or newer to run, as on Ubuntu 22.04, Debian 12 and later; build releases on Ubuntu 22.04 so they run on as many distributions as possible.
+
+Each platform needs its own executable, built on that platform.  macOS has no build script yet.
 
 ### Working on the user interface
 
@@ -42,6 +44,7 @@ Run `npm run dev` in `ui/` (the Vite development server, which reloads as you ed
 | `docs/` | Design notes from PingTracer 3's development |
 | `build_win_release.cmd` | Builds the Windows x64 executable |
 | `build_win_debug.cmd` | Builds an unoptimized Windows executable for testing |
+| `build_linux_release.sh` | Builds the Linux executable, on Linux |
 
 In `src-tauri/src/`:
 

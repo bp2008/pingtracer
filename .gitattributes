@@ -1,2 +1,5 @@
 # Windows batch files need CRLF line endings (labels and goto misbehave with LF).
 *.cmd text eol=crlf
+
+# Shell scripts run on Linux and macOS, where a CR at the end of a line breaks them.
+*.sh text eol=lf

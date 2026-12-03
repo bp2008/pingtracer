@@ -11,3 +11,4 @@
 - `ui/`: the Vue user interface, embedded in the executable.
 - `build_win_release.cmd`: builds `Releases\windows-x64\PingTracer.exe`.
 - `build_win_debug.cmd`: builds an unoptimized `Releases\windows-x64-debug\PingTracer.exe` in seconds, for testing.
+- `build_linux_release.sh`: builds `Releases/linux-x86_64/PingTracer` on a Linux machine.
