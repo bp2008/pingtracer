@@ -9,6 +9,7 @@ use crate::configs::{PingConfiguration, is_valid_ping_interval_ms, MAX_PING_INTE
 use crate::dns;
 use crate::logger;
 use crate::ping::{self, Pinger, simulated};
+use crate::process_net;
 use crate::route_monitor::{RouteMonitor, RouteMonitorOptions};
 use crate::settings::SharedSettings;
 use crate::storage::config_data::{ConfigDataSet, RunLock};
@@ -16,6 +17,8 @@ use crate::storage::data_file::Compression;
 use crate::storage::records::RouteEventKind;
 use crate::storage::session::{MonitoringSession, SessionEvent, SessionListener, SessionMode, SessionState, normalize_host_key};
 use crate::storage::writer::PingDataWriter;
+use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -30,9 +33,23 @@ const RESOLVE_RETRY_SECONDS: u64 = 30;
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 /// The interval a session is created with while the configuration is paused.
 const PAUSED_SESSION_INTERVAL_MS: i32 = 1000;
+/// How often a process configuration looks for the process and the hosts it communicates with.
+const PROCESS_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// A remote host counts as in use while the process has a TCP connection to it, or has exchanged data with it this
+/// recently.
+const PROCESS_ACTIVE_WITHIN_MS: u64 = 20_000;
+/// A host is pinged this long after the process last used it (so trouble around a disconnection is recorded).
+const PROCESS_LINGER: Duration = Duration::from_secs(60);
+/// The most hosts of one process pinged at once (the busiest are chosen).
+const MAX_PROCESS_TARGETS: usize = 20;
+/// The most remote hosts listed in the user interface.
+const MAX_LISTED_FLOWS: usize = 50;
 
-/// Host entries of a configuration, split and trimmed.
+/// Host entries of a configuration, split and trimmed.  None for a configuration that monitors a process.
 pub fn host_list(config: &PingConfiguration) -> Vec<String> {
+	if config.is_process() {
+		return Vec::new();
+	}
 	config
 		.hosts
 		.iter()
@@ -41,6 +58,11 @@ pub fn host_list(config: &PingConfiguration) -> Vec<String> {
 		.filter(|h| !h.is_empty())
 		.map(str::to_string)
 		.collect()
+}
+
+/// The mode of every session of a configuration that monitors a process (whose hosts are not known in advance).
+pub fn process_session_mode(config: &PingConfiguration) -> Option<SessionMode> {
+	config.is_process().then_some(if config.do_trace_route { SessionMode::TraceRoute } else { SessionMode::Direct })
 }
 
 /// The (host key, mode) pairs a run of the configuration creates sessions for, in display order.
@@ -66,6 +88,27 @@ pub struct PingSessionEvents {
 	pub status_changed: Box<dyn Fn(&str) + Send + Sync>,
 	/// The run has fully stopped (monitors stopped, files closed).
 	pub stopped: Box<dyn Fn() + Send + Sync>,
+	/// A configuration that monitors a process: the process and the remote hosts it uses (see `PingSession::flows_json`).
+	pub process_flows: Box<dyn Fn(Value) + Send + Sync>,
+}
+
+/// A remote host of the monitored process.
+struct TrackedHost {
+	/// When the process last used it.
+	last_active: Instant,
+	monitored: bool,
+}
+
+/// What a configuration that monitors a process keeps track of.
+#[derive(Default)]
+struct ProcessWatch {
+	hosts: HashMap<IpAddr, TrackedHost>,
+	/// Reverse DNS names: None while being looked up, Some("") if there is none.
+	names: HashMap<IpAddr, Option<String>>,
+	/// Whether the process was running at the last look (None before the first).
+	process_running: Option<bool>,
+	tracing_note: Option<String>,
+	lease: Option<process_net::Lease>,
 }
 
 /// Counters and logging shared with the session listeners.
@@ -106,6 +149,8 @@ pub struct PingSession {
 	writer_lock: Mutex<()>,
 	retry_lock: Mutex<()>,
 	reresolve_lock: Mutex<()>,
+	/// For a configuration that monitors a process.  Taken before `state`.
+	process: Mutex<ProcessWatch>,
 	stop_requested: AtomicBool,
 	/// Becomes true when start has finished (successfully or not).  `watch` is a value that tasks can wait to change.
 	start_done: watch::Sender<bool>,
@@ -116,7 +161,8 @@ pub struct PingSession {
 impl PingSession {
 	pub fn new(config: PingConfiguration, settings: SharedSettings, data: Arc<ConfigDataSet>, run_lock: RunLock, events: PingSessionEvents) -> Arc<PingSession> {
 		let hosts = host_list(&config);
-		let trace_route = config.do_trace_route && hosts.len() == 1;
+		// Each host of a process is traced on its own, so its route can be traced however many there are.
+		let trace_route = config.do_trace_route && (hosts.len() == 1 || config.is_process());
 		let shared = Arc::new(RunShared {
 			sent: AtomicI64::new(0),
 			lost: AtomicI64::new(0),
@@ -135,6 +181,7 @@ impl PingSession {
 			writer_lock: Mutex::new(()),
 			retry_lock: Mutex::new(()),
 			reresolve_lock: Mutex::new(()),
+			process: Mutex::new(ProcessWatch::default()),
 			stop_requested: AtomicBool::new(false),
 			start_done: watch::channel(false).0,
 			shared,
@@ -202,6 +249,9 @@ impl PingSession {
 
 	fn start_internal(self: &Arc<Self>) -> bool {
 		self.status("Starting...");
+		if self.config.is_process() {
+			return self.start_process_watch();
+		}
 		let hosts = host_list(&self.config);
 		if hosts.is_empty() {
 			self.log("Unable to start: the configuration has no hosts.");
@@ -438,6 +488,226 @@ impl PingSession {
 		true
 	}
 
+	// ----- Monitoring the remote hosts of a process -----
+
+	fn start_process_watch(self: &Arc<Self>) -> bool {
+		let name = self.config.process_name.trim().to_string();
+		if !process_net::supported() {
+			self.log("Unable to start: monitoring a process is only available on Windows.");
+			self.fail_start();
+			return false;
+		}
+		let now = clock::now_unix_ms();
+		self.data.begin_run(now);
+		self.prune_saved_data(now);
+		let lease = process_net::acquire();
+		let note = process_net::tracing_status().err();
+		{
+			let mut p = self.process.lock().unwrap();
+			p.lease = Some(lease);
+			p.tracing_note = note.clone();
+		}
+		self.log(format!(
+			"Monitoring the hosts {name} communicates with ({}).",
+			if self.trace_route { "tracing the route to each" } else { "pinging each directly" }
+		));
+		if let Some(note) = note {
+			self.log(note);
+		}
+		self.poll_process();
+		let timers = vec![
+			self.spawn_timer(PROCESS_POLL_INTERVAL, |run| {
+				run.poll_process();
+				true
+			}),
+			self.spawn_timer(PRUNE_INTERVAL, |run| {
+				run.prune_saved_data(clock::now_unix_ms());
+				true
+			}),
+		];
+		let interval = {
+			let mut st = self.state.lock().unwrap();
+			st.timers.extend(timers);
+			if !self.stop_requested.load(Ordering::Relaxed) {
+				st.running_status_shown = true;
+			}
+			st.interval_ms
+		};
+		if !self.stop_requested.load(Ordering::Relaxed) {
+			self.status(self.running_status(interval));
+		}
+		true
+	}
+
+	/// Finds the process and the remote hosts it uses now, starts pinging hosts it has begun to use, stops pinging those
+	/// it has not used for a while, and reports all of it to the user interface.  Blocks briefly; runs on a blocking thread.
+	fn poll_process(self: &Arc<Self>) {
+		if self.stop_requested.load(Ordering::Relaxed) {
+			return;
+		}
+		let Ok(mut p) = self.process.try_lock() else { return };
+		let name = self.config.process_name.trim().to_string();
+		let pids = process_net::processes_named(&name);
+		let running = !pids.is_empty();
+		if p.process_running != Some(running) {
+			match (p.process_running, running) {
+				(_, true) => self.log(format!("{name} is running{}.", if pids.len() > 1 { format!(" ({} instances)", pids.len()) } else { String::new() })),
+				(None, false) => self.log(format!("Waiting for {name} to start.")),
+				(Some(_), false) => self.log(format!("{name} is no longer running.")),
+			}
+			p.process_running = Some(running);
+		}
+		let note = process_net::tracing_status().err();
+		if note.is_none() && p.tracing_note.is_some() {
+			self.log("Network activity tracing is available now: UDP traffic and traffic rates are found from now on.");
+		}
+		p.tracing_note = note;
+
+		let flows: Vec<process_net::Flow> = process_net::flows_for(&pids).into_iter().filter(|f| process_net::is_monitorable(f.remote)).collect();
+		let now = Instant::now();
+		let is_active = |f: &process_net::Flow| f.tcp_connections > 0 || f.idle_ms.is_some_and(|i| i < PROCESS_ACTIVE_WITHIN_MS);
+		for f in flows.iter().filter(|f| is_active(f)) {
+			p.hosts.entry(f.remote).or_insert(TrackedHost { last_active: now, monitored: false }).last_active = now;
+		}
+		// Start pinging hosts in use (busiest first, as `flows` is sorted) while there is room.
+		let mut monitored = p.hosts.values().filter(|h| h.monitored).count();
+		let mut to_start = Vec::new();
+		for f in flows.iter().filter(|f| is_active(f)) {
+			if monitored >= MAX_PROCESS_TARGETS {
+				break;
+			}
+			if let Some(h) = p.hosts.get_mut(&f.remote).filter(|h| !h.monitored) {
+				h.monitored = true;
+				monitored += 1;
+				to_start.push(f.remote);
+			}
+		}
+		let to_stop: Vec<IpAddr> = p.hosts.iter().filter(|(_, h)| h.monitored && now.duration_since(h.last_active) >= PROCESS_LINGER).map(|(ip, _)| *ip).collect();
+		for ip in &to_stop {
+			p.hosts.remove(ip);
+		}
+		p.hosts.retain(|_, h| h.monitored || now.duration_since(h.last_active) < PROCESS_LINGER);
+
+		// Reverse DNS for the hosts listed.
+		let listed: Vec<&process_net::Flow> = flows.iter().take(MAX_LISTED_FLOWS).collect();
+		if self.config.reverse_dns_lookup {
+			for f in &listed {
+				if !p.names.contains_key(&f.remote) {
+					p.names.insert(f.remote, None);
+					self.spawn_reverse_lookup(f.remote);
+				}
+			}
+		}
+		drop(p);
+
+		for ip in to_start {
+			if self.stop_requested.load(Ordering::Relaxed) {
+				return;
+			}
+			self.try_start_host(&ip.to_string(), true);
+			self.apply_host_name(ip);
+		}
+		for ip in to_stop {
+			self.stop_host(ip);
+		}
+		let json = self.flows_json(running, pids.len(), &listed, flows.len());
+		(self.events.process_flows)(json);
+	}
+
+	/// The process and its remote hosts, for the user interface: { running, instances, tracing, note, total, flows: [...] }.
+	fn flows_json(&self, running: bool, instances: usize, listed: &[&process_net::Flow], total: usize) -> Value {
+		let p = self.process.lock().unwrap();
+		let mode = if self.trace_route { SessionMode::TraceRoute } else { SessionMode::Direct };
+		let items: Vec<Value> = listed
+			.iter()
+			.map(|f| {
+				let monitored = p.hosts.get(&f.remote).is_some_and(|h| h.monitored);
+				let session = self.data.find(&normalize_host_key(&f.remote.to_string()), mode);
+				json!({
+					"ip": f.remote.to_string(),
+					"host": p.names.get(&f.remote).cloned().flatten().unwrap_or_default(),
+					"tcp": f.tcp,
+					"udp": f.udp,
+					"ports": f.ports,
+					"tcpConnections": f.tcp_connections,
+					"sentBps": f.sent_bps.round(),
+					"recvBps": f.recv_bps.round(),
+					"idleMs": f.idle_ms,
+					"monitored": monitored,
+					"sessionId": if monitored { session.map(|s| s.id) } else { None },
+				})
+			})
+			.collect();
+		json!({
+			"active": true,
+			"processName": self.config.process_name.trim(),
+			"running": running,
+			"instances": instances,
+			"tracing": p.tracing_note.is_none(),
+			"note": p.tracing_note,
+			"total": total,
+			"monitoredCount": p.hosts.values().filter(|h| h.monitored).count(),
+			"flows": items,
+		})
+	}
+
+	fn spawn_reverse_lookup(self: &Arc<Self>, ip: IpAddr) {
+		let weak = Arc::downgrade(self);
+		tauri::async_runtime::spawn_blocking(move || {
+			let name = dns_lookup::lookup_addr(&ip).ok().filter(|n| *n != ip.to_string()).unwrap_or_default();
+			let Some(run) = weak.upgrade() else { return };
+			run.process.lock().unwrap().names.insert(ip, Some(name));
+			run.apply_host_name(ip);
+		});
+	}
+
+	/// Names a host's session "name [address]" once its reverse DNS name is known.
+	fn apply_host_name(&self, ip: IpAddr) {
+		let name = match self.process.lock().unwrap().names.get(&ip) {
+			Some(Some(n)) if !n.is_empty() => n.clone(),
+			_ => return,
+		};
+		let mode = if self.trace_route { SessionMode::TraceRoute } else { SessionMode::Direct };
+		let Some(session) = self.data.find(&normalize_host_key(&ip.to_string()), mode) else { return };
+		let display = format!("{name} [{ip}]");
+		if session.lock().display_name != display {
+			session.update_target(ip, &display, None);
+		}
+	}
+
+	/// Stops pinging one host of the process (its graph stays, and continues if the process uses the host again).
+	fn stop_host(self: &Arc<Self>, ip: IpAddr) {
+		let key = normalize_host_key(&ip.to_string());
+		let removed = {
+			let _w = self.writer_lock.lock().unwrap();
+			let mut st = self.state.lock().unwrap();
+			if self.stop_requested.load(Ordering::Relaxed) {
+				return;
+			}
+			let Some(i) = st.host_sessions.iter().position(|(_, s)| s.host_key == key) else { return };
+			let (_, session) = st.host_sessions.remove(i);
+			st.sessions.retain(|s| !Arc::ptr_eq(s, &session));
+			let monitor = st.monitors.iter().position(|m| Arc::ptr_eq(&m.session, &session)).map(|i| st.monitors.remove(i));
+			let writer = st.writers.iter().position(|(id, _)| *id == session.id).map(|i| st.writers.remove(i).1);
+			(session, monitor, writer)
+		};
+		let (session, monitor, writer) = removed;
+		if let Some(m) = monitor {
+			tauri::async_runtime::block_on(m.stop());
+		}
+		self.flush_loss_summary(&session);
+		self.unwire_session_events(&session);
+		if let Some(w) = writer {
+			w.dispose();
+		}
+		let name = session.lock().display_name.clone();
+		self.log(format!(
+			"Stopped pinging {name}: {} has not used it for {} seconds.",
+			self.config.process_name.trim(),
+			PROCESS_LINGER.as_secs()
+		));
+	}
+
 	fn fail_start(&self) {
 		self.data.cancel_run();
 		self.release_run_lock();
@@ -485,6 +755,14 @@ impl PingSession {
 			self.unwire_session_events(s);
 		}
 		self.release_run_lock();
+		if self.config.is_process() {
+			let mut p = self.process.lock().unwrap();
+			p.lease = None;
+			p.hosts.clear();
+			p.process_running = None;
+			drop(p);
+			(self.events.process_flows)(json!({ "running": false, "active": false, "flows": [] }));
+		}
 		self.state.lock().unwrap().is_running = false;
 		self.status("Idle");
 		self.log("Stopped.");
@@ -635,6 +913,18 @@ impl PingSession {
 		};
 		if let Some((s, id, _)) = removed {
 			s.remove_listener(id);
+		}
+	}
+
+	/// Logs one session's loss summary that is still being collected.
+	fn flush_loss_summary(&self, session: &Arc<MonitoringSession>) {
+		let tracker = self.state.lock().unwrap().listeners.iter().find(|(s, _, _)| Arc::ptr_eq(s, session)).map(|(_, _, t)| Arc::clone(t));
+		if let Some(t) = tracker {
+			let summary = t.lock().unwrap().flush(&|ms| format_time(session, ms));
+			if let Some(summary) = summary {
+				let name = session.lock().display_name.clone();
+				self.log(format!("{name}: {summary}"));
+			}
 		}
 	}
 

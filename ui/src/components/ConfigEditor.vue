@@ -13,7 +13,35 @@
 					<input v-model="form.displayName" type="text" class="form-input" placeholder="e.g. Google DNS" />
 				</div>
 
-				<div class="form-group">
+				<div v-if="processSupported" class="form-group">
+					<label>Monitor</label>
+					<div class="segmented" role="radiogroup" aria-label="What to monitor">
+						<button type="button" role="radio" :aria-checked="!processMode" :class="{ on: !processMode }" @click="setProcessMode(false)">Hosts</button>
+						<button type="button" role="radio" :aria-checked="processMode" :class="{ on: processMode }" @click="setProcessMode(true)">A program's connections</button>
+					</div>
+				</div>
+
+				<div v-if="processMode" class="form-group">
+					<label for="cfg-process">Program <span class="hint">(its executable file name. While it runs, PingTracer finds the hosts it communicates with and monitors each of them, updating the list as connections come and go.)</span></label>
+					<input id="cfg-process" ref="processName" v-model="form.processName" type="text" class="form-input" placeholder="e.g. Game.exe"
+						autocomplete="off" spellcheck="false" />
+					<div class="proc-picker">
+						<div class="proc-head"><span>Programs using the network now</span><span class="proc-num">Hosts</span><span class="proc-num">Traffic</span></div>
+						<div class="proc-rows">
+							<button v-for="p in processRows" :key="p.name" type="button" class="proc-row" :class="{ on: p.name.toLowerCase() === chosenProcess }"
+								@click="chooseProcess(p.name)" :title="processTitle(p)">
+								<span class="proc-name">{{ p.name }}<span v-if="p.instances > 1" class="proc-inst"> ×{{ p.instances }}</span></span>
+								<span class="proc-num">{{ p.remotes }}</span>
+								<span class="proc-num">{{ p.sentBps + p.recvBps > 0 ? formatRate(p.sentBps + p.recvBps) : '' }}</span>
+							</button>
+							<div v-if="!store.processes" class="proc-empty">Looking for programs…</div>
+							<div v-else-if="processRows.length === 0" class="proc-empty">{{ form.processName ? 'No program by that name is using the network now. It can still be monitored once it starts.' : 'No programs are using the network.' }}</div>
+						</div>
+						<div v-if="store.processes && store.processes.note" class="proc-note">{{ store.processes.note }}</div>
+					</div>
+				</div>
+
+				<div v-else class="form-group">
 					<label>Hosts <span class="hint">(separated by commas, spaces or new lines; one host traces the route, several hosts are pinged directly. Enter <code>sim:demo</code> for a simulated network.)</span></label>
 					<textarea v-model="hostsText" class="form-input form-textarea" rows="3"
 						placeholder="8.8.8.8, google.com" ref="hosts"></textarea>
@@ -47,9 +75,10 @@
 				</div>
 
 				<div class="form-row">
-					<label class="checkbox-label"><input type="checkbox" v-model="form.doTraceRoute" /> Trace Route</label>
+					<label class="checkbox-label" :title="processMode ? 'Checked: trace the full route to each host the program uses. Unchecked: ping only the hosts themselves.' : ''">
+						<input type="checkbox" v-model="form.doTraceRoute" /> {{ processMode ? 'Trace the route to each host' : 'Trace Route' }}</label>
 					<label class="checkbox-label"><input type="checkbox" v-model="form.reverseDnsLookup" /> Reverse DNS</label>
-					<label class="checkbox-label"><input type="checkbox" v-model="form.preferIPv4" /> Prefer IPv4</label>
+					<label v-if="!processMode" class="checkbox-label"><input type="checkbox" v-model="form.preferIPv4" /> Prefer IPv4</label>
 					<label class="checkbox-label" title="Hops that never answer are normally drawn as thin rows. Check this to draw them at full size."><input type="checkbox" v-model="form.monitorUnresponsiveHops" /> Full-size rows for silent hops</label>
 				</div>
 
@@ -121,11 +150,18 @@
 
 <script>
 import { usePingStore } from '@/stores/ping';
-import { formatRetention, retentionChoices } from '@/library/format';
+import { formatRetention, retentionChoices, formatRate } from '@/library/format';
 import {
 	SLIDER_MIN, SLIDER_MAX, MIN_INTERVAL_MS, MAX_INTERVAL_MS, sliderToIntervalMs, sliderLabel, intervalMsToSlider,
 	isSliderInterval, isValidIntervalMs, describeIntervalMs,
 } from '@/library/pingRate';
+
+/** As the server compares program names: lower case, no path, ".exe" added when there is no extension. */
+function normalizeProcessName(name)
+{
+	const n = (name || '').trim().split(/[\\/]/).pop().toLowerCase();
+	return n && !n.includes('.') ? n + '.exe' : n;
+}
 
 export default {
 	name: 'ConfigEditor',
@@ -143,6 +179,8 @@ export default {
 			guid: '',
 			displayName: '',
 			hosts: [],
+			/** The executable name of the program whose remote hosts are monitored, or '' to monitor `hosts`. */
+			processName: '',
 			/** Milliseconds between pings; 0: paused. */
 			pingIntervalMs: 1000,
 			/** Whether the interval is entered in milliseconds instead of with the slider. */
@@ -178,6 +216,8 @@ export default {
 		return {
 			form,
 			hostsText: (form.hosts || []).join(', '),
+			/** Monitoring a program's connections instead of a list of hosts. */
+			processMode: !!form.processName,
 			error: '',
 			/** The slider's position (see library/pingRate.js). */
 			sliderPos: intervalMsToSlider(ms),
@@ -195,6 +235,16 @@ export default {
 	},
 	computed: {
 		isNew() { return !this.form.guid; },
+		processSupported() { return !!this.store.features.processMonitoring || this.processMode; },
+		chosenProcess() { return normalizeProcessName(this.form.processName); },
+		/** The picker's programs: those whose name contains what has been typed (all of them once one is chosen). */
+		processRows()
+		{
+			const items = this.store.processes?.items || [];
+			const typed = (this.form.processName || '').trim().toLowerCase();
+			if (!typed || items.some(p => p.name.toLowerCase() === this.chosenProcess)) return items;
+			return items.filter(p => p.name.toLowerCase().includes(typed));
+		},
 		sliderText() { return sliderLabel(this.sliderPos); },
 		customValid() { return isValidIntervalMs(this.customMs); },
 		/** The interval the controls set, or null while the milliseconds entered are invalid. */
@@ -211,6 +261,18 @@ export default {
 		},
 	},
 	watch: {
+		processMode: {
+			immediate: true,
+			handler(on)
+			{
+				clearInterval(this.processTimer);
+				this.processTimer = null;
+				if (!on) return;
+				// Kept current while the picker is shown.
+				this.store.listProcesses();
+				this.processTimer = setInterval(() => this.store.listProcesses(), 2000);
+			},
+		},
 		chosenIntervalMs(ms)
 		{
 			if (ms !== null) this.form.pingIntervalMs = ms;
@@ -226,10 +288,34 @@ export default {
 	mounted()
 	{
 		this.initialState = this.snapshot();
-		this.$nextTick(() => this.$refs.hosts && this.$refs.hosts.focus());
+		this.$nextTick(() => (this.$refs.hosts || this.$refs.processName)?.focus());
+	},
+	beforeUnmount()
+	{
+		clearInterval(this.processTimer);
 	},
 	methods: {
-		snapshot() { return JSON.stringify([this.form, this.hostsText, this.form.pingIntervalCustom ? this.customMs : null]); },
+		snapshot() { return JSON.stringify([this.form, this.hostsText, this.processMode, this.form.pingIntervalCustom ? this.customMs : null]); },
+		formatRate(bps) { return formatRate(bps); },
+		setProcessMode(on)
+		{
+			this.processMode = on;
+			this.$nextTick(() => (on ? this.$refs.processName : this.$refs.hosts)?.focus());
+		},
+		chooseProcess(name)
+		{
+			const old = this.form.processName;
+			this.form.processName = name;
+			// The display name follows the program until it is given one of its own.
+			if (!this.form.displayName || this.form.displayName === old) this.form.displayName = name;
+		},
+		processTitle(p)
+		{
+			const parts = [`${p.remotes} remote host${p.remotes === 1 ? '' : 's'}`];
+			if (p.tcpConnections) parts.push(`${p.tcpConnections} TCP connection${p.tcpConnections === 1 ? '' : 's'}`);
+			if (p.sentBps || p.recvBps) parts.push(`sending ${formatRate(p.sentBps)}, receiving ${formatRate(p.recvBps)}`);
+			return parts.join(' · ');
+		},
 		describeInterval(ms) { return describeIntervalMs(ms); },
 		/** Switching between the slider and milliseconds keeps the interval, or the nearest one the slider has. */
 		onCustomIntervalToggled()
@@ -275,7 +361,10 @@ export default {
 				.filter(s => s.length > 0);
 			const f = this.form;
 			const isNum = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
-			if (hosts.length === 0)
+			const processName = this.processMode ? (f.processName || '').trim() : '';
+			if (this.processMode && !processName)
+				return this.fail('Enter or choose the program whose connections to monitor.', 'processName');
+			if (!this.processMode && hosts.length === 0)
 				return this.fail('Enter at least one host to ping.', 'hosts');
 			if (f.pingIntervalCustom && !this.customValid)
 				return this.fail(`The time between pings must be a whole number of milliseconds from ${this.intervalRangeText}.`, 'intervalMs');
@@ -286,7 +375,7 @@ export default {
 			if (f.upperLimit <= f.lowerLimit)
 				return this.fail('The upper limit must be greater than the lower limit.');
 			this.error = '';
-			this.$emit('save', { ...f, hosts });
+			this.$emit('save', { ...f, processName, hosts: this.processMode ? [] : hosts });
 		},
 		fail(message, focusRef)
 		{
@@ -304,6 +393,46 @@ export default {
 
 <style scoped>
 .retention { width: auto; }
+
+.segmented { display: inline-flex; border: 1px solid #444; border-radius: 4px; overflow: hidden; }
+.segmented button {
+	background: #2a2a3a;
+	color: #b8b8c8;
+	border: none;
+	padding: 5px 14px;
+	font-size: 13px;
+	cursor: pointer;
+}
+.segmented button + button { border-left: 1px solid #444; }
+.segmented button.on { background: #2a5a9a; color: #fff; }
+.segmented button:not(.on):hover { background: #34344a; }
+
+.proc-picker { margin-top: 6px; border: 1px solid #3a3a4c; border-radius: 3px; background: #181826; font-size: 12.5px; }
+.proc-head, .proc-row {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) 56px 84px;
+	gap: 8px;
+	align-items: center;
+	padding: 3px 8px;
+}
+.proc-head { color: #8f93aa; font-size: 11px; border-bottom: 1px solid #2c2c3c; }
+.proc-rows { max-height: 168px; overflow-y: auto; }
+.proc-row {
+	width: 100%;
+	background: none;
+	border: none;
+	color: #e0e0e0;
+	text-align: left;
+	font: inherit;
+	cursor: pointer;
+}
+.proc-row:hover { background: #26263a; }
+.proc-row.on { background: #23406a; }
+.proc-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.proc-inst { color: #8f93aa; }
+.proc-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.proc-empty { padding: 8px; color: #8f93aa; }
+.proc-note { padding: 6px 8px; border-top: 1px solid #2c2c3c; color: #e3c46f; font-size: 11.5px; line-height: 1.4; }
 .modal-overlay {
 	position: fixed;
 	top: 0;

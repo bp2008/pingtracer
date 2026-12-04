@@ -2,8 +2,12 @@
 	<Teleport to="body">
 		<div ref="tip" class="wf-tip cfg-tip" :style="style">
 			<div class="tip-title">{{ config.displayName }}</div>
-			<div class="tip-group">{{ hosts.length === 1 ? 'Host' : `${hosts.length} hosts` }}</div>
-			<div class="hosts">
+			<template v-if="config.processName">
+				<div class="tip-group">Process</div>
+				<div class="hosts"><div class="host">{{ config.processName }}</div></div>
+			</template>
+			<div v-else class="tip-group">{{ hosts.length === 1 ? 'Host' : `${hosts.length} hosts` }}</div>
+			<div v-if="!config.processName" class="hosts">
 				<div v-for="(h, i) in shown" :key="i" class="host">{{ h }}</div>
 				<div v-if="hosts.length > shown.length" class="host none">and {{ hosts.length - shown.length }} more</div>
 				<div v-if="hosts.length === 0" class="host none">None</div>

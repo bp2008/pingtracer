@@ -70,6 +70,8 @@ const LABEL_ROOM = 15;
 const COLLAPSED_LABEL_ROOM = 13;
 /** Text that would be smaller than this many device pixels is left out: it could not be read. */
 const MIN_TEXT_DEV_PX = 5;
+/** The line between the rows of two traced routes shown together. */
+const SESSION_BOUNDARY_COLOR = '#5d6f96';
 
 /** The label font at a scale `s` (at most 1) of its full size. */
 function labelFont(s, small)
@@ -1131,6 +1133,9 @@ export class GraphRenderer
 					continue;
 				}
 			}
+			// A configuration that monitors a program has a session for every host the program has used; a host it no longer
+			// uses has no rows where it has no data, so the graph shows the hosts in use at the time in view.
+			if (!anyData && cfg && cfg.processName && !s.meta.running) continue;
 			if (s.meta.mode === 'direct')
 			{
 				rows.push(this._rowFor(s, 0, lc, rc, ms));
@@ -1768,7 +1773,12 @@ export class GraphRenderer
 			});
 		}
 		this.shrunkStats = shrunk;
-		const key = JSON.stringify([this.W, this.H, dpr, this.emptyMessage, labels]);
+		// Where one session's rows end and the next one's begin (several traced routes, e.g. the hosts of a program), in
+		// device pixels: a line there tells the routes apart.
+		const bounds = [];
+		for (let i = 1; i < this.rows.length; i++)
+			if (this.rows[i].session !== this.rows[i - 1].session && this.rows[i - 1].session.meta.mode !== 'direct') bounds.push(Math.max(0, this.rows[i].y0 - 1));
+		const key = JSON.stringify([this.W, this.H, dpr, this.emptyMessage, labels, bounds]);
 		if (key === this.labelKey) return;
 		this.labelKey = key;
 		perfCount(this, 'labelDraws');
@@ -1798,6 +1808,15 @@ export class GraphRenderer
 				ctx.restore();
 				ctx.fontName = null; // restore() also reverted the font
 			}
+		}
+
+		if (bounds.length > 0)
+		{
+			ctx.setTransform(1, 0, 0, 1, 0, 0);
+			ctx.fillStyle = SESSION_BOUNDARY_COLOR;
+			const h = Math.max(1, Math.round(dpr));
+			for (const y of bounds) ctx.fillRect(0, y - h + 1, this.W, h);
+			ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 		}
 
 		if (this.emptyMessage)

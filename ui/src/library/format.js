@@ -68,3 +68,13 @@ export function retentionChoices(current)
 	if (current > 0 && !opts.includes(current)) opts.push(current);
 	return opts.sort((a, b) => a - b).map(v => ({ v, label: formatRetention(v) }));
 }
+
+/** Formats a data rate in bytes per second, e.g. "0 B/s", "850 B/s", "12.4 KB/s", "3.1 MB/s". */
+export function formatRate(bytesPerSecond)
+{
+	const v = Math.max(0, bytesPerSecond || 0);
+	if (v < 1000) return Math.round(v) + ' B/s';
+	if (v < 1e6) return trim(v / 1000) + ' KB/s';
+	if (v < 1e9) return trim(v / 1e6) + ' MB/s';
+	return trim(v / 1e9) + ' GB/s';
+}

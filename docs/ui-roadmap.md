@@ -2,7 +2,8 @@
 
 Design notes for whoever builds the next generations of PingTracer's web interface. They record where the user wants
 the interface to go and the reasoning so far. Nothing here is a fixed specification. A first version of the waterfall
-homepage was built in December 2026 (see "Built so far" under it); process discovery has not been built.
+homepage was built in December 2026 (see "Built so far" under it), and a first version of process monitoring on
+3 December 2026 (see "Process monitoring" below).
 
 ## Where this started (November 2026)
 
@@ -91,6 +92,23 @@ mean dozens of configurations and hundreds of rows on screen, all updating live.
 - **One animation loop** for the whole page, redrawing only waterfalls whose data changed.
 - Layout: flowing cards (CSS grid with auto-fill) sized to the waterfall, with the configuration name and a one-line
   summary (current latency, recent loss) above each.
+
+### Process monitoring (first version, 3 December 2026, Windows only)
+
+A configuration can monitor a program's connections instead of a list of hosts (`processName` in hosts.cfg). While it
+runs, PingTracer looks every 2 seconds for processes with that executable name and the remote hosts they use, pings
+each (or traces the route to each, with Trace Route) as a session of the configuration, and stops pinging a host 60
+seconds after the program last used it; its graph continues if the program uses it again. At most 20 hosts are pinged
+at once (the busiest). A panel under the graph lists the program's remote hosts with their traffic.
+
+- Discovery (`src-tauri/src/process_net/`): the TCP connection table (GetExtendedTcpTable, no special rights) plus a
+  real-time trace of the Microsoft-Windows-TCPIP provider, which gives UDP flows and per-host traffic like Resource
+  Monitor. Tracing needs administrator rights or the Performance Log Users group (Microsoft-Windows-Kernel-Network,
+  which Resource Monitor uses, needs administrator rights even then). Without it only TCP connections are found.
+- Measured: byte counts match the program's own (UDP exactly; TCP received counts the FIN as one byte); the trace
+  consumer used under 15.6 ms of CPU in 30 seconds with a 100 MB download running.
+- Several traced routes in one graph are separated by a line; hosts no longer in use have no rows outside the time
+  they were used.
 
 ### Built so far (December 2026, first iteration)
 

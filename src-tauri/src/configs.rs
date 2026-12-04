@@ -24,6 +24,9 @@ pub struct PingConfiguration {
 	pub display_name: String,
 	/// Host entries, each a host name or address (an entry may hold several, separated by commas or spaces).
 	pub hosts: Vec<String>,
+	/// If not empty, the executable name of a program (e.g. "Game.exe") whose remote hosts are found and monitored while it
+	/// runs, instead of `hosts`.  Windows only.
+	pub process_name: String,
 	/// Milliseconds between pings, or 0 while paused.
 	pub ping_interval_ms: i32,
 	/// True if the editor shows the interval as milliseconds instead of the ping rate slider (only the editor uses this).
@@ -57,6 +60,7 @@ impl Default for PingConfiguration {
 			guid: new_guid(),
 			display_name: String::new(),
 			hosts: Vec::new(),
+			process_name: String::new(),
 			ping_interval_ms: 1000,
 			ping_interval_custom: false,
 			do_trace_route: true,
@@ -104,6 +108,7 @@ impl PingConfiguration {
 				.child("hosts")
 				.map(|h| h.children_named("Host").map(|h| h.get_string("hostname").unwrap_or_default()).collect())
 				.unwrap_or_default(),
+			process_name: e.get_string("processName").unwrap_or_default().trim().to_string(),
 			ping_interval_ms: e.get_i32("pingIntervalMs", d.ping_interval_ms),
 			ping_interval_custom: e.get_bool("pingIntervalCustom", d.ping_interval_custom),
 			do_trace_route: e.get_bool("doTraceRoute", d.do_trace_route),
@@ -144,6 +149,9 @@ impl PingConfiguration {
 			hosts.children.push(host);
 		}
 		e.set_child(hosts);
+		if self.is_process() {
+			e.set("processName", &self.process_name);
+		}
 		e.set("pingIntervalMs", self.ping_interval_ms);
 		e.set("pingIntervalCustom", self.ping_interval_custom);
 		e.set("doTraceRoute", self.do_trace_route);
@@ -168,6 +176,11 @@ impl PingConfiguration {
 		e
 	}
 
+	/// True if the configuration monitors the remote hosts of a process instead of a list of hosts.
+	pub fn is_process(&self) -> bool {
+		!self.process_name.trim().is_empty()
+	}
+
 	/// The host entries joined with commas (the default display name).
 	pub fn host_string(&self) -> String {
 		self.hosts.iter().filter(|h| !h.trim().is_empty()).cloned().collect::<Vec<_>>().join(",")
@@ -179,6 +192,7 @@ impl PingConfiguration {
 			"guid": self.guid,
 			"displayName": self.display_name,
 			"hosts": self.hosts,
+			"processName": self.process_name,
 			"pingIntervalMs": self.ping_interval_ms,
 			"pingIntervalCustom": self.ping_interval_custom,
 			"doTraceRoute": self.do_trace_route,

@@ -22,7 +22,8 @@ use crate::clock;
 use crate::configs::{self, PingConfiguration};
 use crate::frames::{self, LiveItem};
 use crate::logger;
-use crate::ping_session::{PingSession, PingSessionEvents, session_keys};
+use crate::ping_session::{PingSession, PingSessionEvents, process_session_mode, session_keys};
+use crate::process_net;
 use crate::settings::{MAX_LOG_SIZE_LIMIT_MB, MAX_RETENTION_SECONDS, MIN_RETENTION_SECONDS, Settings, SharedSettings};
 use crate::storage::config_data::{self, ConfigDataSet};
 use crate::storage::data_file::{self, FILE_EXTENSION};
@@ -343,6 +344,7 @@ impl Hub {
 	fn begin_load(self: &Arc<Self>, rt: &Arc<ConfigRuntime>, cfg: &PingConfiguration) -> DataLoad {
 		let guid = cfg.guid.clone();
 		let keys = session_keys(cfg);
+		let all_of_mode = process_session_mode(cfg);
 		let (retention_ms, save, root) = {
 			let s = lock(&self.settings);
 			(s.retention_seconds_for(cfg.data_retention_override_seconds).max(60) * 1000, s.save_session_data, s.data_root())
@@ -366,7 +368,7 @@ impl Hub {
 			let started = std::time::Instant::now();
 			let empty = || ConfigDataSet::new(&root, &guid).expect("configuration ids are validated");
 			let d = if save {
-				match ConfigDataSet::load(&root, &guid, &keys, retention_ms, &|m| hub.on_log(m)) {
+				match ConfigDataSet::load(&root, &guid, &keys, all_of_mode, retention_ms, &|m| hub.on_log(m)) {
 					Ok(d) => d,
 					Err(e) => {
 						hub.on_log(format!("Unable to load the saved data for {display_name}: {e}"));
@@ -554,7 +556,15 @@ impl Hub {
 	}
 
 	fn send_initial_state(&self, client: &Arc<ClientConnection>) {
-		client.enqueue_json(json!({ "type": "hello", "serverTime": clock::now_unix_ms(), "version": 4 }).to_string());
+		client.enqueue_json(
+			json!({
+				"type": "hello",
+				"serverTime": clock::now_unix_ms(),
+				"version": 4,
+				"features": { "processMonitoring": process_net::supported() },
+			})
+			.to_string(),
+		);
 		client.enqueue_json(self.configurations_json());
 		let runtimes: Vec<_> = lock(&self.runtimes).values().cloned().collect();
 		for rt in runtimes {
@@ -744,6 +754,8 @@ impl Hub {
 				}
 			}
 			"listHistory" => client.enqueue_json(self.history_json()),
+			// The processes that use the network, for the configuration editor's process picker.
+			"listProcesses" => client.enqueue_json(process_net::processes_json()),
 			_ => {}
 		}
 		Ok(())
@@ -811,7 +823,8 @@ impl Hub {
 		}
 		let name = cfg.display_name.clone();
 		let hub = Arc::downgrade(self);
-		let (h1, h2, h3, h4) = (hub.clone(), hub.clone(), hub.clone(), hub);
+		let (h1, h2, h3, h4, h5) = (hub.clone(), hub.clone(), hub.clone(), hub.clone(), hub);
+		let flows_guid = cfg.guid.clone();
 		let rtw = Arc::downgrade(rt);
 		let (r2, r3) = (rtw.clone(), rtw.clone());
 		let key = rt.channel_key.clone();
@@ -840,6 +853,13 @@ impl Hub {
 						s.set_running(false);
 					}
 					hub.maybe_schedule_unload(&rt);
+				}
+			}),
+			process_flows: Box::new(move |mut v| {
+				if let Some(hub) = h5.upgrade() {
+					v["type"] = json!("processFlows");
+					v["guid"] = json!(flows_guid);
+					hub.broadcast(v.to_string());
 				}
 			}),
 		};
@@ -909,6 +929,13 @@ impl Hub {
 			c
 		});
 		cfg.display_name = t.get("displayName").and_then(Value::as_str).unwrap_or("").trim().to_string();
+		if let Some(name) = t.get("processName").and_then(Value::as_str) {
+			cfg.process_name = name.trim().to_string();
+		}
+		if cfg.is_process() && !process_net::supported() {
+			self.broadcast_error("Monitoring a process is only available on Windows.");
+			return;
+		}
 		if let Some(hosts) = t.get("hosts").and_then(Value::as_array) {
 			cfg.hosts = hosts
 				.iter()
@@ -918,12 +945,12 @@ impl Hub {
 				.map(str::to_string)
 				.collect();
 		}
-		if cfg.hosts.is_empty() {
+		if cfg.hosts.is_empty() && !cfg.is_process() {
 			self.broadcast_error("A configuration needs at least one host.");
 			return;
 		}
 		if cfg.display_name.is_empty() {
-			cfg.display_name = cfg.host_string();
+			cfg.display_name = if cfg.is_process() { cfg.process_name.clone() } else { cfg.host_string() };
 		}
 		match try_read_ping_interval_ms(t, "pingIntervalMs") {
 			Ok(Some(ms)) => cfg.ping_interval_ms = ms,
@@ -990,7 +1017,8 @@ impl Hub {
 	fn data_identity(&self, cfg: &PingConfiguration) -> String {
 		let keys: Vec<String> = session_keys(cfg).iter().map(|(k, m)| format!("{k}/{}", m.json_name())).collect();
 		let retention = lock(&self.settings).retention_seconds_for(cfg.data_retention_override_seconds);
-		format!("{}#{retention}", keys.join("|"))
+		let process = process_session_mode(cfg).map(|m| format!("process/{}", m.json_name())).unwrap_or_default();
+		format!("{}{process}#{retention}", keys.join("|"))
 	}
 
 	fn handle_delete_config(self: &Arc<Self>, guid: &str) {

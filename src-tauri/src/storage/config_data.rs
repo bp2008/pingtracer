@@ -95,13 +95,36 @@ impl ConfigDataSet {
 		list
 	}
 
-	/// Reads the saved data for the given hosts.  Only the newest `retention_ms` of monitoring time is loaded; nothing is
-	/// deleted.  Data saved for hosts that are not listed is not loaded, but still counts toward the monitoring time.
-	pub fn load(data_root: &Path, config_guid: &str, hosts: &[(String, SessionMode)], retention_ms: i64, log: &dyn Fn(String)) -> Result<ConfigDataSet, String> {
+	/// Reads the saved data for the given hosts, or with `all_of_mode`, for every host saved in that mode (a configuration
+	/// that monitors a process finds its hosts as it runs).  Only the newest `retention_ms` of monitoring time is loaded;
+	/// nothing is deleted.  Data saved for hosts that are not loaded still counts toward the monitoring time.
+	pub fn load(
+		data_root: &Path,
+		config_guid: &str,
+		hosts: &[(String, SessionMode)],
+		all_of_mode: Option<SessionMode>,
+		retention_ms: i64,
+		log: &dyn Fn(String),
+	) -> Result<ConfigDataSet, String> {
 		let set = ConfigDataSet::new(data_root, config_guid)?;
 		let segments = set.list_segments();
 		let intervals = merge_intervals(segments.iter().map(|s| (s.start_unix_ms, s.end_unix_ms)).collect(), 0);
 		let cutoff = compute_cutoff(&intervals, retention_ms);
+		let found: Vec<(String, SessionMode)>;
+		let hosts = match all_of_mode {
+			Some(mode) => {
+				// In the order they were first monitored.
+				let mut keys: Vec<(String, SessionMode)> = Vec::new();
+				for s in segments.iter().filter(|s| s.mode == mode && s.end_unix_ms >= cutoff) {
+					if !keys.iter().any(|(k, _)| *k == s.host_key) {
+						keys.push((s.host_key.clone(), mode));
+					}
+				}
+				found = keys;
+				&found[..]
+			}
+			None => hosts,
+		};
 		let mut sessions = Vec::new();
 		let mut seen = Vec::new();
 		for (host_key, mode) in hosts {

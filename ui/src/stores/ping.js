@@ -31,6 +31,16 @@ export const usePingStore = defineStore('ping', () =>
 	const sessionsByChannel = ref({});
 	/** channel -> message, for channels the server could not open. */
 	const channelErrors = ref({});
+	/** What the server can do: { processMonitoring } (monitoring a process is Windows only). */
+	const features = ref({});
+	/**
+	 * guid -> the remote hosts of the process a running configuration monitors:
+	 * { processName, running, instances, tracing, note, total, monitoredCount, flows: [{ ip, host, tcp, udp, ports,
+	 * tcpConnections, sentBps, recvBps, idleMs, monitored, sessionId }] }.
+	 */
+	const processFlows = ref({});
+	/** The processes that use the network, for the configuration editor: { supported, tracing, note, items }. */
+	const processes = ref(null);
 
 	const runningCount = computed(() => Object.values(statuses.value).filter(s => s.isRunning).length);
 
@@ -45,12 +55,21 @@ export const usePingStore = defineStore('ping', () =>
 		{
 			wired = true;
 			socket.on('connected', () => { connected.value = true; });
+			socket.on('hello', (m) => { features.value = m.features || {}; });
+			socket.on('processFlows', (m) =>
+			{
+				const next = { ...processFlows.value };
+				if (m.active) next[m.guid] = m; else delete next[m.guid];
+				processFlows.value = next;
+			});
+			socket.on('processes', (m) => { processes.value = m; });
 			socket.on('disconnected', () =>
 			{
 				connected.value = false;
 				sessionsByChannel.value = {};
 				// The server sends every status again; one that restarted knows nothing of runs it has not resumed.
 				statuses.value = {};
+				processFlows.value = {};
 			});
 			socket.on('configurations', (m) =>
 			{
@@ -175,12 +194,14 @@ export const usePingStore = defineStore('ping', () =>
 	function setPingInterval(guid, intervalMs) { socket.send({ action: 'setPingInterval', guid, intervalMs }); }
 	function saveSettings(s) { socket.send({ action: 'saveSettings', settings: s }); }
 	function listHistory() { socket.send({ action: 'listHistory' }); }
+	/** Asks for the processes that use the network (the answer arrives in `processes`). */
+	function listProcesses() { socket.send({ action: 'listProcesses' }); }
 	function dismissError(id) { errors.value = errors.value.filter(e => e.id !== id); }
 
 	return {
 		connected, configurations, configurationsLoaded, defaultGuid, statuses, logMessages, errors, settings, history,
-		sessionsByChannel, channelErrors, runningCount,
+		sessionsByChannel, channelErrors, runningCount, features, processFlows, processes,
 		connect, disconnect, subscribe, statusOf, configOf, sessionsOf, start, stop, saveConfig, deleteConfig, setConfigurationOrder, setPingInterval,
-		saveSettings, listHistory, dismissError, showError,
+		saveSettings, listHistory, listProcesses, dismissError, showError,
 	};
 });

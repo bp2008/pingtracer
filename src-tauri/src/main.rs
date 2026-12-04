@@ -20,6 +20,7 @@ mod hub;
 mod logger;
 mod ping;
 mod ping_session;
+mod process_net;
 mod route_monitor;
 mod settings;
 mod storage;
@@ -185,6 +186,8 @@ fn main() {
 		RunEvent::Exit => {
 			let started = Instant::now();
 			hub.shutdown();
+			// The trace session used to monitor processes outlives this process unless it is stopped.
+			process_net::shutdown();
 			let params = *window_params.lock().unwrap();
 			hub.update_settings(|s| {
 				s.app_window = params;

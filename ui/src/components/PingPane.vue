@@ -24,6 +24,7 @@
 				</div>
 			</div>
 		</div>
+		<ProcessFlows v-if="config && config.processName && !viewingHistory" :config="config" :isRunning="status.isRunning" />
 
 		<ConfigEditor v-if="showConfigEditor" :config="editingConfig" @save="onConfigSave" @delete="onConfigDelete"
 			@close="onConfigClose" @preview="onConfigPreview" />
@@ -37,6 +38,7 @@ import ToolBar from '@/components/ToolBar.vue';
 import GraphView from '@/components/GraphView.vue';
 import ConfigEditor from '@/components/ConfigEditor.vue';
 import HistoryDialog from '@/components/HistoryDialog.vue';
+import ProcessFlows from '@/components/ProcessFlows.vue';
 import { usePingStore } from '@/stores/ping';
 import { useLayoutStore } from '@/stores/layout';
 import { formatDateTime } from '@/library/format';
@@ -47,7 +49,7 @@ import { formatDateTime } from '@/library/format';
  */
 export default {
 	name: 'PingPane',
-	components: { ToolBar, GraphView, ConfigEditor, HistoryDialog },
+	components: { ToolBar, GraphView, ConfigEditor, HistoryDialog, ProcessFlows },
 	props: {
 		/** The layout node: { id, guid, file } (see stores/layout.js), or the page's own when standalone. */
 		pane: { type: Object, required: true },
@@ -109,6 +111,14 @@ export default {
 				return { title: 'Welcome to PingTracer', text: 'Create a configuration to choose which host to monitor.', action: { label: 'New configuration', fn: this.newConfig } };
 			if (!this.pane.guid)
 				return { title: 'Choose a configuration', text: 'Select a configuration from the list above.' };
+			if (this.status.isRunning && this.config?.processName)
+			{
+				const f = st.processFlows[this.pane.guid];
+				const name = this.config.processName;
+				if (f && !f.running)
+					return { title: `Waiting for ${name} to start`, text: 'Its connections are monitored as soon as it runs.' };
+				return { title: `Waiting for ${name} to communicate`, text: 'Each remote host it uses is monitored as soon as it is found.' };
+			}
 			if (this.status.isRunning || this.status.starting)
 				return { title: 'Starting…' };
 			if (this.status.loading)
