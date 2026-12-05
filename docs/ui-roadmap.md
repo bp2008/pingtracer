@@ -109,6 +109,13 @@ at once (the busiest). A panel under the graph lists the program's remote hosts 
   consumer used under 15.6 ms of CPU in 30 seconds with a 100 MB download running.
 - Several traced routes in one graph are separated by a line; hosts no longer in use have no rows outside the time
   they were used.
+- Rows of hosts that come and go grow and shrink in place, in any slot (a window resize still jumps, unless rows come
+  or go at the same time). Columns where a host was not monitored (before, after or between its runs) are hatched
+  faintly, unlike the solid gray of pings awaiting a reply; the tooltip says "Not monitored at this time".
+- The list: a lamp per host like the LIVE strip's; the host whose graph the mouse is over moves to the top and is
+  highlighted; a host under the mouse frames its graph rows and shows its traffic over the last minute (collected in
+  the browser from the 2-second updates); the order stays put while the mouse is over the list; rows slide when they
+  come, go or move.
 
 ### Built so far (December 2026, first iteration)
 

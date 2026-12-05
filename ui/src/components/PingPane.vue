@@ -15,7 +15,7 @@
 
 		<div class="main">
 			<GraphView v-if="channel" :key="channel" ref="graph" :channel="channel" :config="configForGraphs" :historyMode="viewingHistory"
-				@viewChanged="v => view = v" />
+				:highlightSession="listHoverSession" @viewChanged="v => view = v" @hoverSession="id => graphHoverSession = id" />
 			<div v-if="placeholder" class="placeholder">
 				<div class="placeholder-box">
 					<div class="placeholder-title">{{ placeholder.title }}</div>
@@ -24,7 +24,8 @@
 				</div>
 			</div>
 		</div>
-		<ProcessFlows v-if="config && config.processName && !viewingHistory" :config="config" :isRunning="status.isRunning" />
+		<ProcessFlows v-if="config && config.processName && !viewingHistory" :config="config" :isRunning="status.isRunning"
+			:graphHoverSession="graphHoverSession" @hoverSession="id => listHoverSession = id" />
 
 		<ConfigEditor v-if="showConfigEditor" :config="editingConfig" @save="onConfigSave" @delete="onConfigDelete"
 			@close="onConfigClose" @preview="onConfigPreview" />
@@ -73,6 +74,9 @@ export default {
 			editingConfig: null,
 			previewConfig: null,
 			savedConfigBackup: null,
+			/** The session whose rows the mouse is over in the graph, and the one whose host it is over in the list. */
+			graphHoverSession: null,
+			listHoverSession: null,
 			view: { live: true, msPerCol: 500, widthPx: 1000, dpr: 1, startMs: 0, endMs: 60000 },
 		};
 	},

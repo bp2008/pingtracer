@@ -26,6 +26,37 @@ import {
 export { ADDRESS_PALETTE };
 export const ADDRESS_PALETTE_CSS = ADDRESS_PALETTE.map(cssOf);
 
+const LAMP_LOST = cssOf(C.lost);
+
+/**
+ * How a lamp shows a hop's recent health (see SessionData.recentHealth): `lost`, the fraction of recent pings lost,
+ * hangs from the top in red; below it `color`, the latency color of recent replies, or gray while replies are overdue
+ * or there are none yet.
+ */
+export function healthLamp(health, bad, worse)
+{
+	if (!health || (health.n === 0 && health.replies === 0)) return { color: '#24242e', lost: 0 };
+	return {
+		color: health.overdue || health.avg == null ? '#4a4a58' : cssOf(health.avg >= worse ? C.worse : health.avg >= bad ? C.bad : C.good),
+		lost: health.lost > 0 ? health.lost / health.n : 0,
+	};
+}
+
+/** The lamp (see healthLamp) of a session's destination, or of its farthest hop while the destination is unknown. */
+export function sessionLamp(sessionId, cfg, now)
+{
+	const s = dataStore.sessions.get(sessionId);
+	if (!s) return null;
+	let ttl = 0;
+	if (s.meta.mode === 'trace')
+	{
+		ttl = s.meta.destTtl || 0;
+		if (ttl === 0) for (const t of s.recent.keys()) ttl = Math.max(ttl, t);
+	}
+	const c = sanitizeConfig(cfg || {});
+	return healthLamp(s.recentHealth(ttl, now), c.badThreshold ?? 100, c.worseThreshold ?? 200);
+}
+
 /** Milliseconds per device-pixel column for each zoom step. */
 export const ZOOM_LEVELS = [
 	10, 20, 50, 100, 200, 250, 500, 1000, 2000, 5000, 10000, 15000, 30000, 60000,
@@ -266,6 +297,8 @@ export class GraphRenderer
 		this.lastAxisRightCol = null;
 		this.axisLabels = new Map();
 		this.hover = null;
+		/** The session whose rows are highlighted (see setHighlight), or null. */
+		this.highlightSid = null;
 		this.colBuf = null;
 		this.colBufRows = 0;
 		this.drawnPendKey = '';
@@ -806,6 +839,14 @@ export class GraphRenderer
 		if (this.opts.onViewChanged) this.opts.onViewChanged();
 	}
 
+	/** Highlights the rows of one session (by id), or none (null). */
+	setHighlight(sessionId)
+	{
+		if (this.highlightSid === sessionId) return;
+		this.highlightSid = sessionId;
+		this.hoverDirty = true;
+	}
+
 	setHover(cssX, cssY)
 	{
 		this.hover = cssX == null ? null : { x: cssX, y: cssY };
@@ -1250,10 +1291,17 @@ export class GraphRenderer
 		}
 		L.built = false; // the rows on screen take the new data in the next _layoutFrame
 		if (same) return;
-		const sessionsOf = (m) => [...new Set([...m.values()].map(g => g.sid))].sort().join(',');
-		const jump = this.layoutAnimMs <= 0 || this.layoutJump || this.rows.length === 0 ||
-			// A different set of sessions (another view or configuration) is not the same graph moving.
-			sessionsOf(to) !== sessionsOf(L.to);
+		// Rows of sessions that come and go (the hosts of a monitored program) move like rows of a session that grows.  But
+		// an entirely different set of sessions (another view or configuration) is not the same graph moving.
+		const oldSids = new Set([...L.to.values()].map(g => g.sid));
+		let shared = false;
+		for (const g of to.values()) if (oldSids.has(g.sid)) { shared = true; break; }
+		// A new size is shown at once (see resize), unless rows come or go or are moving: a list beside the graph that
+		// grows as a monitored program's hosts come, for example, resizes the graph as a row arrives.
+		let sameKeys = to.size === L.to.size;
+		if (sameKeys) for (const k of to.keys()) if (!L.to.has(k)) { sameKeys = false; break; }
+		const resized = this.layoutJump && sameKeys && !L.active;
+		const jump = this.layoutAnimMs <= 0 || resized || this.rows.length === 0 || (to.size > 0 && !shared);
 		this.layoutJump = false;
 		const from = new Map();
 		if (!jump)
@@ -1267,7 +1315,21 @@ export class GraphRenderer
 			}
 		}
 		const keys = new Set([...from.keys(), ...to.keys()]);
-		L.order = [...keys].sort((a, b) => (to.get(a) ?? from.get(a)).ord - (to.get(b) ?? from.get(b)).ord);
+		// Rows in the new layout in their order; rows that leave stay after the row they followed (their sessions' order
+		// numbers are out of date once they are gone).
+		const sorted = [...to.keys()].sort((a, b) => to.get(a).ord - to.get(b).ord);
+		const after = new Map(); // a remaining row (or null for the top) -> rows that leave right after it
+		let prev = null;
+		for (const k of L.order)
+		{
+			if (to.has(k)) prev = k;
+			else if (from.has(k))
+			{
+				if (!after.has(prev)) after.set(prev, []);
+				after.get(prev).push(k);
+			}
+		}
+		L.order = after.size === 0 ? sorted : [...(after.get(null) ?? []), ...sorted.flatMap(k => [k, ...(after.get(k) ?? [])])];
 		L.from = jump ? to : from;
 		L.to = to;
 		L.start = t;
@@ -1448,6 +1510,7 @@ export class GraphRenderer
 	_frameParams(lc, ms = this.msPerCol)
 	{
 		const W = this.W;
+		const hatchP = Math.max(5, Math.round(7 * this.dpr));
 		// Columns before the oldest and after the newest data (now, while monitoring) show the starfield.
 		let col0 = -Infinity, col1 = Infinity;
 		const start = this._earliestStart(), end = this._latestEnd();
@@ -1461,6 +1524,9 @@ export class GraphRenderer
 			H: this.H,
 			lcMod: mod(lc, W),
 			dash: Math.max(2, Math.round(3 * this.dpr)),
+			hatchP,
+			hatchW: Math.max(1, Math.round(this.dpr)),
+			hatchOff: mod(lc, hatchP),
 			voidCol0: col0,
 			voidCol1: col1,
 			voidL: Math.max(-1, Math.min(W, col0 - lc)),
@@ -1896,6 +1962,22 @@ export class GraphRenderer
 		const dpr = this.dpr;
 		ctx.setTransform(1, 0, 0, 1, 0, 0);
 		ctx.clearRect(0, 0, this.W, this.H);
+		if (this.highlightSid != null)
+		{
+			// A frame around the highlighted session's rows, with a faint tint.
+			let y0 = Infinity, y1 = -Infinity;
+			for (const row of this.rows)
+				if (row.session.id === this.highlightSid) { y0 = Math.min(y0, row.y0); y1 = Math.max(y1, row.y0 + row.h); }
+			if (y1 > y0)
+			{
+				const lw = Math.max(2, Math.round(2 * dpr));
+				ctx.fillStyle = 'rgba(140, 196, 255, 0.10)';
+				ctx.fillRect(0, y0, this.W, y1 - y0);
+				ctx.strokeStyle = 'rgba(140, 196, 255, 0.9)';
+				ctx.lineWidth = lw;
+				ctx.strokeRect(lw / 2, y0 + lw / 2, this.W - lw, y1 - y0 - lw);
+			}
+		}
 		if (!this.hover) return;
 		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 		const xDev = Math.floor(this.hover.x * dpr);
@@ -2304,24 +2386,17 @@ export class GraphRenderer
 			if (row.collapsed || !probed) continue;
 			const top = row.y0 + row.strip, bottom = row.y0 + row.plotH, h = bottom - top;
 			if (h <= 0) continue;
-			const health = s.recentHealth(row.ttl, now);
-			if (!health || (health.n === 0 && health.replies === 0))
-			{
-				ctx.fillStyle = '#24242e';
-				ctx.fillRect(0, top, W, h);
-				continue;
-			}
+			const lamp = healthLamp(s.recentHealth(row.ttl, now), bad, worse);
 			let red = 0;
-			if (health.lost > 0) red = Math.min(h, Math.max(Math.round(2 * dpr), Math.round(health.lost / health.n * h)));
+			if (lamp.lost > 0) red = Math.min(h, Math.max(Math.round(2 * dpr), Math.round(lamp.lost * h)));
 			if (red < h)
 			{
-				ctx.fillStyle = health.overdue || health.avg == null ? '#4a4a58'
-					: cssOf(health.avg >= worse ? C.worse : health.avg >= bad ? C.bad : C.good);
+				ctx.fillStyle = lamp.color;
 				ctx.fillRect(0, top + red, W, h - red);
 			}
 			if (red > 0)
 			{
-				ctx.fillStyle = cssOf(C.lost);
+				ctx.fillStyle = LAMP_LOST;
 				ctx.fillRect(0, top, W, red);
 			}
 		}
@@ -2370,6 +2445,12 @@ export class GraphRenderer
 		const xDev = c - lc;
 		const ms = this.msPerCol;
 		const s = row.session;
+		// Whether the session was not monitoring at this column (before it started, after it ended, or in a gap), as the
+		// bars show it (see _computeColumns).
+		let outside = c < Math.floor(s.meta.startMs / ms) || (s.meta.endMs != null && c > Math.floor(s.meta.endMs / ms));
+		if (!outside && s.meta.gaps)
+			for (const [g0, g1] of s.meta.gaps)
+				if (c >= Math.ceil(g0 / ms) && c <= Math.floor(g1 / ms) - 1) { outside = true; break; }
 		let d = this._col(s, ms, row.ttl, c);
 		let filled = false;
 		if (!d || d.n[d.i] === 0)
@@ -2396,6 +2477,7 @@ export class GraphRenderer
 			isDestination: false,
 			// The gray area at the live edge: pings sent here have not been answered (or timed out) yet.
 			pending: !(d && d.n[d.i] > 0) && xDev >= row.pendX0 && xDev <= row.pendX1,
+			outside,
 		};
 		if (d && d.n[d.i] > 0)
 		{

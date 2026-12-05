@@ -46,6 +46,8 @@ export const C = {
 	pending: rgb(26, 26, 32),
 	collapsed: rgb(12, 12, 15),
 	outside: rgb(12, 12, 20),
+	// Diagonal lines over `outside`, so that times when a host was not monitored differ from pings awaiting a reply.
+	outsideHatch: rgb(30, 30, 46),
 	separator: rgb(48, 48, 58),
 	marker: rgb(0, 200, 255),
 	destMarker: rgb(230, 0, 230),
@@ -62,7 +64,9 @@ export const ADDRESS_PALETTE = [
 const ADDRESS_PALETTE_DIM = ADDRESS_PALETTE.map(c => mix(c, C.bg, 0.6));
 
 /*
- * Per-frame parameters shared by all rows: { W, H, lcMod, dash, voidL, voidR }
+ * Per-frame parameters shared by all rows: { W, H, lcMod, dash, voidL, voidR, hatchP, hatchW, hatchOff }
+ * hatchP / hatchW are the period and line width of the hatching of columns outside a session; hatchOff is the left
+ * column's absolute number modulo hatchP, so that the hatching moves with the data.
  * View columns x < voidL or x > voidR lie before the oldest or after the newest data: both backends leave them
  * transparent, so that the starfield canvas behind the bars shows through.
  * Per-row parameters (fields of each row object):
@@ -90,7 +94,7 @@ precision highp float;
 precision highp int;
 precision highp usampler2D;
 uniform usampler2D uCols;
-uniform int uW, uH, uLcMod, uDash, uVoidL, uVoidR;
+uniform int uW, uH, uLcMod, uDash, uVoidL, uVoidR, uHatchP, uHatchW, uHatchOff;
 uniform int uTexRow, uY0, uPlotH, uStrip, uCollapsed, uYWorse, uYBad, uPendX0, uPendX1;
 out vec4 o;
 ${glArray('PALETTE', ADDRESS_PALETTE)}
@@ -119,7 +123,7 @@ void main()
 	}
 	int marker = (st >> ${STATE_MARKER_SHIFT}) & 3;
 	if (marker != 0 && ((y - uStrip) / uDash) % 2 == 0) { o = marker == 1 ? ${glColor(C.marker)} : ${glColor(C.destMarker)}; return; }
-	if (kind == ${KIND_OUTSIDE}) { o = ${glColor(C.outside)}; return; }
+	if (kind == ${KIND_OUTSIDE}) { o = (x + uHatchOff + uH - 1 - int(gl_FragCoord.y)) % uHatchP < uHatchW ? ${glColor(C.outsideHatch)} : ${glColor(C.outside)}; return; }
 	if (kind == ${KIND_LOST}) { o = ${glColor(C.lost)}; return; }
 	vec4 zone = y < uYWorse ? ${glColor(C.bgWorse)} : y < uYBad ? ${glColor(C.bgBad)} : ${glColor(C.bg)};
 	if (kind == ${KIND_EMPTY}) { o = (x >= uPendX0 && x <= uPendX1) ? ${glColor(C.pending)} : zone; return; }
@@ -130,7 +134,7 @@ void main()
 	else o = zone;
 }`;
 
-const UNIFORMS = ['uCols', 'uW', 'uH', 'uLcMod', 'uDash', 'uVoidL', 'uVoidR', 'uTexRow', 'uY0', 'uPlotH', 'uStrip', 'uCollapsed',
+const UNIFORMS = ['uCols', 'uW', 'uH', 'uLcMod', 'uDash', 'uVoidL', 'uVoidR', 'uHatchP', 'uHatchW', 'uHatchOff', 'uTexRow', 'uY0', 'uPlotH', 'uStrip', 'uCollapsed',
 	'uYWorse', 'uYBad', 'uPendX0', 'uPendX1', 'uRect', 'uSize'];
 
 export class GlBars
@@ -272,6 +276,9 @@ export class GlBars
 		gl.uniform1i(u.uH, fp.H);
 		gl.uniform1i(u.uLcMod, fp.lcMod);
 		gl.uniform1i(u.uDash, fp.dash);
+		gl.uniform1i(u.uHatchP, fp.hatchP);
+		gl.uniform1i(u.uHatchW, fp.hatchW);
+		gl.uniform1i(u.uHatchOff, fp.hatchOff);
 		gl.uniform1i(u.uVoidL, fp.voidL);
 		gl.uniform1i(u.uVoidR, fp.voidR);
 		gl.uniform2f(u.uSize, fp.W, fp.H);
@@ -506,6 +513,15 @@ export class CpuBars
 				const x = events[e];
 				px[base + x] = colorAt(x, y, zone);
 			}
+		}
+		// Hatching of columns outside the session (see C.outsideHatch), on diagonals of the whole canvas.
+		const { hatchP, hatchW } = fp;
+		for (let x = 0; x < w; x++)
+		{
+			if (solid[x] !== C.outside) continue;
+			const d = x0 + x + fp.hatchOff + yTop + top;
+			for (let y = plotTop; y < plotBottom; y++)
+				if ((d + y) % hatchP < hatchW) px[(top + y) * w + x] = C.outsideHatch;
 		}
 		// Route change markers: dashed vertical lines over everything except the address strip.
 		const dash = fp.dash;

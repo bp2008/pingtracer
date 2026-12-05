@@ -99,8 +99,10 @@ export default {
 		config: { type: Object, default: null },
 		/** While viewing a saved session, zoom changes are not remembered as the user's preferred live zoom. */
 		historyMode: { type: Boolean, default: false },
+		/** The id of the session whose rows are highlighted (hovered in the list of a program's hosts), or null. */
+		highlightSession: { type: Number, default: null },
 	},
-	emits: ['viewChanged'],
+	emits: ['viewChanged', 'hoverSession'],
 	data()
 	{
 		return {
@@ -143,6 +145,10 @@ export default {
 		},
 	},
 	watch: {
+		highlightSession(id)
+		{
+			if (this.renderer) this.renderer.setHighlight(id);
+		},
 		tip: {
 			flush: 'post',
 			handler()
@@ -168,6 +174,7 @@ export default {
 	created()
 	{
 		this.renderer = null;
+		this.hoveredSession = null;
 		this.raf = 0;
 		/** The pointer pressed on the graph: a click or tap until it moves, then a drag that pans. */
 		this.drag = null;
@@ -203,6 +210,7 @@ export default {
 			serverNow: () => socket.serverNow(),
 			onViewChanged: () => this.emitView(true),
 		});
+		this.renderer.setHighlight(this.highlightSession);
 		this.exposeDiagnostics();
 		const saved = parseInt(storageGet(ZOOM_STORAGE_KEY), 10);
 		if (isValidZoom(saved)) this.renderer.msPerCol = saved;
@@ -405,7 +413,7 @@ export default {
 			{
 				const succ = info.n - info.lost;
 				let value, cls = '';
-				if (info.n === 0) { value = info.pending ? 'waiting' : 'no data'; cls = 'muted'; }
+				if (info.n === 0) { value = info.pending ? 'waiting' : info.outside ? 'not monitored' : 'no data'; cls = 'muted'; }
 				else if (succ === 0) { value = info.n === 1 ? 'lost' : `${info.n}/${info.n} lost`; cls = 'bad'; }
 				else
 				{
@@ -720,12 +728,22 @@ export default {
 			this.mouse = null;
 			this.tip = null;
 			this.renderer.setHover(null, null);
+			this.emitHoverSession(null);
 		},
 		hoverAt(p)
 		{
 			this.mouse = p;
 			this.renderer.setHover(p.x, p.y);
 			this.updateTip();
+			const row = this.renderer.rowAt(p.y * this.renderer.dpr);
+			this.emitHoverSession(row ? row.session.id : null);
+		},
+		/** Says which session's rows the mouse is over (or null), when that changes. */
+		emitHoverSession(id)
+		{
+			if (id === this.hoveredSession) return;
+			this.hoveredSession = id;
+			this.$emit('hoverSession', id);
 		},
 		onWheel(e)
 		{
@@ -828,7 +846,8 @@ export default {
 			const succ = info.n - info.lost;
 			if (info.n === 0)
 			{
-				value = info.pending ? 'Waiting for a reply…' : info.row.collapsed ? 'This hop does not answer pings' : 'No data';
+				value = info.pending ? 'Waiting for a reply…' : info.row.collapsed ? 'This hop does not answer pings'
+					: info.outside ? 'Not monitored at this time' : 'No data';
 				valueClass = 'muted';
 			}
 			else if (succ === 0)

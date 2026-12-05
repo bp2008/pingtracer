@@ -441,8 +441,12 @@ export default {
 	bottom: 0;
 	background: rgba(0, 0, 0, 0.6);
 	display: flex;
-	align-items: center;
+	/* A fixed distance from the top, so that the dialog does not move when its height changes (switching between hosts
+	   and a program, for example). */
+	align-items: flex-start;
 	justify-content: center;
+	padding-top: min(40px, 5vh);
+	box-sizing: border-box;
 	z-index: 1000;
 }
 
@@ -452,7 +456,7 @@ export default {
 	border-radius: 6px;
 	width: 600px;
 	max-width: 95vw;
-	max-height: 90vh;
+	max-height: calc(100vh - 2 * min(40px, 5vh));
 	display: flex;
 	flex-direction: column;
 	color: #e0e0e0;

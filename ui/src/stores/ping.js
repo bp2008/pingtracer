@@ -6,6 +6,43 @@ import dataStore from '@/library/DataStore';
 /** How long an error notice stays on screen. */
 const ERROR_TOAST_MS = 8000;
 
+/** How long the traffic of each host of a monitored program is remembered, for the chart in the list of its hosts. */
+const FLOW_HISTORY_MS = 60000;
+
+/**
+ * guid -> ip -> [{ t, sent, recv }] (bytes per second, oldest first): the traffic of each host of a monitored program
+ * over the last minute, from the processFlows messages.  Not reactive: read it when a processFlows message changes.
+ */
+const flowHistory = new Map();
+
+function recordFlowHistory(m)
+{
+	if (!m.active || !m.tracing) { flowHistory.delete(m.guid); return; }
+	let byIp = flowHistory.get(m.guid);
+	if (!byIp) flowHistory.set(m.guid, byIp = new Map());
+	const t = Date.now();
+	for (const f of m.flows)
+	{
+		let list = byIp.get(f.ip);
+		if (!list) byIp.set(f.ip, list = []);
+		list.push({ t, sent: f.sentBps, recv: f.recvBps });
+	}
+	for (const [ip, list] of byIp)
+	{
+		let i = 0;
+		while (i < list.length && list[i].t < t - FLOW_HISTORY_MS) i++;
+		if (i > 0) list.splice(0, i);
+		if (list.length === 0) byIp.delete(ip);
+	}
+}
+
+/** The traffic of one host of a monitored program over the last minute (see flowHistory), oldest first. */
+export function flowHistoryOf(guid, ip)
+{
+	const byIp = flowHistory.get(guid);
+	return (byIp && byIp.get(ip)) || [];
+}
+
 const IDLE_STATUS = Object.freeze({ status: 'Idle', isRunning: false, starting: false, loading: false, sent: 0, lost: 0 });
 
 /**
@@ -58,6 +95,7 @@ export const usePingStore = defineStore('ping', () =>
 			socket.on('hello', (m) => { features.value = m.features || {}; });
 			socket.on('processFlows', (m) =>
 			{
+				recordFlowHistory(m);
 				const next = { ...processFlows.value };
 				if (m.active) next[m.guid] = m; else delete next[m.guid];
 				processFlows.value = next;
@@ -70,6 +108,7 @@ export const usePingStore = defineStore('ping', () =>
 				// The server sends every status again; one that restarted knows nothing of runs it has not resumed.
 				statuses.value = {};
 				processFlows.value = {};
+				flowHistory.clear();
 			});
 			socket.on('configurations', (m) =>
 			{
