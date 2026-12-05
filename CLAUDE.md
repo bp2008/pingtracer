@@ -2,7 +2,7 @@
 
 ## Git
 
-- This is the `tauri` branch (the Rust/Tauri port). Work and commit directly on it unless the user says otherwise. Do not create feature branches or worktrees for routine changes.
+- `master` is PingTracer 3 (Rust/Tauri). Work and commit directly on it unless the user says otherwise. Do not create feature branches or worktrees for routine changes.
 - Never push unless asked.
 
 ## Layout

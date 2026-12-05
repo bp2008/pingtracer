@@ -831,14 +831,17 @@ fn main() {
 			open_startup_folder
 		])
 		.setup(move |app| {
+			let app_name = format!("PingTracer {}", app.package_info().version);
 			let title = match startup_options.hosts.len() {
-				0 => "PingTracer".to_string(),
-				_ => format!("PingTracer - {}", startup_options.hosts.iter().map(|h| h.name.as_str()).collect::<Vec<_>>().join(", ")),
+				0 => app_name,
+				_ => format!("{app_name} - {}", startup_options.hosts.iter().map(|h| h.name.as_str()).collect::<Vec<_>>().join(", ")),
 			};
 			let monitors = app.available_monitors().unwrap_or_default();
 			let place = startup_options.location.filter(|r| monitors.is_empty() || window_frame::is_on_a_monitor(&monitors, *r));
 			let mut b = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
 				.title(title)
+				// The user interface is dark only (for now), so the title bar is too, whatever the system's theme.
+				.theme(Some(tauri::Theme::Dark))
 				.min_inner_size(160.0, 60.0)
 				.inner_size(1280.0, 800.0)
 				.decorations(!startup_options.graphs_only);
