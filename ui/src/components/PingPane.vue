@@ -1,6 +1,6 @@
 <template>
-	<div class="pane" :class="{ active: isActive && multiple }" @pointerdown.capture="activate" @focusin="activate">
-		<ToolBar :configurations="store.configurations" :statuses="store.statuses" :selectedConfigGuid="pane.guid"
+	<div class="pane" :class="{ active: isActive && multiple && !layout.graphsOnly }" @pointerdown.capture="activate" @focusin="activate">
+		<ToolBar v-if="!layout.graphsOnly" :configurations="store.configurations" :statuses="store.statuses" :selectedConfigGuid="pane.guid"
 			:isRunning="status.isRunning" :starting="status.starting" :status="status.status" :sentCount="status.sent" :lostCount="status.lost"
 			:connected="store.connected" :viewingHistory="viewingHistory" :canClose="multiple" :canSplit="!standalone" :view="view"
 			@selectConfig="selectConfig" @start="store.start(pane.guid)" @stop="store.stop(pane.guid)"

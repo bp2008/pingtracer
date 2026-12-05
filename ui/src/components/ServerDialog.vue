@@ -63,11 +63,10 @@
 							title="Run PingTracer as a Windows service, so it keeps monitoring when nobody is signed in and starts with the computer.">Install…</button>
 					</div>
 					<p v-if="svc.supported && svc.state === 'notInstalled'" class="help">Install PingTracer as a Windows service to keep monitoring
-						when this window is closed and when nobody is signed in, from the moment the computer starts. This window then shows the
-						service's graphs, just as now.</p>
-					<p v-else-if="svc.ours" class="help">{{ store.desktop.mode === 'client' ? 'This window shows the service\'s graphs. ' : '' }}The service
-						starts with the computer and restarts by itself if it fails. Stop it to replace PingTracer.exe with a new version, then start
-						it again.</p>
+						when no PingTracer window is open and when nobody is signed in, from the moment the computer starts. PingTracer windows then
+						show the service's graphs, just as now.</p>
+					<p v-else-if="svc.ours" class="help">{{ serviceHelp }} The service starts with the computer and restarts by itself if it fails.
+						Stop it to replace PingTracer.exe with a new version, then start it again.</p>
 					<div v-if="svc.ours && !svc.exeMatches && svc.exe" class="notice">
 						The service runs a different copy of PingTracer:
 						<div class="path">{{ svc.exe }}</div>
@@ -123,20 +122,23 @@ export default {
 		serviceRunning() { return this.svc && (this.svc.state === 'running' || this.svc.state === 'starting'); },
 		intro()
 		{
+			const browser = 'Any browser on this computer can also show it at this address:';
 			if (this.store.desktop?.mode === 'client')
-				return 'PingTracer runs as a Windows service, which keeps monitoring when this window is closed and when nobody is signed in. '
-					+ 'Any browser on this computer can also show it at this address:';
-			return 'PingTracer monitors while this window is open. Any browser on this computer can also show it at this address:';
+				return this.store.headless
+					? 'The PingTracer background service monitors; this window shows its graphs. ' + browser
+					: 'Another PingTracer window monitors; this window shows its graphs, and takes over if that window closes. ' + browser;
+			return 'This window monitors while it is open; other PingTracer windows show its graphs, and one of them takes over if it closes. ' + browser;
+		},
+		serviceHelp()
+		{
+			if (this.store.desktop?.mode === 'client' && this.store.headless) return 'The service monitors now.';
+			if (this.serviceRunning) return 'The service takes over monitoring when the PingTracer windows are closed.';
+			return 'While the service is stopped, PingTracer monitors only while a window is open.';
 		},
 		webStatus()
 		{
 			const w = this.web;
-			if (!w)
-			{
-				if (this.store.desktop?.mode === 'client' && this.svc && !this.serviceRunning)
-					return { color: 'bad', text: 'The service is stopped. Start it to monitor and to use the web interface.' };
-				return { color: 'gray', text: 'Not connected to PingTracer.' };
-			}
+			if (!w) return { color: 'gray', text: 'Not connected to PingTracer.' };
 			const ls = w.listeners || [];
 			if (ls.length === 0)
 				return { color: 'bad', text: 'Not listening: none of the chosen network interfaces has an address. Change the network access.' };
@@ -267,15 +269,16 @@ export default {
 		{
 			const d = this.store.desktop;
 			const message = 'PingTracer will be installed as a Windows service that starts with the computer and keeps monitoring when '
-				+ 'nobody is signed in. It uses the same data folder, configurations and web interface as now:\n\n' + d.dataFolder
+				+ 'no PingTracer window is open and when nobody is signed in. While a window monitors, the service waits, and it takes over '
+				+ 'when the windows close. It uses the same data folder, configurations and web interface as now:\n\n' + d.dataFolder
 				+ '\n\nThe service runs PingTracer from its current location, so do not move or delete it while the service is installed '
 				+ '(stop the service to replace it with a new version):\n\n' + d.exe + '\n\nThis needs administrator rights. Continue?';
 			if (confirm(message)) this.run('install', 'Installing…');
 		},
 		uninstall()
 		{
-			const message = 'The background service will be stopped and removed. PingTracer will then monitor from this window again, '
-				+ 'only while it is open. This needs administrator rights. Continue?';
+			const message = 'The background service will be stopped and removed. PingTracer will then monitor only while a PingTracer '
+				+ 'window is open (an open window takes over at once). This needs administrator rights. Continue?';
 			if (confirm(message)) this.run('uninstall', 'Uninstalling…');
 		},
 		migrate()

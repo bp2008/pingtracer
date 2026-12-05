@@ -49,6 +49,7 @@ libc = "0.2"
 # service control manager, named pipe security, network adapters (GetAdaptersAddresses) and running elevated.
 windows-sys = { version = "0.61", features = [
 	"Win32_Foundation",
+	"Win32_Graphics_Dwm",
 	"Win32_System_Diagnostics_Etw",
 	"Win32_System_Diagnostics_ToolHelp",
 	"Win32_System_Services",
@@ -66,6 +67,9 @@ windows-sys = { version = "0.61", features = [
 	"Win32_System_Time",
 	"Win32_UI_WindowsAndMessaging",
 ] }
+# COM interfaces, for the shortcuts in the Startup folder (IShellLinkW).  Already compiled in for Tauri (tao), which
+# enables every feature listed here except Win32_Storage_FileSystem (needed for IShellLinkW::GetPath).
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_Storage_FileSystem"] }
 
 [profile.release]
 # Fast and fairly small: whole-program optimization in one unit, speed-oriented code, no unwinding tables, symbols

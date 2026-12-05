@@ -1,8 +1,9 @@
-//! The local link between a PingTracer that runs without a window (the background service, or `--service` in a terminal)
-//! and the PingTracer windows on the same computer: a named pipe on Windows, a Unix socket in the data folder elsewhere.
+//! The local link between the PingTracer that monitors a data folder (the one holding its lock: a window, the background
+//! service, or `--service` in a terminal) and the other PingTracer windows using that data folder on the same computer: a
+//! named pipe on Windows, a Unix socket in the data folder elsewhere.
 //!
-//! A window that finds a service for its data folder does not monitor by itself; it connects through this link and passes
-//! its page's messages along, so the page works exactly as when the window monitors by itself.  A client of the link is a
+//! A window that finds another PingTracer monitoring its data folder does not monitor by itself; it connects through this
+//! link and passes its page's messages along, so the page works exactly as when the window monitors by itself.  A client of the link is a
 //! local client of the hub (like the window's own page), so it may also change where the web interface listens, which a
 //! browser may not.
 //!
@@ -66,7 +67,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(u8, Vec<
 	Ok((head[0], payload))
 }
 
-// ----- The server (in the service) -----
+// ----- The server (in the PingTracer that monitors) -----
 
 /// Sends a hub client's messages over the link.  `blocking_send` makes the client's sender thread wait while the window
 /// reads slowly, so messages pile up in the client's queue, which batches live results and has a limit.
@@ -199,11 +200,24 @@ mod platform {
 		connections: Arc<Mutex<HashMap<u64, tokio::task::AbortHandle>>>,
 	) -> io::Result<JoinHandle<()>> {
 		let sd = security_descriptor()?;
-		// Created here (in the runtime) so that an error is reported to the caller.
-		let first = tauri::async_runtime::block_on(async { create(&name, &sd, true) })?;
-		logger::info(format!("Accepting PingTracer windows on {name}"));
 		Ok(tauri::async_runtime::spawn(async move {
-			let mut server = first;
+			// The PingTracer that monitored before this one may still be closing its pipe for a moment after it released the
+			// data folder.
+			let started = std::time::Instant::now();
+			let mut said = false;
+			let mut server = loop {
+				match create(&name, &sd, true) {
+					Ok(s) => break s,
+					Err(e) => {
+						if !said && started.elapsed() > std::time::Duration::from_secs(3) {
+							logger::debug("Unable to accept PingTracer windows yet", e);
+							said = true;
+						}
+						tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+					}
+				}
+			};
+			logger::info(format!("Accepting PingTracer windows on {name}"));
 			loop {
 				if let Err(e) = server.connect().await {
 					logger::debug("Local link", e);
@@ -282,12 +296,12 @@ mod platform {
 
 // ----- The client (in a window) -----
 
-/// Connects to the service (or headless instance) for a data folder.
+/// Connects to the PingTracer that monitors a data folder.
 pub async fn connect(data_folder: &Path) -> io::Result<impl AsyncRead + AsyncWrite + Send + 'static> {
 	platform::connect(&endpoint_name(data_folder)).await
 }
 
-/// True if a PingTracer without a window serves this data folder.
+/// True if another PingTracer monitors this data folder and answers.
 pub fn is_served(data_folder: &Path) -> bool {
 	tauri::async_runtime::block_on(async { connect(data_folder).await.is_ok() })
 }

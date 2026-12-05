@@ -3,7 +3,8 @@ import { ref, watch } from 'vue';
 
 /**
  * The page's layout: a tree of panes, each showing one configuration (or a saved session), split side by side or one
- * above the other with draggable borders.  Kept in localStorage, so each browser has its own layout.
+ * above the other with draggable borders.  Kept in localStorage, so each browser has its own layout, except in a window
+ * whose command line gave its layout (see useTemporary).
  *
  * This grid is an experiment (see ui-roadmap.md), shown at #/panes; the overview of waterfalls (OverviewPage) is the homepage.
  *
@@ -48,8 +49,48 @@ export const useLayoutStore = defineStore('layout', () =>
 	const activePaneId = ref(null);
 	/** paneId -> { onKeyDown(e) } registered by mounted panes. */
 	const handlers = new Map();
+	/** False while the layout is one the window's command line gave, which is not saved. */
+	const persist = ref(true);
+	/** Only the graphs are shown: no header, banners or pane toolbars (`-m`, or the G key). */
+	const graphsOnly = ref(false);
 
-	watch(root, (r) => storageSet(STORAGE_KEY, JSON.stringify(r)), { deep: true });
+	watch(root, (r) => { if (persist.value) storageSet(STORAGE_KEY, JSON.stringify(r)); }, { deep: true });
+
+	/**
+	 * Shows a layout of configurations without saving it, so that the layout of windows opened without arguments is kept.
+	 * `node`: { pane: n } or { dir, sizes, children } as the window's options give it; `guids[n - 1]` is the configuration of
+	 * pane n.
+	 */
+	function useTemporary(node, guids)
+	{
+		const convert = (n) => n && Array.isArray(n.children)
+			? { type: 'split', dir: n.dir, sizes: n.sizes, children: n.children.map(convert) }
+			: { type: 'pane', guid: (n && n.pane > 0 && guids[n.pane - 1]) || null, file: null };
+		persist.value = false;
+		isNew.value = false;
+		root.value = sanitize(convert(node)) || makePane();
+		activePaneId.value = null;
+	}
+
+	/**
+	 * The layout for a command line: { layout, guids }, where `layout` is as useTemporary takes it and `guids` lists the
+	 * configuration of each pane in order (empty panes are pane 0).
+	 */
+	function describe()
+	{
+		const guids = [];
+		const convert = (n) =>
+		{
+			if (n.type === 'pane')
+			{
+				if (!n.guid) return { pane: 0 };
+				guids.push(n.guid);
+				return { pane: guids.length };
+			}
+			return { dir: n.dir, sizes: n.sizes.slice(), children: n.children.map(convert) };
+		};
+		return { layout: convert(root.value), guids };
+	}
 
 	/** Calls fn(node, parent, index) for every node. */
 	function walk(fn, node = root.value, parent = null, index = -1)
@@ -147,5 +188,5 @@ export const useLayoutStore = defineStore('layout', () =>
 		if (f && f.node.type === 'pane') Object.assign(f.node, patch);
 	}
 
-	return { root, isNew, activePaneId, handlers, panes, find, split, close, setSizes, paneCount, setPane };
+	return { root, isNew, activePaneId, handlers, graphsOnly, panes, find, split, close, setSizes, paneCount, setPane, useTemporary, describe };
 });

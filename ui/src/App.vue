@@ -1,6 +1,13 @@
 <template>
 	<div class="app">
-		<div class="header">
+		<!-- Graphs only: a bar at the top edge, shown when the mouse reaches it, to move the window or bring the controls back. -->
+		<div v-if="layout.graphsOnly" class="go-zone">
+			<div class="go-bar" :data-tauri-drag-region="isDesktop ? '' : null" title="Drag to move the window">
+				<span class="go-title" :data-tauri-drag-region="isDesktop ? '' : null">PingTracer</span>
+				<button class="hbtn" @click="toggleGraphsOnly" title="Show the title bar, menus and toolbars again (G)">Show controls</button>
+			</div>
+		</div>
+		<div v-if="!layout.graphsOnly" class="header">
 			<span class="app-name">PingTracer</span>
 			<nav class="nav">
 				<a href="#/" :class="{ on: route.view === 'overview' }" title="Every running configuration at a glance">{{ route.view === 'config' ? '‹ Overview' : 'Overview' }}</a>
@@ -10,18 +17,17 @@
 				{{ store.runningCount === 0 ? 'Nothing running' : store.runningCount === 1 ? '1 configuration running' : `${store.runningCount} configurations running` }}
 			</span>
 			<span class="spacer"></span>
+			<button class="hbtn" @click="toggleGraphsOnly" title="Show only the graphs: no title bar, menus or toolbars (G)">⛶</button>
 			<button class="hbtn" @click="toggleLog" title="Show or hide the event log (L)">Log<span v-if="unreadLog" class="badge">{{ unreadLog }}</span></button>
 			<button v-if="isDesktop" class="hbtn" @click="showServer = true" title="The web interface's address and network access, the background service, and the data folder">Web &amp; service</button>
+			<button v-if="isDesktop && store.desktop?.startupSupported" class="hbtn" @click="showStartup = true"
+				title="Open PingTracer windows like this one when you sign in, and this window's command line">Startup</button>
 			<button class="hbtn" @click="showSettings = true" title="Settings">⚙<span class="hlabel"> Settings</span></button>
 			<button class="hbtn" @click="showHelp = true" title="Graph controls and legend (?)">?</button>
 			<span class="conn" :class="{ ok: store.connected }" :title="store.connected ? 'Connected to PingTracer' : 'Not connected — retrying…'"></span>
 		</div>
 
-		<div v-if="serviceStopped" class="banner">
-			The PingTracer service is {{ svc.state === 'stopping' ? 'stopping' : 'stopped' }}, so nothing is being monitored.
-			<button class="hbtn" :disabled="startingService || svc.state === 'stopping'" @click="startService">{{ startingService ? 'Starting…' : 'Start the service' }}</button>
-		</div>
-		<div v-else-if="offerMigration" class="banner">
+		<div v-if="offerMigration && !layout.graphsOnly" class="banner">
 			The PingTracer service runs a different copy of PingTracer: <span class="banner-path">{{ svc.exe }}</span>
 			<button class="hbtn" @click="showServer = true">Use this copy…</button>
 			<button class="hbtn" @click="migrationDismissed = true">Not now</button>
@@ -49,6 +55,7 @@
 						<tr><td><kbd>Home</kbd></td><td>Jump to the start</td></tr>
 						<tr><td><kbd>F</kbd></td><td>Fit everything on screen</td></tr>
 						<tr><td><kbd>L</kbd></td><td>Show / hide the event log</td></tr>
+						<tr><td><kbd>G</kbd>, ⛶</td><td>Graphs only: hide the title bar, menus and toolbars. Point at the top edge of the window to move it or bring them back.</td></tr>
 						<tr><td>◫ ⊟ ✕ in a pane's toolbar</td><td>Split the pane (a new pane to the right or below) or close it. Drag the borders between panes to resize them. Keys go to the pane last clicked.</td></tr>
 						<tr><td>☰ in a pane's toolbar</td><td>The controls that do not fit in a narrow pane.</td></tr>
 					</table>
@@ -77,6 +84,7 @@
 
 		<SettingsDialog v-if="showSettings" :settings="store.settings" @close="showSettings = false" @save="onSaveSettings" />
 		<ServerDialog v-if="showServer" @close="showServer = false" />
+		<StartupDialog v-if="showStartup" :view="route.view" :singleGuid="route.view === 'config' ? route.guid : null" @close="showStartup = false" />
 
 		<div class="toasts">
 			<div v-for="e in store.errors" :key="e.id" class="toast" role="alert" title="Click to dismiss" @click="store.dismissError(e.id)">
@@ -93,7 +101,8 @@ import PingPane from '@/components/PingPane.vue';
 import LogViewer from '@/components/LogViewer.vue';
 import SettingsDialog from '@/components/SettingsDialog.vue';
 import ServerDialog from '@/components/ServerDialog.vue';
-import { isDesktop, serviceCommand } from '@/library/desktop';
+import StartupDialog from '@/components/StartupDialog.vue';
+import { isDesktop, windowOptions, setGraphsOnly } from '@/library/desktop';
 import { usePingStore } from '@/stores/ping';
 import { useLayoutStore } from '@/stores/layout';
 
@@ -114,7 +123,7 @@ function parseRoute()
  */
 export default {
 	name: 'App',
-	components: { LayoutView, OverviewPage, PingPane, LogViewer, SettingsDialog, ServerDialog },
+	components: { LayoutView, OverviewPage, PingPane, LogViewer, SettingsDialog, ServerDialog, StartupDialog },
 	setup()
 	{
 		return { store: usePingStore(), layout: useLayoutStore() };
@@ -125,9 +134,11 @@ export default {
 			showLog: false,
 			showSettings: false,
 			showServer: false,
+			showStartup: false,
 			showHelp: false,
 			isDesktop,
-			startingService: false,
+			/** What this window's command line asked it to show (see desktop.js windowOptions), until it is shown. */
+			pendingOptions: null,
 			/** The user said "Not now" to moving the service to this copy of PingTracer. */
 			migrationDismissed: false,
 			logSeen: 0,
@@ -139,12 +150,6 @@ export default {
 	computed: {
 		unreadLog() { return this.showLog ? 0 : Math.max(0, Math.min(99, this.store.logMessages.length - this.logSeen)); },
 		svc() { return this.store.desktop?.service || null; },
-		/** This window is a client of the background service, which is not running. */
-		serviceStopped()
-		{
-			const s = this.svc;
-			return this.store.desktop?.mode === 'client' && s?.ours && (s.state === 'stopped' || s.state === 'stopping');
-		},
 		/** The service runs another copy of PingTracer (an older version, say): offer to move it to this one. */
 		offerMigration()
 		{
@@ -158,6 +163,7 @@ export default {
 		},
 	},
 	watch: {
+		'store.configurationsLoaded'() { this.applyOptions(); },
 		route: {
 			immediate: true,
 			handler(r)
@@ -192,6 +198,21 @@ export default {
 	},
 	mounted()
 	{
+		if (isDesktop)
+		{
+			windowOptions().then((o) =>
+			{
+				if (o.graphsOnly) this.layout.graphsOnly = true;
+				if (o.hosts && o.hosts.length)
+				{
+					// Panes, not the overview, until the configurations are known.
+					this.layout.useTemporary({ pane: 0 }, []);
+					location.hash = '#/panes';
+					this.pendingOptions = o;
+					this.applyOptions();
+				}
+			}).catch(err => console.error('window_options', err));
+		}
 		this.store.connect();
 		window.addEventListener('beforeunload', this.onUnload);
 		window.addEventListener('keydown', this.onGlobalKey);
@@ -206,6 +227,48 @@ export default {
 	},
 	methods: {
 		onUnload() { this.store.disconnect(); },
+		/**
+		 * Shows what the window's command line asked for, once the configurations are known: each `-h` is found by display
+		 * name or host (preferring one whose IPv4 / trace route settings match), or created, as PingTracer 2 did.  The layout
+		 * is not saved, so windows opened without arguments keep theirs.
+		 */
+		async applyOptions()
+		{
+			const o = this.pendingOptions;
+			if (!o || !this.store.configurationsLoaded) return;
+			this.pendingOptions = null;
+			const list = this.store.configurations;
+			const same = (a, b) => (a || '').trim().toLowerCase() === (b || '').trim().toLowerCase();
+			const hostString = (c) => (c.hosts || []).join(', ');
+			const guids = [];
+			for (const h of o.hosts)
+			{
+				const fits = (c) => (h.preferIPv4 == null || c.preferIPv4 === h.preferIPv4) && (h.doTraceRoute == null || c.doTraceRoute === h.doTraceRoute);
+				const byName = (c) => same(c.displayName, h.name);
+				const byHost = (c) => same(hostString(c), h.name) || same((c.hosts || []).join(' '), h.name);
+				let c = list.find(c => byName(c) && fits(c)) || list.find(c => byHost(c) && fits(c)) || list.find(byName) || list.find(byHost);
+				let guid = c ? c.guid : null;
+				if (!guid && h.name.trim())
+				{
+					const config = { guid: '', displayName: h.name.trim(), hosts: [h.name.trim()] };
+					if (h.preferIPv4 != null) config.preferIPv4 = h.preferIPv4;
+					if (h.doTraceRoute != null) config.doTraceRoute = h.doTraceRoute;
+					guid = await this.store.saveConfig(config);
+				}
+				guids.push(guid);
+			}
+			this.layout.useTemporary(o.layout, guids);
+			location.hash = '#/panes';
+			if (o.start)
+				for (const g of new Set(guids.filter(Boolean)))
+					if (!this.store.statusOf(g).isRunning) this.store.start(g);
+		},
+		toggleGraphsOnly()
+		{
+			const on = !this.layout.graphsOnly;
+			this.layout.graphsOnly = on;
+			if (isDesktop) setGraphsOnly(on).catch(err => this.store.showError(String(err)));
+		},
 		onHashChange() { this.route = parseRoute(); },
 		openConfig(guid)
 		{
@@ -222,7 +285,7 @@ export default {
 		onGlobalKey(e)
 		{
 			// Route graph navigation keys to the active pane's graph even when it does not have focus (unless typing in a field or a dialog is open).
-			if (this.showSettings || this.showServer) return;
+			if (this.showSettings || this.showServer || this.showStartup) return;
 			const pane = this.route.view === 'overview' ? null : this.activePane();
 			if (pane && pane.dialogOpen()) return;
 			if (e.key === 'Escape' && this.showHelp) { this.showHelp = false; return; }
@@ -231,6 +294,7 @@ export default {
 			if (e.ctrlKey || e.altKey || e.metaKey) return;
 			if (e.key === '?') { this.showHelp = !this.showHelp; return; }
 			if (e.key === 'l' || e.key === 'L') { this.toggleLog(); return; }
+			if (e.key === 'g' || e.key === 'G') { this.toggleGraphsOnly(); return; }
 			// A focused graph handles its own keys.
 			if (t && t.closest && t.closest('.graph-view')) return;
 			if (pane) pane.onKeyDown(e);
@@ -245,14 +309,6 @@ export default {
 		{
 			this.showLog = false;
 			this.logSeen = this.store.logMessages.length;
-		},
-		async startService()
-		{
-			this.startingService = true;
-			try { await serviceCommand('start'); }
-			catch (err) { this.store.showError(String(err)); }
-			this.startingService = false;
-			this.store.refreshDesktop();
 		},
 		onSaveSettings(s)
 		{
@@ -337,6 +393,29 @@ export default {
 }
 .banner-path { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; word-break: break-all; }
 .conn.ok { background: #4c4; }
+
+/* Graphs only: the top edge of the window reveals a bar. */
+.go-zone {
+	position: fixed;
+	top: 0;
+	left: 0;
+	right: 0;
+	height: 6px;
+	z-index: 1500;
+}
+.go-zone:hover { height: auto; }
+.go-bar {
+	display: none;
+	align-items: center;
+	gap: 8px;
+	padding: 3px 8px;
+	background: rgba(17, 17, 24, 0.94);
+	border-bottom: 1px solid #2c2c3a;
+	font-size: 12px;
+	cursor: move;
+}
+.go-zone:hover .go-bar { display: flex; }
+.go-title { flex: 1; color: #b8bcd8; font-weight: 600; }
 
 .help { width: 600px; }
 .keys { border-collapse: collapse; margin-bottom: 14px; }

@@ -5,17 +5,18 @@
 //! the same messages, which the .NET build sends over its WebSocket.
 //!
 //! One executable, three ways to run:
-//! - The window (no arguments).  Normally it monitors by itself, and closing it stops monitoring.  When the background
-//!   service is installed for its data folder (or another PingTracer without a window serves that folder), the window
-//!   is a client of that one instead, through the local link (see local_link.rs), and works the same.
+//! - A window.  Any number of PingTracer processes, with or without windows, may use the same data folder.  The one that
+//!   holds the data folder's lock (`PingTracer.lock`) monitors: it pings, saves the data and runs the web server.  The
+//!   others are its clients, through the local link (see local_link.rs), and work the same.  When the one monitoring
+//!   ends, another takes the lock within a moment and monitors in its place.
 //! - `--service`: without a window, as the Windows service (see service.rs), or in a terminal until Ctrl+C.  Tauri and the
-//!   webview are never started in this mode.
+//!   webview are never started in this mode.  It waits for the lock, then monitors until it is stopped.
 //! - One of [`service::COMMANDS`]: installs or controls the service, and exits.  The window runs these elevated.
 //!
 //! Other arguments: `--data "folder"` uses that data folder instead of the usual one; `--port N` makes the web interface
 //! listen on that port without saving it (so does the environment variable PINGTRACER_WEB_PORT, so that a second copy
-//! with its own data folder can run beside the usual one); `--wait-for-lock` waits up to 30 seconds (instead of 1) for
-//! another PingTracer using the same data folder to exit.
+//! with its own data folder can run beside the usual one).  The window's own arguments (which configurations it shows,
+//! where, and how) are in window_args.rs.
 
 // In release builds, a Windows GUI program (no console window).  `cfg_attr` applies the attribute only when the condition
 // holds; `debug_assertions` is on in debug builds.
@@ -36,8 +37,11 @@ mod process_net;
 mod route_monitor;
 mod service;
 mod settings;
+mod startup;
 mod storage;
 mod web_server;
+mod window_args;
+mod window_frame;
 mod xml;
 
 use client::ClientSink;
@@ -46,12 +50,13 @@ use serde_json::json;
 use settings::{Settings, WindowParams};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use web_server::{WebFiles, WebServer};
+use window_args::{WindowArgsParser, WindowOptions};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 	m.lock().unwrap_or_else(|e| e.into_inner())
@@ -61,15 +66,19 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 struct Args {
 	data_folder: Option<String>,
-	wait_for_lock: bool,
 	service: bool,
 	command: Option<String>,
 	port: Option<u16>,
 	user_sid: Option<String>,
+	/// What the window shows, where and how (see window_args.rs).
+	window: WindowOptions,
+	/// Window arguments that could not be read.
+	window_errors: Vec<String>,
 }
 
 fn parse_args() -> Args {
-	let mut args = Args { data_folder: None, wait_for_lock: false, service: false, command: None, port: None, user_sid: None };
+	let mut args = Args { data_folder: None, service: false, command: None, port: None, user_sid: None, window: WindowOptions::default(), window_errors: Vec::new() };
+	let mut window = WindowArgsParser::default();
 	let mut it = std::env::args().skip(1);
 	while let Some(a) = it.next() {
 		let lower = a.to_ascii_lowercase();
@@ -78,8 +87,7 @@ fn parse_args() -> Args {
 			args.data_folder = it.next();
 		} else if let Some(v) = name.strip_prefix("data=") {
 			args.data_folder = Some(a[a.len() - v.len()..].to_string());
-		} else if name == "wait-for-lock" {
-			args.wait_for_lock = true;
+		} else if window.take(name, &mut it) {
 		} else if name == "service" || lower == "svc" {
 			args.service = true;
 		} else if name == "port" {
@@ -90,6 +98,7 @@ fn parse_args() -> Args {
 			args.command = Some(c.to_string());
 		}
 	}
+	(args.window, args.window_errors) = window.finish();
 	if args.port.is_none() {
 		args.port = std::env::var("PINGTRACER_WEB_PORT").ok().and_then(|p| p.trim().parse().ok()).filter(|p| *p > 0);
 	}
@@ -112,21 +121,11 @@ pub fn show_error(message: &str) {
 	eprintln!("{message}");
 }
 
-/// Takes the data folder's instance lock (the same `PingTracer.lock` file the .NET build uses), waiting up to `wait` for
-/// another process to release it.  The lock is held while the returned file is open.
-fn acquire_instance_lock(folder: &Path, wait: Duration) -> Option<std::fs::File> {
-	let deadline = Instant::now() + wait;
-	loop {
-		if let Some(f) = try_instance_lock(folder) {
-			return Some(f);
-		}
-		if Instant::now() >= deadline {
-			return None;
-		}
-		std::thread::sleep(Duration::from_millis(250));
-	}
-}
+/// How often a PingTracer that does not monitor checks whether it may (the one that monitored has ended).
+const TAKEOVER_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Takes the data folder's instance lock (the same `PingTracer.lock` file the .NET build uses), if no other process holds
+/// it.  The lock is held while the returned file is open.
 fn try_instance_lock(folder: &Path) -> Option<std::fs::File> {
 	match storage::config_data::open_exclusive(&folder.join("PingTracer.lock"), true) {
 		Ok(f) => f,
@@ -139,8 +138,8 @@ fn try_instance_lock(folder: &Path) -> Option<std::fs::File> {
 
 // ----- Monitoring -----
 
-/// Monitoring: the hub, the web server and (without a window) the local link, while this process holds the data folder's
-/// instance lock.  Dropping it after [`Monitor::stop`] releases the lock.
+/// Monitoring: the hub, the web server and the local link (for the other PingTracer windows), while this process holds the
+/// data folder's instance lock.  Dropping it after [`Monitor::stop`] releases the lock.
 struct Monitor {
 	hub: Arc<Hub>,
 	web: Arc<WebServer>,
@@ -161,15 +160,11 @@ impl Monitor {
 		hub.start();
 		let web = WebServer::start(&hub, files, port);
 		hub.set_web_server(Some(Arc::clone(&web)));
-		let local = if headless {
-			local_link::LocalServer::start(&hub, settings::data_folder()).map_err(|e| logger::debug("Unable to accept PingTracer windows", e)).ok()
-		} else {
-			None
-		};
+		let local = local_link::LocalServer::start(&hub, settings::data_folder()).map_err(|e| logger::debug("Unable to accept PingTracer windows", e)).ok();
 		Monitor { hub, web, local, _lock: lock }
 	}
 
-	/// Stops every run and saves everything.
+	/// Stops every run and saves everything; then (when it is dropped) another PingTracer may monitor.
 	fn stop(self) {
 		let started = Instant::now();
 		if let Some(l) = &self.local {
@@ -192,17 +187,17 @@ impl Monitor {
 fn run_headless(files: Arc<WebFiles>, port: Option<u16>) {
 	let body: service::Body = Box::new(move |stop: std::sync::mpsc::Receiver<()>| {
 		let folder = settings::data_folder();
-		// Wait for the data folder: the window that installed the service may still be saving and handing it over.
+		// Wait for the data folder: another PingTracer may be monitoring it (until it closes).
 		let mut said = false;
 		let lock = loop {
 			if let Some(f) = try_instance_lock(folder) {
 				break f;
 			}
 			if !said {
-				logger::info("Waiting for another PingTracer to stop using this data folder.");
+				logger::info("Another PingTracer monitors this data folder; waiting to take over when it closes.");
 				said = true;
 			}
-			if !matches!(stop.recv_timeout(Duration::from_millis(250)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+			if !matches!(stop.recv_timeout(TAKEOVER_INTERVAL), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
 				return;
 			}
 		};
@@ -274,9 +269,9 @@ const CONNECTION_LOST: &str = r#"{"type":"connectionLost"}"#;
 enum Backend {
 	/// This process monitors.
 	Local(Monitor),
-	/// The service (or another PingTracer without a window) monitors; pages connect to it through the local link.
+	/// Another PingTracer (a window, or the background service) monitors; pages connect to it through the local link.
 	Remote,
-	/// Between the two (installing or uninstalling the service).
+	/// Taking over from the PingTracer that monitored, or closing.
 	Switching,
 }
 
@@ -296,6 +291,15 @@ struct Gui {
 	next_page: AtomicU64,
 	/// Set while a service command runs, so that two do not overlap.
 	busy: Mutex<()>,
+	/// Held while taking over monitoring, and by the window closing (which then sets `exiting`), so that the two never
+	/// overlap.
+	takeover: Mutex<()>,
+	exiting: AtomicBool,
+	/// The window's arguments: what it shows, where and how.
+	options: WindowOptions,
+	/// `--data` with the data folder, for shortcuts that open windows like this one, if a window started from PingTracer's
+	/// folder would not use it by itself.
+	data_args: Vec<String>,
 }
 
 impl Gui {
@@ -349,7 +353,7 @@ impl Gui {
 	}
 
 	async fn connect_remote(self: &Arc<Self>, label: String, channel: Channel<InvokeResponseBody>) -> Result<String, String> {
-		let stream = local_link::connect(self.folder()).await.map_err(|e| format!("The PingTracer service is not reachable: {e}"))?;
+		let stream = local_link::connect(self.folder()).await.map_err(|e| format!("The PingTracer that monitors this data folder is not reachable: {e}"))?;
 		let (mut r, mut w) = tokio::io::split(stream);
 		let id = format!("r{}", self.next_page.fetch_add(1, Ordering::Relaxed));
 		let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -381,7 +385,7 @@ impl Gui {
 				_ = writer => {}
 				_ = reader => {}
 			}
-			// The service stopped (or restarts): the page connects again.
+			// The PingTracer that monitored stopped: the page connects again, to whichever monitors next (perhaps this one).
 			if lock(&gui.pages).remove(&page_id).is_some() {
 				let _ = channel.send(InvokeResponseBody::Json(CONNECTION_LOST.into()));
 			}
@@ -394,35 +398,32 @@ impl Gui {
 		Ok(id)
 	}
 
-	/// The service now owns the data folder: stop monitoring here (saving everything and releasing the folder), and let the
-	/// pages connect to the service.
-	fn switch_to_service(&self) {
-		let old = std::mem::replace(&mut *lock(&self.backend), Backend::Switching);
-		let hub = match &old {
-			Backend::Local(m) => Some(Arc::clone(&m.hub)),
-			_ => None,
-		};
-		// Pages connected to this process's hub are told to connect again.
-		self.close_all_pages(hub.as_ref());
-		if let Backend::Local(m) = old {
-			m.stop();
-		}
-		*lock(&self.backend) = Backend::Remote;
-		logger::info("The background service monitors now; this window is its client.");
-	}
-
-	/// The service is gone: monitor here again.
-	fn switch_to_local(&self) -> Result<(), String> {
-		*lock(&self.backend) = Backend::Switching;
-		self.close_all_pages(None);
-		let Some(lock_file) = acquire_instance_lock(self.folder(), Duration::from_secs(30)) else {
-			*lock(&self.backend) = Backend::Remote;
-			return Err("Another PingTracer still uses the data folder.  Close it, then open PingTracer again.".into());
-		};
-		let m = Monitor::start(lock_file, Arc::clone(&self.files), self.port, false);
-		*lock(&self.backend) = Backend::Local(m);
-		logger::info("The background service is gone; this window monitors again.");
-		Ok(())
+	/// While another PingTracer monitors, checks every moment whether it has ended (released the data folder's lock), and
+	/// if so, monitors here: the pages connect again, to this process.
+	fn supervise(self: &Arc<Self>) {
+		let gui = Arc::clone(self);
+		std::thread::spawn(move || {
+			loop {
+				std::thread::sleep(TAKEOVER_INTERVAL);
+				let _t = lock(&gui.takeover);
+				if gui.exiting.load(Ordering::SeqCst) {
+					return;
+				}
+				match &*lock(&gui.backend) {
+					Backend::Remote => {}
+					// Monitoring here until the window closes.
+					Backend::Local(_) => return,
+					Backend::Switching => continue,
+				}
+				let Some(lock_file) = try_instance_lock(gui.folder()) else { continue };
+				*lock(&gui.backend) = Backend::Switching;
+				gui.close_all_pages(None);
+				logger::info("The PingTracer that was monitoring this data folder has stopped; this window monitors now.");
+				let m = Monitor::start(lock_file, Arc::clone(&gui.files), gui.port, false);
+				*lock(&gui.backend) = Backend::Local(m);
+				return;
+			}
+		});
 	}
 }
 
@@ -430,6 +431,7 @@ impl Gui {
 // not `async` run on the main thread, in the order they were called, which keeps a client's messages in order.
 
 /// Connects the page and returns its client id.  A page that reloads connects again and replaces its previous connection.
+/// While monitoring passes from one PingTracer to another, waits (up to 15 seconds) for the next one.
 #[tauri::command]
 async fn connect(webview: tauri::Webview, gui: tauri::State<'_, Arc<Gui>>, on_message: Channel<InvokeResponseBody>) -> Result<String, String> {
 	let label = webview.label().to_string();
@@ -437,19 +439,29 @@ async fn connect(webview: tauri::Webview, gui: tauri::State<'_, Arc<Gui>>, on_me
 	for id in previous {
 		gui.drop_page(&id);
 	}
-	let backend = match &*lock(&gui.backend) {
-		Backend::Local(m) => Some(Some(Arc::clone(&m.hub))),
-		Backend::Remote => Some(None),
-		Backend::Switching => None,
-	};
-	match backend {
-		Some(Some(hub)) => {
-			let id = hub.connect(&label, Box::new(ChannelSink(on_message.clone())), true);
-			lock(&gui.pages).insert(id.clone(), Page { label, channel: on_message, remote: None });
-			Ok(id)
+	let deadline = Instant::now() + Duration::from_secs(15);
+	loop {
+		let backend = match &*lock(&gui.backend) {
+			Backend::Local(m) => Some(Some(Arc::clone(&m.hub))),
+			Backend::Remote => Some(None),
+			Backend::Switching => None,
+		};
+		let error = match backend {
+			Some(Some(hub)) => {
+				let id = hub.connect(&label, Box::new(ChannelSink(on_message.clone())), true);
+				lock(&gui.pages).insert(id.clone(), Page { label, channel: on_message, remote: None });
+				return Ok(id);
+			}
+			Some(None) => match gui.inner().connect_remote(label.clone(), on_message.clone()).await {
+				Ok(id) => return Ok(id),
+				Err(e) => e,
+			},
+			None => "PingTracer is taking over monitoring.".to_string(),
+		};
+		if Instant::now() >= deadline || gui.exiting.load(Ordering::SeqCst) {
+			return Err(error);
 		}
-		Some(None) => gui.inner().connect_remote(label, on_message).await,
-		None => Err("PingTracer is switching to or from the background service.".into()),
+		tokio::time::sleep(Duration::from_millis(100)).await;
 	}
 }
 
@@ -484,10 +496,11 @@ fn desktop_status(gui: tauri::State<'_, Arc<Gui>>) -> serde_json::Value {
 	let this_exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
 	let ours = info.is_for(folder);
 	json!({
-		// "standalone": this window monitors.  "client": the service (or another PingTracer without a window) does.
+		// "standalone": this window monitors.  "client": another PingTracer (a window, or the service) does.
 		"mode": if gui.is_client() { "client" } else { "standalone" },
 		"dataFolder": service::native_folder_path(folder),
 		"exe": this_exe,
+		"startupSupported": cfg!(any(windows, target_os = "linux")),
 		"service": {
 			"supported": service::is_supported(),
 			"state": info.state.json_name(),
@@ -516,6 +529,8 @@ async fn service_command(window: tauri::WebviewWindow, gui: tauri::State<'_, Arc
 	tauri::async_runtime::spawn_blocking(move || run_service_command(&gui, &command, parent)).await.map_err(|e| e.to_string())?
 }
 
+/// The service monitors only while it holds the data folder's lock, like any PingTracer: one that is installed while a
+/// window monitors waits for that window to close, and one that is stopped or uninstalled hands over to an open window.
 #[cfg(windows)]
 fn run_service_command(gui: &Arc<Gui>, command: &str, parent: isize) -> Result<String, String> {
 	let _busy = gui.busy.try_lock().map_err(|_| "Another service operation is under way.".to_string())?;
@@ -528,25 +543,8 @@ fn run_service_command(gui: &Arc<Gui>, command: &str, parent: isize) -> Result<S
 		}
 	};
 	match command {
-		"install" => {
-			let mut r = elevated(service::INSTALL)?;
-			// If installing failed after the service was created (it would not start, say), the service still owns the data
-			// folder, so hand over to it anyway.
-			if r == "failed" && service::query().is_for(folder) {
-				r = "done";
-			}
-			if r == "done" {
-				gui.switch_to_service();
-			}
-			Ok(r.into())
-		}
-		"uninstall" => {
-			let r = elevated(service::UNINSTALL)?;
-			if r == "done" && !service::query().is_for(folder) {
-				gui.switch_to_local()?;
-			}
-			Ok(r.into())
-		}
+		"install" => elevated(service::INSTALL).map(String::from),
+		"uninstall" => elevated(service::UNINSTALL).map(String::from),
 		"start" | "stop" => match service::control_directly(command == "start") {
 			Ok(true) => Ok("done".into()),
 			Ok(false) => elevated(if command == "start" { service::START } else { service::STOP }).map(String::from),
@@ -560,6 +558,112 @@ fn run_service_command(gui: &Arc<Gui>, command: &str, parent: isize) -> Result<S
 #[cfg(not(windows))]
 fn run_service_command(_gui: &Arc<Gui>, _command: &str, _parent: isize) -> Result<String, String> {
 	Err("Installing the background service is not supported on this platform yet.".into())
+}
+
+// ----- The window's arguments and startup shortcuts -----
+
+/// What the window was asked to show, and how, by its command line (see window_args.rs), or null.  `errors`: arguments
+/// that could not be read.
+#[tauri::command]
+fn window_options(window: tauri::WebviewWindow, gui: tauri::State<'_, Arc<Gui>>) -> serde_json::Value {
+	let o = &gui.options;
+	let mut v = if o.hosts.is_empty() { json!({ "hosts": [], "layout": null, "start": false }) } else { o.to_json() };
+	// The window's current state (graphs only may have been switched since).
+	v["graphsOnly"] = json!(!window.is_decorated().unwrap_or(true));
+	v
+}
+
+/// Shows only the graphs (no title bar; the page hides its own controls), or the whole window again.
+#[tauri::command]
+fn set_graphs_only(window: tauri::WebviewWindow, on: bool) {
+	if window.is_decorated().unwrap_or(true) == on {
+		window_frame::set_graphs_only(&window, on);
+	}
+}
+
+fn this_exe() -> String {
+	std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The folder of this executable: the working folder of the shortcuts it makes.
+fn exe_folder() -> String {
+	std::env::current_exe().ok().and_then(|p| p.parent().map(|f| f.to_string_lossy().into_owned())).unwrap_or_default()
+}
+
+/// The command line that opens a window like this one.  `spec`: { hosts: [{ name, preferIPv4, doTraceRoute }], layout
+/// (see window_args::layout_from_json), start, graphsOnly, location: whether to include the window's position }.
+/// Returns { args, exe, workingDir }.
+#[tauri::command]
+fn window_command_line(window: tauri::WebviewWindow, gui: tauri::State<'_, Arc<Gui>>, spec: serde_json::Value) -> serde_json::Value {
+	let opt_bool = |v: &serde_json::Value, k: &str| v.get(k).and_then(serde_json::Value::as_bool);
+	let hosts: Vec<window_args::HostArg> = spec
+		.get("hosts")
+		.and_then(serde_json::Value::as_array)
+		.map(|a| {
+			a.iter()
+				.map(|h| window_args::HostArg {
+					name: h.get("name").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+					prefer_ipv4: opt_bool(h, "preferIPv4"),
+					trace_route: opt_bool(h, "doTraceRoute"),
+				})
+				.collect()
+		})
+		.unwrap_or_default();
+	let layout = spec.get("layout").and_then(|l| window_args::layout_from_json(l, hosts.len(), 0));
+	let options = WindowOptions {
+		layout,
+		location: if opt_bool(&spec, "location").unwrap_or(false) { window_frame::visible_rect(&window) } else { None },
+		start: opt_bool(&spec, "start").unwrap_or(false),
+		graphs_only: opt_bool(&spec, "graphsOnly").unwrap_or(false),
+		hosts,
+	};
+	let mut args = gui.data_args.clone();
+	args.extend(options.to_args());
+	json!({ "args": window_args::join(&args), "exe": this_exe(), "workingDir": exe_folder() })
+}
+
+/// The startup shortcuts that open PingTracer: { folder, entries: [{ file, name, exe, args, workingDir, thisExe }] }.
+#[tauri::command]
+async fn startup_list() -> Result<serde_json::Value, String> {
+	tauri::async_runtime::spawn_blocking(|| {
+		let folder = startup::folder()?;
+		let exe = this_exe();
+		let entries: Vec<serde_json::Value> = startup::list()?.iter().map(|e| e.to_json(&exe)).collect();
+		Ok(json!({ "folder": folder.to_string_lossy(), "entries": entries }))
+	})
+	.await
+	.map_err(|e| e.to_string())?
+}
+
+/// Adds a startup shortcut that runs this PingTracer with `args`; returns its file name.
+#[tauri::command]
+async fn startup_add(name: String, args: String) -> Result<String, String> {
+	tauri::async_runtime::spawn_blocking(move || startup::add(&name, &this_exe(), &args, &exe_folder())).await.map_err(|e| e.to_string())?
+}
+
+/// Points a startup shortcut at this PingTracer, with new arguments if given.
+#[tauri::command]
+async fn startup_update(file: String, args: Option<String>) -> Result<(), String> {
+	tauri::async_runtime::spawn_blocking(move || startup::update(&file, &this_exe(), args.as_deref(), &exe_folder())).await.map_err(|e| e.to_string())?
+}
+
+/// Removes a startup shortcut (to the Recycle Bin on Windows).
+#[tauri::command]
+async fn startup_remove(file: String) -> Result<(), String> {
+	tauri::async_runtime::spawn_blocking(move || startup::remove(&file)).await.map_err(|e| e.to_string())?
+}
+
+/// Opens a startup shortcut now, to try it.
+#[tauri::command]
+async fn startup_launch(file: String) -> Result<(), String> {
+	tauri::async_runtime::spawn_blocking(move || startup::launch(&file)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn open_startup_folder() -> Result<(), String> {
+	let folder = startup::folder()?;
+	let _ = std::fs::create_dir_all(&folder);
+	shell_open(&folder.to_string_lossy())
 }
 
 /// Opens the data folder in the file manager.
@@ -648,24 +752,43 @@ fn main() {
 		return;
 	}
 
-	let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
-	// The service owns the data folder if it is installed for it (even while stopped: the window then offers to start it),
-	// or another PingTracer without a window may serve it.
-	let backend = if service::query().is_for(folder) || local_link::is_served(folder) {
-		logger::info(format!("PingTracer {} (Tauri) starting from {exe} as a client of the background service", env!("CARGO_PKG_VERSION")));
-		Backend::Remote
-	} else {
-		let wait = Duration::from_secs(if args.wait_for_lock { 30 } else { 1 });
-		let Some(instance_lock) = acquire_instance_lock(folder, wait) else {
-			show_error(&format!("PingTracer is already running with the data folder {}.", folder.display()));
+	let exe = this_exe();
+	if !args.window_errors.is_empty() {
+		show_error(&format!("Some of PingTracer's arguments could not be used:\n\n{}", args.window_errors.join("\n")));
+	}
+	// Monitor here if no other PingTracer does; otherwise be the client of the one that does.  Between two PingTracers
+	// (one releasing the data folder, the next not yet answering), wait a moment.
+	let deadline = Instant::now() + Duration::from_secs(5);
+	let backend = loop {
+		if let Some(instance_lock) = try_instance_lock(folder) {
+			logger::info(format!("PingTracer {} (Tauri) starting from {exe}", env!("CARGO_PKG_VERSION")));
+			break Backend::Local(Monitor::start(instance_lock, Arc::clone(&files), args.port, false));
+		}
+		if local_link::is_served(folder) {
+			logger::info(format!("PingTracer {} (Tauri) starting from {exe}; another PingTracer monitors this data folder", env!("CARGO_PKG_VERSION")));
+			break Backend::Remote;
+		}
+		if Instant::now() >= deadline {
+			show_error(&format!(
+				"Another program is using PingTracer's data folder and does not answer (it may be an older version of PingTracer):\n\n{}",
+				folder.display()
+			));
 			std::process::exit(1);
-		};
-		logger::info(format!("PingTracer {} (Tauri) starting from {exe}", env!("CARGO_PKG_VERSION")));
-		Backend::Local(Monitor::start(instance_lock, Arc::clone(&files), args.port, false))
+		}
+		std::thread::sleep(Duration::from_millis(200));
 	};
 
-	// Read only: a client of the service does not write the settings file (the service does).
+	// A window started from this executable's folder without --data would use this data folder only if it is the default
+	// there; otherwise shortcuts must say which.
+	let data_args = match std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+		Some(dir) if service::same_path(&settings::default_data_folder(&dir).to_string_lossy(), &folder.to_string_lossy()) => Vec::new(),
+		_ => vec!["--data".to_string(), service::native_folder_path(folder)],
+	};
+	// Read only: a client does not write the settings file (the PingTracer that monitors does).
 	let saved_window = Settings::load().app_window;
+	let options = args.window.clone();
+	// A window placed by its arguments does not save its position (that is for the window opened without them).
+	let save_position = options.location.is_none();
 	let gui = Arc::new(Gui {
 		files,
 		port: args.port,
@@ -673,24 +796,63 @@ fn main() {
 		pages: Mutex::new(HashMap::new()),
 		next_page: AtomicU64::new(1),
 		busy: Mutex::new(()),
+		takeover: Mutex::new(()),
+		exiting: AtomicBool::new(false),
+		options,
+		data_args,
 	});
+	gui.supervise();
 
 	// The main window's position and size, kept up to date while it is in its normal state (not minimized or maximized).
 	let window_params: Arc<Mutex<Option<WindowParams>>> = Arc::new(Mutex::new(saved_window));
+	let startup_options = args.window;
 
 	let app = tauri::Builder::default()
 		.manage(Arc::clone(&gui))
-		.invoke_handler(tauri::generate_handler![connect, send, disconnect, desktop_status, service_command, open_data_folder, open_url])
+		.invoke_handler(tauri::generate_handler![
+			connect,
+			send,
+			disconnect,
+			desktop_status,
+			service_command,
+			open_data_folder,
+			open_url,
+			window_options,
+			set_graphs_only,
+			window_command_line,
+			startup_list,
+			startup_add,
+			startup_update,
+			startup_remove,
+			startup_launch,
+			open_startup_folder
+		])
 		.setup(move |app| {
+			let title = match startup_options.hosts.len() {
+				0 => "PingTracer".to_string(),
+				_ => format!("PingTracer - {}", startup_options.hosts.iter().map(|h| h.name.as_str()).collect::<Vec<_>>().join(", ")),
+			};
+			let monitors = app.available_monitors().unwrap_or_default();
+			let place = startup_options.location.filter(|r| monitors.is_empty() || window_frame::is_on_a_monitor(&monitors, *r));
 			let mut b = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-				.title("PingTracer")
-				.min_inner_size(480.0, 320.0)
-				.inner_size(1280.0, 800.0);
-			match saved_window.filter(|p| is_on_a_monitor(app.handle(), p)) {
-				Some(p) => b = b.position(p.x as f64, p.y as f64).inner_size(p.w.max(480) as f64, p.h.max(320) as f64),
-				None => b = b.center(),
+				.title(title)
+				.min_inner_size(160.0, 60.0)
+				.inner_size(1280.0, 800.0)
+				.decorations(!startup_options.graphs_only);
+			if let Some(r) = place {
+				// Placed (in physical pixels) before it is shown.
+				let w = b.visible(false).build()?;
+				window_frame::set_visible_rect(&w, r);
+				w.show()?;
+				// Again once visible, when Windows knows the size of its invisible borders.
+				window_frame::set_visible_rect(&w, r);
+			} else {
+				match saved_window.filter(|p| is_on_a_monitor(app.handle(), p)) {
+					Some(p) => b = b.position(p.x as f64, p.y as f64).inner_size(p.w.max(480) as f64, p.h.max(320) as f64),
+					None => b = b.center(),
+				}
+				b.build()?;
 			}
-			b.build()?;
 			#[cfg(unix)]
 			exit_on_signals(app.handle().clone());
 			Ok(())
@@ -707,18 +869,24 @@ fn main() {
 			}
 		}
 		RunEvent::Exit => {
-			let params = *lock(&window_params);
+			// Not while this window takes over monitoring (it finishes first), and never again after.
+			let _t = lock(&gui.takeover);
+			gui.exiting.store(true, Ordering::SeqCst);
+			let params = if save_position { *lock(&window_params) } else { None };
 			let backend = std::mem::replace(&mut *lock(&gui.backend), Backend::Switching);
 			match backend {
 				Backend::Local(m) => {
-					m.hub.update_settings(|s| {
-						s.app_window = params;
-						true
-					});
+					if params.is_some() {
+						m.hub.update_settings(|s| {
+							s.app_window = params;
+							true
+						});
+					}
+					// Another PingTracer takes over once this one has saved everything and released the data folder.
 					m.stop();
 				}
 				_ => {
-					// The service owns the settings; it saves the window's position.
+					// The PingTracer that monitors owns the settings; it saves the window's position.
 					if let Some(p) = params {
 						local_link::send_once(gui.folder(), json!({ "action": "setAppWindow", "x": p.x, "y": p.y, "w": p.w, "h": p.h }).to_string());
 					}

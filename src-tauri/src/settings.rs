@@ -203,13 +203,17 @@ pub fn init_data_folder(override_folder: Option<&str>) -> &'static Path {
 		if let Some(f) = override_folder.filter(|f| !f.trim().is_empty()) {
 			return std::path::absolute(f).unwrap_or_else(|_| PathBuf::from(f));
 		}
-		if let Ok(cwd) = std::env::current_dir() {
-			if cwd.join("settings.cfg").is_file() {
-				return cwd;
-			}
+		match std::env::current_dir() {
+			Ok(cwd) => default_data_folder(&cwd),
+			Err(_) => app_data_dir().join("PingTracer"),
 		}
-		app_data_dir().join("PingTracer")
 	})
+}
+
+/// The data folder PingTracer uses without `--data` when started in `working_dir`: that folder if it holds a
+/// `settings.cfg` (portable mode), or else the usual one.
+pub fn default_data_folder(working_dir: &Path) -> PathBuf {
+	if working_dir.join("settings.cfg").is_file() { working_dir.to_path_buf() } else { app_data_dir().join("PingTracer") }
 }
 
 /// The data folder (see [`init_data_folder`]).

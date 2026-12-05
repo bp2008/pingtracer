@@ -20,9 +20,15 @@ Not ported yet: https for the web interface, installing the background service o
 
 PingTracer also serves its user interface to browsers, at `http://localhost:8010/` by default.  The **Web & service** button in PingTracer's window shows the address and sets the port and the network access: only this computer by default, or all network interfaces, or particular network adapters.  The web interface has no password, so only allow access from networks you trust.  Only PingTracer's own window can change these settings, never a browser.
 
-The same button installs PingTracer as a **Windows service**, which monitors from the moment the computer starts, whether or not anyone is signed in, and restarts by itself if it fails.  The window then becomes the service's client and works as before; closing it no longer stops monitoring.  The service runs the executable from where it was when installed, with the data folder of the person who installed it.  Installing, uninstalling and moving the service need administrator rights (a UAC prompt); that person may start and stop it without one, for example to replace `PingTracer.exe` with a new version.  A window started from a different copy of PingTracer than the one the service runs offers to move the service to that copy.
+The same button installs PingTracer as a **Windows service**, which monitors from the moment the computer starts, whether or not anyone is signed in, and restarts by itself if it fails.  While a PingTracer window is monitoring, the service waits, and it takes over when that window closes; windows opened while the service monitors are its clients and work as before.  The service runs the executable from where it was when installed, with the data folder of the person who installed it.  Installing, uninstalling and moving the service need administrator rights (a UAC prompt); that person may start and stop it without one, for example to replace `PingTracer.exe` with a new version.  A window started from a different copy of PingTracer than the one the service runs offers to move the service to that copy.
 
 The service is the same executable started with `--service`.  Run that way from a terminal (on any platform), PingTracer runs without a window until Ctrl+C, and windows for the same data folder connect to it.
+
+### Several windows, and opening them at sign-in
+
+Any number of PingTracer windows (and the service) can run at once with the same data folder.  The first one holds the data folder's lock (`PingTracer.lock`) and monitors: it pings, saves the data and runs the web interface.  The others show its graphs through a named pipe (a Unix socket on Linux).  When the one that monitors closes or crashes, one of the others takes the lock within a moment and monitors in its place; configurations that were running keep running.
+
+Each window can show its own configurations in its own panes, at its own place on the screen, and can show only the graphs (the ⛶ button or the G key; point at the top edge of the window to move it or bring the controls back).  The **Startup** button shows the command line that opens a window like the current one, and adds it to the Startup folder (`~/.config/autostart` on Linux) so it opens when you sign in.  For a layout of several windows, add a shortcut from each.  It also lists the startup shortcuts that open PingTracer, including those made for PingTracer 2, to try, update, point at this copy, or remove.
 
 ### Pinging on Linux
 
@@ -48,12 +54,19 @@ Run `npm run dev` in `ui/` (the Vite development server, which reloads as you ed
 ## Command line arguments
 
 - `--data "folder"`: use this data folder instead of the usual one.  Without it, PingTracer uses the current directory if it holds a `settings.cfg` (portable mode), or else `%APPDATA%\PingTracer`.
-- `--wait-for-lock`: wait up to 30 seconds (instead of 1) for another PingTracer using the same data folder to exit.
+- `-h "name"` (or `--host`): show a configuration, found by display name or host.  Each `-h` is a pane.  If none matches, a configuration with that name as its host is created.
+- `-4` or `-6`, `-t1` or `-t0`: after `-h`, prefer a configuration that uses IPv4 / IPv6, and that traces the route / does not (and create it so).
+- `--panes "layout"`: arrange the `-h` panes.  `col(1,2,3)` stacks panes 1 to 3 (the `-h` arguments in order), `row(...)` puts them side by side, and they nest: `row(1:70,col(2,3):30)`, where the numbers after colons are shares of the space.  Pane 0 is an empty pane; `col` or `row` alone means every pane in order.  Without it, the panes are stacked.
+- `-l x,y,w,h` (or `--location`): the window's position and size on the screen, in pixels (the visible window, without the invisible resizing borders).  Width and height are optional.
+- `-s` (or `--start`): start monitoring the configurations shown.
+- `-m` (or `--graphs-only`): show only the graphs: no title bar, menus or toolbars.
+
+  These are PingTracer 2's arguments, so its shortcuts work unchanged; `-h` may now be repeated and `--panes` is new.  For example: `PingTracer.exe -h "www.google.com ipv4" -4 -t1 -h "www.google.com ipv6" -6 -t1 -h switches -t0 --panes col(1:35,2:35,3:30) -l 7180,-1080,500,1050 -s -m`.  Arguments that cannot be read are reported when PingTracer starts.
 - `--port N`: serve the web interface on this port without saving it (0 picks a free port, which is saved).  The environment variable `PINGTRACER_WEB_PORT` does the same, so that a second copy with its own data folder can run beside the usual one.
 - `--service`: run without a window (see above).
 - `--install-service`, `--uninstall-service`, `--start-service`, `--stop-service`, `--migrate-service`: install or control the Windows service with `--data`'s folder, then exit.  These need administrator rights; the window runs them elevated.
 
-For work on the user interface, the environment variable `PINGTRACER_WWW` (such as `ui\dist`) makes the web server serve the files from that folder instead of those embedded in the executable.
+For work on the user interface, the environment variable `PINGTRACER_WWW` (such as `ui\dist`) makes the web server serve the files from that folder instead of those embedded in the executable.  For testing startup shortcuts, `PINGTRACER_STARTUP_FOLDER` makes the Startup dialog use that folder instead of the real Startup folder.
 
 ## Repository layout
 
@@ -70,10 +83,12 @@ In `src-tauri/src/`:
 
 | File | What it does |
 |---|---|
-| `main.rs` | Startup and the ways to run (window, service, service commands), the instance lock, the window, and the IPC commands the user interface calls |
+| `main.rs` | Startup and the ways to run (window, service, service commands), the instance lock and taking over from the PingTracer that monitored, the window, and the IPC commands the user interface calls |
+| `window_args.rs`, `window_frame.rs` | A window's arguments (`-h`, `--panes`, `-l`, `-s`, `-m`): reading and writing them, and placing the window |
+| `startup.rs` | Startup shortcuts (the Startup folder on Windows, autostart entries on Linux) |
 | `web_server.rs` | The embedded web server: the user interface's files, its WebSocket, and where it listens |
 | `service.rs` | The Windows service: running as one, and installing, controlling and moving it |
-| `local_link.rs` | The named pipe (Unix socket elsewhere) through which a window is the service's client |
+| `local_link.rs` | The named pipe (Unix socket elsewhere) through which a window is the client of the PingTracer that monitors |
 | `net_interfaces.rs` | Network adapters and their addresses, for the web interface's network access |
 | `hub.rs` | Runs configurations and serves the user interface: channels, session feeds, every client action |
 | `client.rs`, `frames.rs` | Each client's send queue, and the binary frames of ping data |

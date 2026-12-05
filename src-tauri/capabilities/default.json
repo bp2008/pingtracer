@@ -1,7 +1,7 @@
 {
 	"$schema": "../gen/schemas/desktop-schema.json",
 	"identifier": "default",
-	"description": "The main window may use PingTracer's own commands and Tauri's IPC channels.",
+	"description": "The main window may use PingTracer's own commands and Tauri's IPC channels, and be moved by dragging its graphs-only bar.",
 	"windows": ["main"],
-	"permissions": ["core:default"]
+	"permissions": ["core:default", "core:window:allow-start-dragging", "core:window:allow-internal-toggle-maximize"]
 }
