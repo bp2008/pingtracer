@@ -12,7 +12,9 @@ Some routers implement [ICMP rate limiting](https://docs.paloaltonetworks.com/pa
 
 The `tauri` branch is a port of PingTracer 3 (the `master` branch, C# on .NET 10) to [Tauri](https://tauri.app/) 2: a Rust backend with the same Vue user interface, shown in the operating system's webview (WebView2 on Windows).  The program is a single executable with no runtime to install.
 
-It shares its data folder format with the .NET build (`settings.cfg`, `hosts.cfg`, `.ptrc` graph data, `Logs/`, and the lock files), so either build can open the other's data, though not both at once.
+It shares its data folder format with the .NET build (`settings.cfg`, `hosts.cfg`, `.ptrc` graph data, `Logs/`, and the lock files).
+
+PingTracer 3 keeps its data in a `pt3` folder inside the data folder of PingTracer 1.x and 2.x (`%APPDATA%\PingTracer\pt3`), so that the older versions, which save `settings.cfg` and `hosts.cfg` in their own format and take no lock, can still be used beside it.  On the first run, PingTracer 3 copies the older versions' `settings.cfg` and `hosts.cfg` (leaving them as they were) and converts the copies: host history becomes configurations, and ping rates become intervals.  Graph data that development builds of PingTracer 3 saved in the older folder (`data`) is moved.
 
 Not ported yet: https for the web interface, installing the background service on Linux (a systemd unit), and pinging on macOS (pings there are reported as lost until it is written).
 
@@ -53,7 +55,7 @@ Run `npm run dev` in `ui/` (the Vite development server, which reloads as you ed
 
 ## Command line arguments
 
-- `--data "folder"`: use this data folder instead of the usual one.  Without it, PingTracer uses the current directory if it holds a `settings.cfg` (portable mode), or else `%APPDATA%\PingTracer`.
+- `--data "folder"`: use this data folder instead of the usual one.  Without it, PingTracer uses `%APPDATA%\PingTracer\pt3`, or in portable mode the current directory's `pt3` folder: when the current directory has one, or holds an older version's `settings.cfg`.
 - `-h "name"` (or `--host`): show a configuration, found by display name or host.  Each `-h` is a pane.  If none matches, a configuration with that name as its host is created.
 - `-4` or `-6`, `-t1` or `-t0`: after `-h`, prefer a configuration that uses IPv4 / IPv6, and that traces the route / does not (and create it so).
 - `--panes "layout"`: arrange the `-h` panes.  `col(1,2,3)` stacks panes 1 to 3 (the `-h` arguments in order), `row(...)` puts them side by side, and they nest: `row(1:70,col(2,3):30)`, where the numbers after colons are shares of the space.  Pane 0 is an empty pane; `col` or `row` alone means every pane in order.  Without it, the panes are stacked.

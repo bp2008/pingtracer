@@ -195,9 +195,8 @@ static DATA_FOLDER: OnceLock<PathBuf> = OnceLock::new();
 
 /// Sets the data folder.  Call once, at startup.  `override_folder` comes from the `--data` command line argument.
 ///
-/// The data folder holds settings, configurations, logs and graph data: the override if given, else the current directory if
-/// it has a settings.cfg (portable mode), else %APPDATA%/PingTracer (on Windows; the platform's configuration directory
-/// elsewhere).
+/// The data folder holds settings, configurations, logs and graph data: the override if given, else the one
+/// [`default_data_folder`] picks for the current directory.
 pub fn init_data_folder(override_folder: Option<&str>) -> &'static Path {
 	DATA_FOLDER.get_or_init(|| {
 		if let Some(f) = override_folder.filter(|f| !f.trim().is_empty()) {
@@ -205,15 +204,37 @@ pub fn init_data_folder(override_folder: Option<&str>) -> &'static Path {
 		}
 		match std::env::current_dir() {
 			Ok(cwd) => default_data_folder(&cwd),
-			Err(_) => app_data_dir().join("PingTracer"),
+			Err(_) => app_data_dir().join("PingTracer").join(PT3_FOLDER),
 		}
 	})
 }
 
-/// The data folder PingTracer uses without `--data` when started in `working_dir`: that folder if it holds a
-/// `settings.cfg` (portable mode), or else the usual one.
+/// The folder, inside PingTracer 1.x and 2.x's data folder, that PingTracer 3 uses as its own.  The two must not share
+/// files: 2.x saves settings.cfg and hosts.cfg in its own format, dropping what it does not know, and takes no lock.  The
+/// first run imports from the older versions' folder (see legacy.rs).
+pub const PT3_FOLDER: &str = "pt3";
+
+/// The data folder PingTracer uses without `--data` when started in `working_dir`.  Portable mode: `working_dir` itself if
+/// it is a `pt3` folder with a `settings.cfg`, or its `pt3` folder if it has one or has an older version's `settings.cfg`.
+/// Otherwise the usual one: %APPDATA%/PingTracer/pt3 on Windows (in the platform's configuration directory elsewhere).
 pub fn default_data_folder(working_dir: &Path) -> PathBuf {
-	if working_dir.join("settings.cfg").is_file() { working_dir.to_path_buf() } else { app_data_dir().join("PingTracer") }
+	if is_pt3_folder(working_dir) && working_dir.join("settings.cfg").is_file() {
+		return working_dir.to_path_buf();
+	}
+	let portable = working_dir.join(PT3_FOLDER);
+	if portable.is_dir() || working_dir.join("settings.cfg").is_file() {
+		return portable;
+	}
+	app_data_dir().join("PingTracer").join(PT3_FOLDER)
+}
+
+fn is_pt3_folder(folder: &Path) -> bool {
+	folder.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(PT3_FOLDER))
+}
+
+/// The folder of PingTracer 1.x and 2.x that `data_folder` is PingTracer 3's folder in, if it is one (named `pt3`).
+pub fn legacy_folder(data_folder: &Path) -> Option<&Path> {
+	if is_pt3_folder(data_folder) { data_folder.parent() } else { None }
 }
 
 /// The data folder (see [`init_data_folder`]).

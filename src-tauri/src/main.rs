@@ -28,6 +28,7 @@ mod configs;
 mod dns;
 mod frames;
 mod hub;
+mod legacy;
 mod local_link;
 mod logger;
 mod net_interfaces;
@@ -149,6 +150,8 @@ struct Monitor {
 
 impl Monitor {
 	fn start(lock: std::fs::File, files: Arc<WebFiles>, port: Option<u16>, headless: bool) -> Monitor {
+		// The first run in PingTracer 3's own folder imports from PingTracer 1.x and 2.x's (under the lock, so only once).
+		legacy::import(settings::data_folder());
 		let mut loaded = Settings::load();
 		// One-time migration from the legacy per-host settings to configurations.
 		configs::migrate_from_settings(&mut loaded);
