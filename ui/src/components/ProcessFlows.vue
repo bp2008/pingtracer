@@ -290,8 +290,6 @@ export default {
 	font-size: 12px;
 	color: #d0d2e0;
 	min-height: 0;
-	/* Dark native scrollbars, to match the page (the operating system's theme may be light). */
-	color-scheme: dark;
 }
 .flows.collapsed { max-height: none; }
 .flows-head {

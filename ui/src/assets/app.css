@@ -6,6 +6,11 @@
 	padding: 0;
 }
 
+/* Native controls, scrollbars and drop-down lists in their dark style, whatever the operating system's theme. */
+:root {
+	color-scheme: dark;
+}
+
 html,
 body,
 #app {
