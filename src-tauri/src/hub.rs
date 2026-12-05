@@ -30,6 +30,7 @@ use crate::storage::data_file::{self, FILE_EXTENSION};
 use crate::storage::reader;
 use crate::storage::records::RouteEvent;
 use crate::storage::session::{MonitoringSession, SessionEvent, SessionListener, SessionState};
+use crate::web_server::WebServer;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -246,11 +247,17 @@ pub struct Hub {
 	hub: Mutex<HubState>,
 	log: Mutex<VecDeque<String>>,
 	status_timer: Mutex<Option<JoinHandle<()>>>,
+	/// The web server, while it runs.
+	web: Mutex<Option<Arc<WebServer>>>,
+	/// True when PingTracer runs without a window (the background service): the application's windows are clients.
+	headless: bool,
 }
 
 impl Hub {
-	pub fn new(settings: SharedSettings) -> Arc<Hub> {
+	pub fn new(settings: SharedSettings, headless: bool) -> Arc<Hub> {
 		Arc::new(Hub {
+			web: Mutex::new(None),
+			headless,
 			settings,
 			settings_save: Mutex::new(()),
 			clients: Mutex::new(Vec::new()),
@@ -308,6 +315,20 @@ impl Hub {
 		// Saved from a copy, so that readers of the settings (every ping reads the payload size) never wait for the disk.
 		let mut copy = copy;
 		copy.save();
+	}
+
+	/// Reads the settings.
+	pub fn with_settings<T>(&self, f: impl FnOnce(&Settings) -> T) -> T {
+		f(&lock(&self.settings))
+	}
+
+	/// Sets the web server (or None once it has stopped), whose status the local clients are sent.
+	pub fn set_web_server(&self, web: Option<Arc<WebServer>>) {
+		let status = web.as_ref().map(|w| w.status_json());
+		*lock(&self.web) = web;
+		if let Some(s) = status {
+			self.broadcast_local(s);
+		}
 	}
 
 	fn data_root(&self) -> PathBuf {
@@ -494,7 +515,7 @@ impl Hub {
 
 	/// Connects a client.  `owner` identifies what it runs in (a webview): a new connection from the same owner (the page
 	/// was reloaded) replaces the previous one.  Returns the client's id.
-	pub fn connect(self: &Arc<Self>, owner: &str, sink: Box<dyn ClientSink>) -> String {
+	pub fn connect(self: &Arc<Self>, owner: &str, sink: Box<dyn ClientSink>, local: bool) -> String {
 		let previous: Vec<_> = {
 			let mut clients = lock(&self.clients);
 			let previous = clients.iter().filter(|c| c.owner == owner).cloned().collect();
@@ -507,7 +528,7 @@ impl Hub {
 		let id = configs::new_guid().replace('-', "")[..8].to_string();
 		// Messages from the client are handled one at a time, in order, on a blocking thread (they may read files).
 		let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-		let client = ClientConnection::new(id.clone(), owner.to_string(), sink, tx);
+		let client = ClientConnection::new(id.clone(), owner.to_string(), local, sink, tx);
 		lock(&self.clients).push(Arc::clone(&client));
 		self.send_initial_state(&client);
 		let hub = Arc::clone(self);
@@ -542,6 +563,14 @@ impl Hub {
 		}
 	}
 
+	/// Disconnects every client (when monitoring stops), which also ends their message tasks, so the hub can be freed.
+	pub fn disconnect_all(self: &Arc<Self>) {
+		let clients: Vec<_> = std::mem::take(&mut *lock(&self.clients));
+		for c in clients {
+			self.drop_client(&c);
+		}
+	}
+
 	fn drop_client(self: &Arc<Self>, client: &Arc<ClientConnection>) {
 		client.close();
 		let subscribed: Vec<String> = lock(&self.hub)
@@ -562,9 +591,19 @@ impl Hub {
 				"serverTime": clock::now_unix_ms(),
 				"version": 4,
 				"features": { "processMonitoring": process_net::supported() },
+				// The application's own window, which may change the web interface's settings.
+				"local": client.local,
+				// PingTracer runs without a window, as the background service.
+				"headless": self.headless,
 			})
 			.to_string(),
 		);
+		if client.local {
+			let web = lock(&self.web).clone();
+			if let Some(w) = web {
+				client.enqueue_json(w.status_json());
+			}
+		}
 		client.enqueue_json(self.configurations_json());
 		let runtimes: Vec<_> = lock(&self.runtimes).values().cloned().collect();
 		for rt in runtimes {
@@ -756,6 +795,44 @@ impl Hub {
 			"listHistory" => client.enqueue_json(self.history_json()),
 			// The processes that use the network, for the configuration editor's process picker.
 			"listProcesses" => client.enqueue_json(process_net::processes_json()),
+			// Only the application's own windows may change where the web interface listens: a browser could otherwise lock
+			// itself out, or open PingTracer to the network.
+			"setWebServer" | "listNetInterfaces" | "setAppWindow" if !client.local => {
+				return Err("Only the PingTracer application can change this.".into());
+			}
+			"setWebServer" => {
+				let web = lock(&self.web).clone().ok_or("The web interface is not running.")?;
+				let port = match msg.get("port") {
+					None | Some(Value::Null) => None,
+					Some(v) => Some(v.as_u64().filter(|p| *p <= 65535).ok_or("The port must be a number from 0 to 65535.")? as u16),
+				};
+				let interfaces = match msg.get("interfaces") {
+					None | Some(Value::Null) => None,
+					Some(v) => {
+						let list: Vec<String> =
+							v.as_array().ok_or("Bad interfaces")?.iter().filter_map(Value::as_str).map(str::to_string).collect();
+						if list.is_empty() {
+							return Err("Choose at least one network interface.".into());
+						}
+						Some(list)
+					}
+				};
+				web.apply(port, interfaces);
+			}
+			"listNetInterfaces" => {
+				let current = lock(&self.web).as_ref().map(|w| w.interfaces()).unwrap_or_default();
+				client.enqueue_json(crate::web_server::interface_choices_json(&current));
+			}
+			// The window of the application closing (when it is a client of the background service, which owns the settings).
+			"setAppWindow" => {
+				let p = |n: &str| msg.get(n).and_then(Value::as_i64).map(|v| v as i32);
+				if let (Some(x), Some(y), Some(w), Some(h)) = (p("x"), p("y"), p("w"), p("h")) {
+					self.update_settings(|s| {
+						s.app_window = Some(crate::settings::WindowParams { x, y, w, h });
+						true
+					});
+				}
+			}
 			_ => {}
 		}
 		Ok(())
@@ -1231,6 +1308,14 @@ impl Hub {
 	fn broadcast(&self, json: String) {
 		let clients = lock(&self.clients).clone();
 		for c in clients {
+			c.enqueue_json(json.clone());
+		}
+	}
+
+	/// Sends a message to the application's own windows only (see [`ClientConnection::local`]).
+	pub fn broadcast_local(&self, json: String) {
+		let clients = lock(&self.clients).clone();
+		for c in clients.iter().filter(|c| c.local) {
 			c.enqueue_json(json.clone());
 		}
 	}

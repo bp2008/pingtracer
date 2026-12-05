@@ -11,9 +11,20 @@
 			</span>
 			<span class="spacer"></span>
 			<button class="hbtn" @click="toggleLog" title="Show or hide the event log (L)">Log<span v-if="unreadLog" class="badge">{{ unreadLog }}</span></button>
+			<button v-if="isDesktop" class="hbtn" @click="showServer = true" title="The web interface's address and network access, the background service, and the data folder">Web &amp; service</button>
 			<button class="hbtn" @click="showSettings = true" title="Settings">⚙<span class="hlabel"> Settings</span></button>
 			<button class="hbtn" @click="showHelp = true" title="Graph controls and legend (?)">?</button>
 			<span class="conn" :class="{ ok: store.connected }" :title="store.connected ? 'Connected to PingTracer' : 'Not connected — retrying…'"></span>
+		</div>
+
+		<div v-if="serviceStopped" class="banner">
+			The PingTracer service is {{ svc.state === 'stopping' ? 'stopping' : 'stopped' }}, so nothing is being monitored.
+			<button class="hbtn" :disabled="startingService || svc.state === 'stopping'" @click="startService">{{ startingService ? 'Starting…' : 'Start the service' }}</button>
+		</div>
+		<div v-else-if="offerMigration" class="banner">
+			The PingTracer service runs a different copy of PingTracer: <span class="banner-path">{{ svc.exe }}</span>
+			<button class="hbtn" @click="showServer = true">Use this copy…</button>
+			<button class="hbtn" @click="migrationDismissed = true">Not now</button>
 		</div>
 
 		<OverviewPage v-if="route.view === 'overview'" @open="openConfig" />
@@ -65,6 +76,7 @@
 		</div>
 
 		<SettingsDialog v-if="showSettings" :settings="store.settings" @close="showSettings = false" @save="onSaveSettings" />
+		<ServerDialog v-if="showServer" @close="showServer = false" />
 
 		<div class="toasts">
 			<div v-for="e in store.errors" :key="e.id" class="toast" role="alert" title="Click to dismiss" @click="store.dismissError(e.id)">
@@ -80,6 +92,8 @@ import OverviewPage from '@/components/OverviewPage.vue';
 import PingPane from '@/components/PingPane.vue';
 import LogViewer from '@/components/LogViewer.vue';
 import SettingsDialog from '@/components/SettingsDialog.vue';
+import ServerDialog from '@/components/ServerDialog.vue';
+import { isDesktop, serviceCommand } from '@/library/desktop';
 import { usePingStore } from '@/stores/ping';
 import { useLayoutStore } from '@/stores/layout';
 
@@ -100,7 +114,7 @@ function parseRoute()
  */
 export default {
 	name: 'App',
-	components: { LayoutView, OverviewPage, PingPane, LogViewer, SettingsDialog },
+	components: { LayoutView, OverviewPage, PingPane, LogViewer, SettingsDialog, ServerDialog },
 	setup()
 	{
 		return { store: usePingStore(), layout: useLayoutStore() };
@@ -110,7 +124,12 @@ export default {
 		return {
 			showLog: false,
 			showSettings: false,
+			showServer: false,
 			showHelp: false,
+			isDesktop,
+			startingService: false,
+			/** The user said "Not now" to moving the service to this copy of PingTracer. */
+			migrationDismissed: false,
 			logSeen: 0,
 			route: parseRoute(),
 			/** The pane of the one-graph page (not part of the layout of panes). */
@@ -119,6 +138,19 @@ export default {
 	},
 	computed: {
 		unreadLog() { return this.showLog ? 0 : Math.max(0, Math.min(99, this.store.logMessages.length - this.logSeen)); },
+		svc() { return this.store.desktop?.service || null; },
+		/** This window is a client of the background service, which is not running. */
+		serviceStopped()
+		{
+			const s = this.svc;
+			return this.store.desktop?.mode === 'client' && s?.ours && (s.state === 'stopped' || s.state === 'stopping');
+		},
+		/** The service runs another copy of PingTracer (an older version, say): offer to move it to this one. */
+		offerMigration()
+		{
+			const s = this.svc;
+			return !this.migrationDismissed && !this.showServer && s?.ours && s.exe && !s.exeMatches;
+		},
 		runningTitle()
 		{
 			const names = this.store.configurations.filter(c => this.store.statusOf(c.guid).isRunning).map(c => c.displayName);
@@ -190,7 +222,7 @@ export default {
 		onGlobalKey(e)
 		{
 			// Route graph navigation keys to the active pane's graph even when it does not have focus (unless typing in a field or a dialog is open).
-			if (this.showSettings) return;
+			if (this.showSettings || this.showServer) return;
 			const pane = this.route.view === 'overview' ? null : this.activePane();
 			if (pane && pane.dialogOpen()) return;
 			if (e.key === 'Escape' && this.showHelp) { this.showHelp = false; return; }
@@ -213,6 +245,14 @@ export default {
 		{
 			this.showLog = false;
 			this.logSeen = this.store.logMessages.length;
+		},
+		async startService()
+		{
+			this.startingService = true;
+			try { await serviceCommand('start'); }
+			catch (err) { this.store.showError(String(err)); }
+			this.startingService = false;
+			this.store.refreshDesktop();
 		},
 		onSaveSettings(s)
 		{
@@ -283,6 +323,19 @@ export default {
 	line-height: 14px;
 }
 .conn { width: 9px; height: 9px; border-radius: 50%; background: #a33; }
+.banner {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 8px;
+	padding: 4px 10px;
+	background: #2a2414;
+	border-bottom: 1px solid #6a5420;
+	color: #f0d8a0;
+	font-size: 12px;
+	flex-shrink: 0;
+}
+.banner-path { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; word-break: break-all; }
 .conn.ok { background: #4c4; }
 
 .help { width: 600px; }

@@ -14,7 +14,15 @@ The `tauri` branch is a port of PingTracer 3 (the `master` branch, C# on .NET 10
 
 It shares its data folder format with the .NET build (`settings.cfg`, `hosts.cfg`, `.ptrc` graph data, `Logs/`, and the lock files), so either build can open the other's data, though not both at once.
 
-Not ported yet: the embedded web server (viewing PingTracer from a browser or another computer), the Windows service, and pinging on macOS (pings there are reported as lost until it is written).
+Not ported yet: https for the web interface, installing the background service on Linux (a systemd unit), and pinging on macOS (pings there are reported as lost until it is written).
+
+### Web interface and background service
+
+PingTracer also serves its user interface to browsers, at `http://localhost:8010/` by default.  The **Web & service** button in PingTracer's window shows the address and sets the port and the network access: only this computer by default, or all network interfaces, or particular network adapters.  The web interface has no password, so only allow access from networks you trust.  Only PingTracer's own window can change these settings, never a browser.
+
+The same button installs PingTracer as a **Windows service**, which monitors from the moment the computer starts, whether or not anyone is signed in, and restarts by itself if it fails.  The window then becomes the service's client and works as before; closing it no longer stops monitoring.  The service runs the executable from where it was when installed, with the data folder of the person who installed it.  Installing, uninstalling and moving the service need administrator rights (a UAC prompt); that person may start and stop it without one, for example to replace `PingTracer.exe` with a new version.  A window started from a different copy of PingTracer than the one the service runs offers to move the service to that copy.
+
+The service is the same executable started with `--service`.  Run that way from a terminal (on any platform), PingTracer runs without a window until Ctrl+C, and windows for the same data folder connect to it.
 
 ### Pinging on Linux
 
@@ -41,6 +49,11 @@ Run `npm run dev` in `ui/` (the Vite development server, which reloads as you ed
 
 - `--data "folder"`: use this data folder instead of the usual one.  Without it, PingTracer uses the current directory if it holds a `settings.cfg` (portable mode), or else `%APPDATA%\PingTracer`.
 - `--wait-for-lock`: wait up to 30 seconds (instead of 1) for another PingTracer using the same data folder to exit.
+- `--port N`: serve the web interface on this port without saving it (0 picks a free port, which is saved).  The environment variable `PINGTRACER_WEB_PORT` does the same, so that a second copy with its own data folder can run beside the usual one.
+- `--service`: run without a window (see above).
+- `--install-service`, `--uninstall-service`, `--start-service`, `--stop-service`, `--migrate-service`: install or control the Windows service with `--data`'s folder, then exit.  These need administrator rights; the window runs them elevated.
+
+For work on the user interface, the environment variable `PINGTRACER_WWW` (such as `ui\dist`) makes the web server serve the files from that folder instead of those embedded in the executable.
 
 ## Repository layout
 
@@ -57,7 +70,11 @@ In `src-tauri/src/`:
 
 | File | What it does |
 |---|---|
-| `main.rs` | Startup, the instance lock, the window, and the IPC commands the user interface calls |
+| `main.rs` | Startup and the ways to run (window, service, service commands), the instance lock, the window, and the IPC commands the user interface calls |
+| `web_server.rs` | The embedded web server: the user interface's files, its WebSocket, and where it listens |
+| `service.rs` | The Windows service: running as one, and installing, controlling and moving it |
+| `local_link.rs` | The named pipe (Unix socket elsewhere) through which a window is the service's client |
+| `net_interfaces.rs` | Network adapters and their addresses, for the web interface's network access |
 | `hub.rs` | Runs configurations and serves the user interface: channels, session feeds, every client action |
 | `client.rs`, `frames.rs` | Each client's send queue, and the binary frames of ping data |
 | `ping_session.rs` | One run of a configuration |

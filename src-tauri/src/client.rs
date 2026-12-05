@@ -2,7 +2,8 @@
 //! producers (ping callbacks, which run while holding a session's lock) never wait for the user interface.  Consecutive live
 //! ping results are coalesced into a single binary frame.
 //!
-//! The transport is a [`ClientSink`]: a Tauri IPC channel now, and could be a WebSocket again later.
+//! The transport is a [`ClientSink`]: a Tauri IPC channel, a WebSocket (web_server.rs) or the local link to the background
+//! service (local_link.rs).
 
 use crate::frames::{FrameWriter, LIVE_BATCH, LiveItem};
 use crate::logger;
@@ -31,6 +32,9 @@ pub struct ClientConnection {
 	pub id: String,
 	/// What the client runs in (the webview's label), so that a reloaded page replaces its previous connection.
 	pub owner: String,
+	/// A client on this computer that PingTracer trusts: the application's own window (over Tauri IPC, or over the local
+	/// link to the service).  Only these may change where the web interface listens; a browser may not.
+	pub local: bool,
 	queue: Mutex<VecDeque<OutItem>>,
 	signal: Condvar,
 	closed: AtomicBool,
@@ -39,10 +43,11 @@ pub struct ClientConnection {
 }
 
 impl ClientConnection {
-	pub fn new(id: String, owner: String, sink: Box<dyn ClientSink>, inbound: tokio::sync::mpsc::UnboundedSender<String>) -> Arc<ClientConnection> {
+	pub fn new(id: String, owner: String, local: bool, sink: Box<dyn ClientSink>, inbound: tokio::sync::mpsc::UnboundedSender<String>) -> Arc<ClientConnection> {
 		let c = Arc::new(ClientConnection {
 			id,
 			owner,
+			local,
 			queue: Mutex::new(VecDeque::new()),
 			signal: Condvar::new(),
 			closed: AtomicBool::new(false),

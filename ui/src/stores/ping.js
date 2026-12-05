@@ -2,6 +2,7 @@ import { defineStore } from 'pinia';
 import { ref, computed, shallowRef } from 'vue';
 import socket from '@/library/WebSocketService';
 import dataStore from '@/library/DataStore';
+import { isDesktop, desktopStatus } from '@/library/desktop';
 
 /** How long an error notice stays on screen. */
 const ERROR_TOAST_MS = 8000;
@@ -78,6 +79,19 @@ export const usePingStore = defineStore('ping', () =>
 	const processFlows = ref({});
 	/** The processes that use the network, for the configuration editor: { supported, tracing, note, items }. */
 	const processes = ref(null);
+	/** True when this page is PingTracer's own window (which may change the web interface's settings), not a browser. */
+	const local = ref(false);
+	/** True when PingTracer runs as the background service (this window is its client). */
+	const headless = ref(false);
+	/**
+	 * Where the web interface listens (sent only to PingTracer's own window): { port, interfaces, access, url,
+	 * listeners: [{ endpoint, listening, error }] }.
+	 */
+	const webServer = ref(null);
+	/** The choices for where the web interface listens: [{ entry, text, chosen }]. */
+	const netInterfaces = ref(null);
+	/** The window's situation and the background service's (see desktop.js), refreshed every few seconds. */
+	const desktop = ref(null);
 
 	const runningCount = computed(() => Object.values(statuses.value).filter(s => s.isRunning).length);
 
@@ -92,7 +106,14 @@ export const usePingStore = defineStore('ping', () =>
 		{
 			wired = true;
 			socket.on('connected', () => { connected.value = true; });
-			socket.on('hello', (m) => { features.value = m.features || {}; });
+			socket.on('hello', (m) =>
+			{
+				features.value = m.features || {};
+				local.value = !!m.local;
+				headless.value = !!m.headless;
+			});
+			socket.on('webServer', (m) => { webServer.value = m; });
+			socket.on('netInterfaces', (m) => { netInterfaces.value = m.items; });
 			socket.on('processFlows', (m) =>
 			{
 				recordFlowHistory(m);
@@ -109,6 +130,7 @@ export const usePingStore = defineStore('ping', () =>
 				statuses.value = {};
 				processFlows.value = {};
 				flowHistory.clear();
+				webServer.value = null;
 			});
 			socket.on('configurations', (m) =>
 			{
@@ -166,9 +188,28 @@ export const usePingStore = defineStore('ping', () =>
 			socket.on('error', (m) => showError(m.message));
 			// Make sure the data store is instantiated so it hears session messages.
 			void dataStore;
+			if (isDesktop)
+			{
+				refreshDesktop();
+				setInterval(refreshDesktop, 3000);
+			}
 		}
 		socket.connect();
 	}
+
+	async function refreshDesktop()
+	{
+		try { desktop.value = await desktopStatus(); }
+		catch (err) { console.error('desktop_status', err); }
+	}
+
+	/** Changes where the web interface listens: a port (0 picks a free one) and/or interface entries. */
+	function setWebServer(change)
+	{
+		if (!socket.send({ action: 'setWebServer', ...change }))
+			showError('Not connected to PingTracer; the change was not made.');
+	}
+	function listNetInterfaces() { netInterfaces.value = null; socket.send({ action: 'listNetInterfaces' }); }
 
 	function showError(message)
 	{
@@ -239,7 +280,8 @@ export const usePingStore = defineStore('ping', () =>
 
 	return {
 		connected, configurations, configurationsLoaded, defaultGuid, statuses, logMessages, errors, settings, history,
-		sessionsByChannel, channelErrors, runningCount, features, processFlows, processes,
+		sessionsByChannel, channelErrors, runningCount, features, processFlows, processes, local, headless, webServer, netInterfaces,
+		desktop, refreshDesktop, setWebServer, listNetInterfaces,
 		connect, disconnect, subscribe, statusOf, configOf, sessionsOf, start, stop, saveConfig, deleteConfig, setConfigurationOrder, setPingInterval,
 		saveSettings, listHistory, listProcesses, dismissError, showError,
 	};

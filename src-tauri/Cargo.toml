@@ -18,30 +18,46 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Tauri runs on tokio already; these features add nothing that is not compiled in anyway.
-tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
+# Tauri runs on tokio already.  net: the web server, the service's local pipe or socket, and (on Linux) waiting for
+# ping sockets.  signal: stopping gracefully on Ctrl+C, and on SIGTERM and SIGINT on Linux.
+tokio = { version = "1", features = ["sync", "time", "rt", "macros", "net", "io-util", "signal"] }
 # Brotli for the .ptrc data files (the same format the .NET build writes).  Tauri already contains the decompressor.
 brotli = { version = "9", default-features = false, features = ["std"] }
 # Reads and writes settings.cfg and hosts.cfg, which the .NET build writes with XmlSerializer.
 quick-xml = "0.42"
 # Reverse DNS (getnameinfo) on every platform.
 dns-lookup = "4"
+# The web interface's WebSocket (/ws): framing, masking and the handshake's accept key.  HTTP itself is a few lines of
+# our own (see web_server.rs), since only GET of the embedded files and the upgrade are needed.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+# Parses HTTP request heads.  Already compiled in for the WebSocket handshake.
+httparse = "1"
+# Splitting a WebSocket into a reader and a writer.  Already compiled in for Tauri.
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# Listening sockets with the options the standard library does not set: IPv6-only (so that [::] and 0.0.0.0 can both
+# be bound) and no address reuse on Windows.  Already compiled in for tokio.
+socket2 = "0.6"
 
 [target.'cfg(unix)'.dependencies]
 # ICMP sockets (socket options and error queues that the standard library does not cover) and local time.  Already
 # compiled in for Tauri and tokio.
 libc = "0.2"
-# net: AsyncFd, which waits for ping sockets on tokio's event loop.  signal: stopping gracefully on SIGTERM and SIGINT.
-tokio = { version = "1", features = ["net", "signal"] }
 
 [target.'cfg(windows)'.dependencies]
-# Declarations only (no code): ICMP (IcmpSendEcho2), thread pool waits, DNS queries, file locking, and for monitoring a
-# process: event tracing (ETW), the TCP connection table and the process list.
+# Declarations only (no code): ICMP (IcmpSendEcho2), thread pool waits, DNS queries, file locking, for monitoring a
+# process: event tracing (ETW), the TCP connection table and the process list, and for the background service: the
+# service control manager, named pipe security, network adapters (GetAdaptersAddresses) and running elevated.
 windows-sys = { version = "0.61", features = [
 	"Win32_Foundation",
 	"Win32_System_Diagnostics_Etw",
 	"Win32_System_Diagnostics_ToolHelp",
+	"Win32_System_Services",
+	"Win32_System_Pipes",
+	"Win32_Security_Authorization",
+	"Win32_System_Registry",
+	"Win32_UI_Shell",
 	"Win32_NetworkManagement_IpHelper",
+	"Win32_NetworkManagement_Ndis",
 	"Win32_Networking_WinSock",
 	"Win32_NetworkManagement_Dns",
 	"Win32_Security",

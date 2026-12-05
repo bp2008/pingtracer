@@ -47,6 +47,13 @@ pub struct Settings {
 	pub data_directory: Option<String>,
 	/// `hostHistory`: PingTracer 1.x and 2.x host settings, migrated to hosts.cfg once.
 	pub host_history: Vec<HostSettings>,
+	/// `webPort`: TCP port of the web interface.  Never 0: when the user asks for port 0, the port that the operating system
+	/// assigns is saved here instead (see web_server.rs).
+	pub web_port: i32,
+	/// `webListenInterfaces`: where the web interface listens.  Empty means `loopback`, so that by default only this
+	/// computer can reach it.  Each entry is `loopback`, `any` (all network interfaces), `nic:{network adapter id}`
+	/// (whatever addresses that adapter has at the time), or an IP address.
+	pub web_listen_interfaces: Vec<String>,
 	/// `appWindowParams`: the position and size of this build's window.  (The .NET build's `lastWindowParams` is its small
 	/// control window.)
 	pub app_window: Option<WindowParams>,
@@ -71,6 +78,8 @@ impl Default for Settings {
 			data_flush_interval_seconds: 60,
 			data_directory: None,
 			host_history: Vec::new(),
+			web_port: 8010,
+			web_listen_interfaces: Vec::new(),
 			app_window: None,
 			document: Element::new("Settings"),
 		}
@@ -111,6 +120,8 @@ impl Settings {
 			data_flush_interval_seconds: doc.get_i32("dataFlushIntervalSeconds", d.data_flush_interval_seconds),
 			data_directory: doc.get_string("dataDirectory").filter(|s| !s.trim().is_empty()),
 			host_history: doc.child("hostHistory").map(|h| h.children_named("HostSettings").map(HostSettings::from_element).collect()).unwrap_or_default(),
+			web_port: Some(doc.get_i32("webPort", d.web_port)).filter(|p| (1..=65535).contains(p)).unwrap_or(d.web_port),
+			web_listen_interfaces: doc.get_string_list("webListenInterfaces"),
 			app_window: window.filter(|w| w.w > 0 && w.h > 0),
 			document: doc,
 		}
@@ -136,6 +147,8 @@ impl Settings {
 		let mut history = Element::new("hostHistory");
 		history.children = self.host_history.iter().map(HostSettings::to_element).collect();
 		doc.set_child(history);
+		doc.set("webPort", self.web_port);
+		doc.set_string_list("webListenInterfaces", &self.web_listen_interfaces);
 		match self.app_window {
 			Some(w) => {
 				let mut e = Element::new("appWindowParams");

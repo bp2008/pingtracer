@@ -1,5 +1,6 @@
 /**
- * Connection to the PingTracer server: a WebSocket, or Tauri IPC inside the PingTracer application.
+ * Connection to the PingTracer server: a WebSocket, or Tauri IPC inside the PingTracer application (which passes the
+ * messages on to the background service when that monitors).
  *
  * Control plane: JSON text frames, dispatched to listeners by their `type` field.
  * Data plane: binary frames.  Live ping batches are handed to the `live` listeners as a DataView (parsed by the
@@ -94,18 +95,21 @@ class PingTracerSocket
 		this.tauriConnecting = true;
 		const early = [];
 		let ready = false;
+		let conn = null;
 		try
 		{
 			const { invoke, Channel } = await import('@tauri-apps/api/core');
 			const channel = new Channel();
-			// Messages sent before `connect` returns are handled after onopen, as over a WebSocket.
+			// Messages sent before `connect` returns are handled after onopen, as over a WebSocket.  Those of an earlier
+			// connection (that ended) are ignored.
 			channel.onmessage = (data) =>
 			{
-				if (ready) this._onFrame(data);
-				else early.push(data);
+				if (!ready) early.push(data);
+				else if (this.tauri === conn) this._onFrame(data);
 			};
 			const client = await invoke('connect', { onMessage: channel });
-			this.tauri = { invoke, client, outbox: [], sending: false };
+			conn = { invoke, client, outbox: [], sending: false };
+			this.tauri = conn;
 		}
 		catch (err)
 		{
@@ -128,10 +132,21 @@ class PingTracerSocket
 		t.sending = true;
 		const messages = t.outbox;
 		t.outbox = [];
-		try { await t.invoke('send', { client: t.client, messages }); }
+		let alive = true;
+		try { alive = await t.invoke('send', { client: t.client, messages }); }
 		catch (err) { console.error('Failed to send to PingTracer', err); }
 		t.sending = false;
+		// The connection is gone (PingTracer switched to or from the background service, which restarted): connect again.
+		if (!alive && this.tauri === t) { this._tauriLost(); return; }
 		if (t.outbox.length > 0) this._flushTauri();
+	}
+
+	/** The Tauri connection ended: the background service stopped or restarted, or PingTracer switched to or from it. */
+	_tauriLost()
+	{
+		if (!this.tauri) return;
+		this.tauri = null;
+		this._onClose();
 	}
 
 	_onOpen()
@@ -160,6 +175,11 @@ class PingTracerSocket
 		{
 			try { msg = JSON.parse(data); }
 			catch (err) { console.error('Bad JSON frame', err); return; }
+		}
+		if (msg.type === 'connectionLost')
+		{
+			this._tauriLost();
+			return;
 		}
 		if (msg.type === 'time')
 			this._handleTime(msg);
@@ -205,7 +225,8 @@ class PingTracerSocket
 		this.reconnectTimer = setTimeout(() =>
 		{
 			this.reconnectTimer = null;
-			this.reconnectDelay = Math.min(this.reconnectDelay * 1.6, 10000);
+			// Inside the application, connecting is cheap (no network), and the background service restarts within seconds.
+			this.reconnectDelay = Math.min(this.reconnectDelay * 1.6, isTauri ? 2000 : 10000);
 			this.connect();
 		}, this.reconnectDelay);
 	}
