@@ -12,18 +12,17 @@
 			<div v-if="info && info.note" class="note">{{ info.note }}</div>
 			<div v-if="rows.length > 0" class="table" role="table" aria-label="Remote hosts">
 				<div class="row head" role="row">
-					<span></span>
 					<span role="columnheader">Remote host</span>
 					<span role="columnheader">Protocol</span>
 					<span role="columnheader" class="num">Sent</span>
 					<span role="columnheader" class="num">Received</span>
 					<span role="columnheader">Monitoring</span>
+					<span role="columnheader" class="lamp-head" title="Recent health of the pings to each host, like the LIVE strip beside the graph">Live</span>
 				</div>
 				<TransitionGroup tag="div" name="flow" class="body">
 					<div v-for="f in rows" :key="f.ip" class="row" role="row"
 						:class="{ idle: !f.monitored || f.gone, hot: f.ip === hotIp, pointed: f.ip === tipIp }"
 						@mouseenter="onRowEnter(f, $event)" @mouseleave="onRowLeave(f)">
-						<FlowLamp :sessionId="f.monitored && !f.gone ? f.sessionId : null" :config="config" />
 						<span class="host">
 							<span v-if="f.host" class="name">{{ f.host }}</span>
 							<span class="ip" :class="{ only: !f.host }">{{ f.ip }}</span>
@@ -32,6 +31,7 @@
 						<span class="num">{{ info.tracing && !f.gone ? formatRate(f.sentBps) : '' }}</span>
 						<span class="num">{{ info.tracing && !f.gone ? formatRate(f.recvBps) : '' }}</span>
 						<span class="state" :class="{ on: f.monitored && !f.gone }">{{ state(f) }}</span>
+						<FlowLamp :sessionId="f.monitored && !f.gone ? f.sessionId : null" :config="config" />
 					</div>
 				</TransitionGroup>
 				<div v-if="info.total > liveRows.length" class="more">and {{ info.total - liveRows.length }} more</div>
@@ -290,6 +290,8 @@ export default {
 	font-size: 12px;
 	color: #d0d2e0;
 	min-height: 0;
+	/* Dark native scrollbars, to match the page (the operating system's theme may be light). */
+	color-scheme: dark;
 }
 .flows.collapsed { max-height: none; }
 .flows-head {
@@ -318,9 +320,9 @@ export default {
 .body { position: relative; }
 .row {
 	display: grid;
-	grid-template-columns: 10px minmax(140px, 2.2fr) minmax(70px, 1fr) 76px 76px minmax(110px, 1.2fr);
+	grid-template-columns: minmax(140px, 2.2fr) minmax(70px, 1fr) 76px 76px minmax(110px, 1.2fr) 24px;
 	gap: 10px;
-	padding: 2px 10px 2px 12px;
+	padding: 2px 10px 2px 28px;
 	align-items: center;
 	border-left: 2px solid transparent;
 }
@@ -328,7 +330,8 @@ export default {
 .row.idle { color: #8a8c9e; }
 .row.pointed { background: #1c2236; }
 .row.hot { background: #22304a; border-left-color: #8cc4ff; color: #fff; }
-.lamp { width: 10px; height: 10px; border-radius: 2px; box-sizing: border-box; }
+.lamp { width: 10px; height: 10px; border-radius: 2px; box-sizing: border-box; justify-self: center; }
+.lamp-head { justify-self: center; }
 .lamp.off { border: 1px solid #4a4a58; }
 .host { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .name { margin-right: 6px; }
@@ -338,7 +341,7 @@ export default {
 .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .state { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .state.on { color: #8fd18f; }
-.more { padding: 2px 10px 2px 34px; color: #8f93aa; }
+.more { padding: 2px 10px 2px 28px; color: #8f93aa; }
 
 /* Rows that come, go or move slide quickly, so that the eye can follow a host (see TransitionGroup). */
 .flow-move, .flow-enter-active, .flow-leave-active { transition: transform 180ms ease-out, opacity 180ms ease-out; }
@@ -374,7 +377,7 @@ export default {
 .key.recv { color: #8fd18f; }
 
 @media (max-width: 640px) {
-	.row { grid-template-columns: 10px minmax(120px, 1fr) 70px 70px; }
-	.row > :nth-child(3), .row > :nth-child(6) { display: none; }
+	.row { grid-template-columns: minmax(120px, 1fr) 70px 70px 24px; }
+	.row > :nth-child(2), .row > :nth-child(5) { display: none; }
 }
 </style>
