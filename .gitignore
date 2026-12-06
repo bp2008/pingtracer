@@ -9,6 +9,9 @@ node_modules/
 # Executables made by the build scripts
 /Releases/
 
+# Archived old experiments (the PingTest folder), kept locally only
+/PingTest.7z
+
 # Editors and operating systems
 .vs/
 .idea/

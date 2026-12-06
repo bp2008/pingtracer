@@ -48,13 +48,19 @@ Host names that begin with `sim:` (such as `sim:demo`) are pinged on a simulated
 
 ## Building
 
-Windows x64: run `build_win_release.cmd`.  It needs [Rust](https://rustup.rs) (with the Visual Studio C++ build tools its installer asks for) and [Node.js](https://nodejs.org), and produces `Releases\windows-x64\PingTracer.exe`.
+Windows x64: run `build_win_release.cmd`.  It needs [Rust](https://rustup.rs) (with the Visual Studio C++ build tools its installer asks for) and [Node.js](https://nodejs.org), and produces `Releases\windows-x64\PingTracer.exe` and its zip (see Releases below).
 
 For testing, `build_win_debug.cmd` makes an unoptimized build in `Releases\windows-x64-debug\PingTracer.exe`.  It rebuilds in seconds instead of most of a minute, and it opens a console window that shows the log.
 
-Linux: run `build_linux_release.sh`.  It needs Rust, Node.js and Tauri's build packages (the script lists the Debian and Ubuntu ones), and produces `Releases/linux-x86_64/PingTracer`.  That needs WebKitGTK 4.1 and glibc 2.34 or newer to run, as on Ubuntu 22.04, Debian 12 and later; build releases on Ubuntu 22.04 so they run on as many distributions as possible.
+Linux: run `build_linux_release.sh`.  It needs Rust, Node.js and Tauri's build packages (the script lists the Debian and Ubuntu ones), and produces `Releases/linux-x86_64/PingTracer` and its zip.  That needs WebKitGTK 4.1 and glibc 2.34 or newer to run, as on Ubuntu 22.04, Debian 12 and later; build releases on Ubuntu 22.04 so they run on as many distributions as possible.
 
 Each platform needs its own executable, built on that platform.  macOS has no build script yet.
+
+### Releases
+
+The version is in `src-tauri/Cargo.toml` (only there: `tauri.conf.json` takes it from Cargo.toml), and may have a pre-release part, such as `3.0.0-a1`.  It shows in the window title and the log.
+
+Besides the executable, each release build script zips it as `Releases/<version>/PingTracer-<version>-<platform>.zip`, so that a release's folder collects every platform's zip, ready to upload to the GitHub release.  The platforms are named `windows-x64` and `linux-x64-desktop` (or `linux-arm64-desktop`); a build for macOS would be `macos-arm64`, and one without a window for servers `linux-x64-headless`.  Releases are tagged with the bare version (`3.0.0-a1`, no `v`) and titled `PingTracer <version>`.
 
 ### Working on the user interface
 

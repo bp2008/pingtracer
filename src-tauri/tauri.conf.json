@@ -1,7 +1,6 @@
 {
 	"$schema": "https://schema.tauri.app/config/2",
 	"productName": "PingTracer",
-	"version": "3.0.0",
 	"identifier": "com.bp2008.pingtracer",
 	"build": {
 		"frontendDist": "../ui/dist",

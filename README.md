@@ -8,7 +8,7 @@ Ping Tracer watches your internet connection and shows you where problems come f
 
 ## Download and run
 
-Download the latest version from the [Releases page](https://github.com/bp2008/pingtracer/releases).  It is a single program file with nothing to install: put it anywhere you like and run it.  Create a configuration with the website or server you want to watch, start it, and leave PingTracer running in the background.
+Download the latest version from the [Releases page](https://github.com/bp2008/pingtracer/releases).  Each zip file there holds a single program file for one system, such as `windows-x64` for 64-bit Windows; there is nothing to install: put the program anywhere you like and run it.  Create a configuration with the website or server you want to watch, start it, and leave PingTracer running in the background.
 
 PingTracer runs on Windows 10 and 11, and on Linux.  If you used PingTracer 2, version 3 brings in your saved hosts the first time it runs.
 
