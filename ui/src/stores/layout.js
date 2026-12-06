@@ -92,6 +92,17 @@ export const useLayoutStore = defineStore('layout', () =>
 		return { layout: convert(root.value), guids };
 	}
 
+	/** Shows (and saves) a layout as the page's own JSON gives it, such as one saved when a window closed. */
+	function load(tree)
+	{
+		const r = sanitize(tree);
+		if (!r) return;
+		persist.value = true;
+		isNew.value = false;
+		root.value = r;
+		activePaneId.value = null;
+	}
+
 	/** Calls fn(node, parent, index) for every node. */
 	function walk(fn, node = root.value, parent = null, index = -1)
 	{
@@ -188,5 +199,5 @@ export const useLayoutStore = defineStore('layout', () =>
 		if (f && f.node.type === 'pane') Object.assign(f.node, patch);
 	}
 
-	return { root, isNew, activePaneId, handlers, graphsOnly, panes, find, split, close, setSizes, paneCount, setPane, useTemporary, describe };
+	return { root, isNew, activePaneId, handlers, graphsOnly, panes, find, split, close, setSizes, paneCount, setPane, useTemporary, describe, load };
 });

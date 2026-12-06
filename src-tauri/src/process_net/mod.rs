@@ -157,6 +157,7 @@ pub fn processes_json() -> String {
 					"tcpConnections": p.tcp_connections,
 					"sentBps": p.sent_bps.round(),
 					"recvBps": p.recv_bps.round(),
+					"recent": p.recent,
 				})
 			})
 			.collect();
@@ -181,6 +182,8 @@ pub struct ProcessSummary {
 	pub tcp_connections: u32,
 	pub sent_bps: f64,
 	pub recv_bps: f64,
+	/// One of the programs with windows the user switched to most recently (listed first, perhaps without network use).
+	pub recent: bool,
 }
 
 #[cfg(test)]

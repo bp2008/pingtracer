@@ -823,12 +823,23 @@ impl Hub {
 				let current = lock(&self.web).as_ref().map(|w| w.interfaces()).unwrap_or_default();
 				client.enqueue_json(crate::web_server::interface_choices_json(&current));
 			}
-			// The window of the application closing (when it is a client of the background service, which owns the settings).
+			// The window of the application closing (when it is a client of the background service, which owns the settings):
+			// its position, if it was not placed by its arguments, and what it showed.
 			"setAppWindow" => {
 				let p = |n: &str| msg.get(n).and_then(Value::as_i64).map(|v| v as i32);
-				if let (Some(x), Some(y), Some(w), Some(h)) = (p("x"), p("y"), p("w"), p("h")) {
+				let params = match (p("x"), p("y"), p("w"), p("h")) {
+					(Some(x), Some(y), Some(w), Some(h)) => Some(crate::settings::WindowParams { x, y, w, h }),
+					_ => None,
+				};
+				let state = msg.get("state").filter(|s| s.is_object()).map(crate::settings::WindowState::from_json);
+				if params.is_some() || state.is_some() {
 					self.update_settings(|s| {
-						s.app_window = Some(crate::settings::WindowParams { x, y, w, h });
+						if params.is_some() {
+							s.app_window = params;
+						}
+						if state.is_some() {
+							s.app_window_state = state;
+						}
 						true
 					});
 				}

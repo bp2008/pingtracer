@@ -48,7 +48,7 @@ mod xml;
 use client::ClientSink;
 use hub::Hub;
 use serde_json::json;
-use settings::{Settings, WindowParams};
+use settings::{Settings, WindowParams, WindowState};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -303,6 +303,18 @@ struct Gui {
 	/// `--data` with the data folder, for shortcuts that open windows like this one, if a window started from PingTracer's
 	/// folder would not use it by itself.
 	data_args: Vec<String>,
+	/// What the window showed when the PingTracer that monitored last closed, for the page to show again (only in a
+	/// window opened without arguments that say what to show).
+	restore: Option<WindowState>,
+	/// What the page shows now (see set_window_state), saved when the window closes.
+	page_state: Mutex<Option<PageState>>,
+}
+
+/// What the page reports it shows.
+struct PageState {
+	state: WindowState,
+	/// The PingTracer that monitors is the background service (so this window, its client, saves what it shows).
+	host_is_service: bool,
 }
 
 impl Gui {
@@ -573,7 +585,16 @@ fn window_options(window: tauri::WebviewWindow, gui: tauri::State<'_, Arc<Gui>>)
 	let mut v = if o.hosts.is_empty() { json!({ "hosts": [], "layout": null, "start": false }) } else { o.to_json() };
 	// The window's current state (graphs only may have been switched since).
 	v["graphsOnly"] = json!(!window.is_decorated().unwrap_or(true));
+	v["restore"] = gui.restore.as_ref().map(WindowState::to_json).unwrap_or(serde_json::Value::Null);
 	v
+}
+
+/// The page reports what it shows: { view, guid, layout, graphsOnly, hostIsService }.  The PingTracer that monitors saves
+/// it (and the window's position) when its window closes, for the next window opened without arguments.
+#[tauri::command]
+fn set_window_state(gui: tauri::State<'_, Arc<Gui>>, state: serde_json::Value) {
+	let host_is_service = state.get("hostIsService").and_then(serde_json::Value::as_bool).unwrap_or(false);
+	*lock(&gui.page_state) = Some(PageState { state: WindowState::from_json(&state), host_is_service });
 }
 
 /// Shows only the graphs (no title bar; the page hides its own controls), or the whole window again.
@@ -788,10 +809,14 @@ fn main() {
 		_ => vec!["--data".to_string(), service::native_folder_path(folder)],
 	};
 	// Read only: a client does not write the settings file (the PingTracer that monitors does).
-	let saved_window = Settings::load().app_window;
+	let saved = Settings::load();
+	let saved_window = saved.app_window;
 	let options = args.window.clone();
-	// A window placed by its arguments does not save its position (that is for the window opened without them).
+	// A client placed by its arguments does not save its position (that is for the window opened without them).  The
+	// PingTracer that monitors always does.
 	let save_position = options.location.is_none();
+	// A window whose arguments say what to show, or how, shows that instead of what the last one showed.
+	let restore = if options.hosts.is_empty() && options.location.is_none() && !options.graphs_only { saved.app_window_state } else { None };
 	let gui = Arc::new(Gui {
 		files,
 		port: args.port,
@@ -803,11 +828,15 @@ fn main() {
 		exiting: AtomicBool::new(false),
 		options,
 		data_args,
+		restore: restore.clone(),
+		page_state: Mutex::new(None),
 	});
 	gui.supervise();
 
 	// The main window's position and size, kept up to date while it is in its normal state (not minimized or maximized).
 	let window_params: Arc<Mutex<Option<WindowParams>>> = Arc::new(Mutex::new(saved_window));
+	// Whether it is maximized (as it was when last not minimized).
+	let window_maximized = Arc::new(AtomicBool::new(false));
 	let startup_options = args.window;
 
 	let app = tauri::Builder::default()
@@ -821,6 +850,7 @@ fn main() {
 			open_data_folder,
 			open_url,
 			window_options,
+			set_window_state,
 			set_graphs_only,
 			window_command_line,
 			startup_list,
@@ -844,7 +874,7 @@ fn main() {
 				.theme(Some(tauri::Theme::Dark))
 				.min_inner_size(160.0, 60.0)
 				.inner_size(1280.0, 800.0)
-				.decorations(!startup_options.graphs_only);
+				.decorations(!(startup_options.graphs_only || restore.as_ref().is_some_and(|r| r.graphs_only)));
 			if let Some(r) = place {
 				// Placed (in physical pixels) before it is shown.
 				let w = b.visible(false).build()?;
@@ -856,6 +886,9 @@ fn main() {
 				match saved_window.filter(|p| is_on_a_monitor(app.handle(), p)) {
 					Some(p) => b = b.position(p.x as f64, p.y as f64).inner_size(p.w.max(480) as f64, p.h.max(320) as f64),
 					None => b = b.center(),
+				}
+				if restore.as_ref().is_some_and(|r| r.maximized) {
+					b = b.maximized(true);
 				}
 				b.build()?;
 			}
@@ -872,29 +905,50 @@ fn main() {
 				if let Some(p) = window_geometry(&w) {
 					*lock(&window_params) = Some(p);
 				}
+				if !w.is_minimized().unwrap_or(false) {
+					window_maximized.store(w.is_maximized().unwrap_or(false), Ordering::SeqCst);
+				}
 			}
 		}
 		RunEvent::Exit => {
 			// Not while this window takes over monitoring (it finishes first), and never again after.
 			let _t = lock(&gui.takeover);
 			gui.exiting.store(true, Ordering::SeqCst);
-			let params = if save_position { *lock(&window_params) } else { None };
+			let params = *lock(&window_params);
+			let page = lock(&gui.page_state).take().map(|mut p| {
+				p.state.maximized = window_maximized.load(Ordering::SeqCst);
+				p
+			});
 			let backend = std::mem::replace(&mut *lock(&gui.backend), Backend::Switching);
 			match backend {
+				// The window of the PingTracer that monitors saves where it was and what it showed, for the next one.
 				Backend::Local(m) => {
-					if params.is_some() {
+					if params.is_some() || page.is_some() {
 						m.hub.update_settings(|s| {
-							s.app_window = params;
+							if params.is_some() {
+								s.app_window = params;
+							}
+							if let Some(p) = &page {
+								s.app_window_state = Some(p.state.clone());
+							}
 							true
 						});
 					}
 					// Another PingTracer takes over once this one has saved everything and released the data folder.
 					m.stop();
 				}
+				// A client saves them only when the background service monitors (and owns the settings): when another window
+				// monitors, that window's are kept.
 				_ => {
-					// The PingTracer that monitors owns the settings; it saves the window's position.
-					if let Some(p) = params {
-						local_link::send_once(gui.folder(), json!({ "action": "setAppWindow", "x": p.x, "y": p.y, "w": p.w, "h": p.h }).to_string());
+					if let Some(p) = page.filter(|p| p.host_is_service) {
+						let mut msg = json!({ "action": "setAppWindow", "state": p.state.to_json() });
+						if let Some(w) = params.filter(|_| save_position) {
+							msg["x"] = json!(w.x);
+							msg["y"] = json!(w.y);
+							msg["w"] = json!(w.w);
+							msg["h"] = json!(w.h);
+						}
+						local_link::send_once(gui.folder(), msg.to_string());
 					}
 				}
 			}

@@ -7,6 +7,16 @@
 				<button class="dlg-close" @click="$emit('close')">&times;</button>
 			</div>
 			<div class="dlg-body" v-if="form">
+				<div v-if="canServer || canStartup" class="more">
+					<div v-if="canServer" class="more-row">
+						<button class="btn" @click="open('openServer')">Web interface &amp; service…</button>
+						<span class="help">The web interface's address and network access, the background service, and the data folder.</span>
+					</div>
+					<div v-if="canStartup" class="more-row">
+						<button class="btn" @click="open('openStartup')">Startup…</button>
+						<span class="help">Open PingTracer windows like this one when you sign in, and this window's command line.</span>
+					</div>
+				</div>
 				<div class="field">
 					<label>Ping timeout</label>
 					<input type="number" min="200" max="30000" step="100" v-model.number="form.pingTimeoutMs" /> ms
@@ -60,8 +70,11 @@ export default {
 	name: 'SettingsDialog',
 	props: {
 		settings: { type: Object, default: null },
+		/** Offer the Web interface & service and Startup dialogs (in the application, not a browser). */
+		canServer: Boolean,
+		canStartup: Boolean,
 	},
-	emits: ['close', 'save'],
+	emits: ['close', 'save', 'openServer', 'openStartup'],
 	data()
 	{
 		return { form: this.settings ? { ...this.settings } : null, error: '' };
@@ -104,6 +117,12 @@ export default {
 			}
 		},
 		isDirty() { return JSON.stringify(this.form) !== this.initialState; },
+		/** Opens another dialog in place of this one (asking first if the settings were changed and not saved). */
+		open(event)
+		{
+			if (!this.isDirty() || confirm('Discard your changes to the settings?'))
+				this.$emit(event);
+		},
 		requestClose()
 		{
 			if (!this.isDirty() || confirm('Discard your changes to the settings?'))
@@ -127,6 +146,10 @@ export default {
 
 <style scoped>
 .settings { width: 480px; }
+.more { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid #2c2c3a; }
+.more-row { display: flex; align-items: center; gap: 10px; }
+.more-row .btn { flex-shrink: 0; min-width: 170px; text-align: left; }
+.more-row .help { font-size: 11.5px; color: #8c8c9c; line-height: 1.35; }
 .form-error {
 	margin: 0 16px 10px;
 	padding: 6px 10px;

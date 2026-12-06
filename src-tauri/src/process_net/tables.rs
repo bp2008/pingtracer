@@ -8,7 +8,12 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 	MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+	EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
+	WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+};
 
 /// Every running process: (id, executable file name).
 pub fn processes() -> Vec<(u32, String)> {
@@ -30,6 +35,57 @@ pub fn processes() -> Vec<(u32, String)> {
 		CloseHandle(snap);
 	}
 	list
+}
+
+/// The processes of the windows the user can switch to, in the order Alt+Tab lists them (the most recently active first):
+/// each process once, where its first window is.  Empty for a process without a desktop, such as the service.
+pub fn processes_by_recent_focus() -> Vec<u32> {
+	use windows_sys::Win32::Foundation::{HWND, LPARAM};
+	use windows_sys::core::BOOL;
+
+	unsafe extern "system" fn each(h: HWND, param: LPARAM) -> BOOL {
+		// SAFETY: `param` is the Vec passed to EnumWindows below, which outlives the enumeration.
+		let list = unsafe { &mut *(param as *mut Vec<u32>) };
+		if is_switchable(h) {
+			let mut pid = 0u32;
+			// SAFETY: a window handle from EnumWindows and a u32 to fill.
+			unsafe { GetWindowThreadProcessId(h, &mut pid) };
+			if pid != 0 && !list.contains(&pid) {
+				list.push(pid);
+			}
+		}
+		1
+	}
+
+	let mut list: Vec<u32> = Vec::new();
+	// EnumWindows lists the top-level windows in z-order, which for the windows Alt+Tab shows is the order of activation.
+	// SAFETY: the callback only uses `list` during the call.
+	unsafe { EnumWindows(Some(each), &mut list as *mut Vec<u32> as LPARAM) };
+	list
+}
+
+/// Whether Alt+Tab would list a top-level window: visible, with a title, not a tool window, not owned by another window
+/// (unless it asks to be listed), not cloaked (as hidden Store apps and windows on other virtual desktops are), and not
+/// the desktop.
+fn is_switchable(h: windows_sys::Win32::Foundation::HWND) -> bool {
+	// SAFETY: queries of a window handle; each buffer passed is of the size given.
+	unsafe {
+		if IsWindowVisible(h) == 0 || GetWindowTextLengthW(h) == 0 {
+			return false;
+		}
+		let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+		if ex & WS_EX_TOOLWINDOW != 0 || (!GetWindow(h, GW_OWNER).is_null() && ex & WS_EX_APPWINDOW == 0) {
+			return false;
+		}
+		let mut cloaked: u32 = 0;
+		if DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, &mut cloaked as *mut u32 as *mut _, size_of::<u32>() as u32) >= 0 && cloaked != 0 {
+			return false;
+		}
+		let mut class = [0u16; 32];
+		let n = GetClassNameW(h, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
+		let class = String::from_utf16_lossy(&class[..n]);
+		class != "Progman" && class != "WorkerW"
+	}
 }
 
 /// An open TCP connection (established, or still connecting).
@@ -95,6 +151,19 @@ fn read_table(family: u32) -> Option<Vec<u64>> {
 
 #[cfg(test)]
 mod tests {
+	/// On a desktop, the windows Alt+Tab lists, by process, once each.  (Prints them: run with --nocapture to compare with
+	/// Alt+Tab.)
+	#[test]
+	fn lists_windows_by_recent_focus() {
+		let pids = super::processes_by_recent_focus();
+		let names: std::collections::HashMap<u32, String> = super::processes().into_iter().collect();
+		let mut seen = std::collections::HashSet::new();
+		for pid in &pids {
+			assert!(seen.insert(*pid), "{pid} listed twice");
+			println!("{pid} {}", names.get(pid).map(String::as_str).unwrap_or("?"));
+		}
+	}
+
 	#[test]
 	fn lists_processes_and_connections() {
 		let procs = super::processes();

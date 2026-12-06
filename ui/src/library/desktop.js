@@ -30,10 +30,18 @@ export const openUrl = (url) => invoke('open_url', { url });
 
 /**
  * What this window's command line asked it to show: { hosts: [{ name, preferIPv4, doTraceRoute }], layout, start,
- * graphsOnly } (see src-tauri/src/window_args.rs).  `layout`: { pane: n } (the nth host, from 1; 0 for an empty pane) or
- * { dir: 'row' | 'column', sizes, children }.  `graphsOnly` is the window's current state.
+ * graphsOnly, restore } (see src-tauri/src/window_args.rs).  `layout`: { pane: n } (the nth host, from 1; 0 for an empty
+ * pane) or { dir: 'row' | 'column', sizes, children }.  `graphsOnly` is the window's current state.  `restore`: what the
+ * last window showed ({ view, guid, layout }, see setWindowState), for a window opened without arguments, or null.
  */
 export const windowOptions = () => invoke('window_options');
+
+/**
+ * Tells the application what this window shows: { view, guid, layout (JSON), graphsOnly, hostIsService }.  The PingTracer
+ * that monitors saves it, with the window's position, when its window closes; the next window opened without arguments
+ * shows the same (windowOptions().restore).
+ */
+export const setWindowState = (state) => invoke('set_window_state', { state });
 
 /** Shows only the graphs (no title bar) or the whole window, keeping the graphs where they are on the screen. */
 export const setGraphsOnly = (on) => invoke('set_graphs_only', { on });

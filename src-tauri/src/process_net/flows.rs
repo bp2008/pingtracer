@@ -195,19 +195,32 @@ pub fn flows_for(pids: &[u32]) -> Vec<Flow> {
 	list
 }
 
-/// Processes with open TCP connections or traffic in the last minute, busiest first.  The system's own pseudo-processes
+/// How many programs with windows lead the picker's list, in the order Alt+Tab shows them.
+const RECENT_PROGRAMS: usize = 5;
+
+/// Programs whose windows Alt+Tab lists but that are no use to monitor: Explorer's folders, and the frames of Store apps
+/// (whose own processes have no windows of their own).
+const NOT_RECENT: [&str; 2] = ["explorer.exe", "applicationframehost.exe"];
+
+/// The programs for the configuration editor's picker: first, up to [`RECENT_PROGRAMS`] with windows the user switched
+/// to most recently (as Alt+Tab orders them), whether or not they use the network yet; then the others with open TCP
+/// connections or traffic in the last minute, busiest first.  PingTracer itself and the system's own pseudo-processes
 /// are left out.
 pub fn process_summaries() -> Vec<ProcessSummary> {
 	let now = now_ms();
 	let procs = tables::processes();
 	let connections = tables::tcp_connections();
+	let own_pid = std::process::id();
+	let own_name = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase())).unwrap_or_default();
+	let name_of: HashMap<u32, String> = procs.iter().cloned().collect();
 	let mut by_name: HashMap<String, (String, HashSet<u32>)> = HashMap::new();
 	for (pid, name) in procs {
-		if pid <= 4 {
+		if pid <= 4 || pid == own_pid || name.to_lowercase() == own_name {
 			continue;
 		}
 		by_name.entry(name.to_lowercase()).or_insert_with(|| (name.clone(), HashSet::new())).1.insert(pid);
 	}
+	let instances: HashMap<String, usize> = by_name.iter().map(|(k, (_, pids))| (k.clone(), pids.len())).collect();
 	let mut list: Vec<ProcessSummary> = by_name
 		.into_values()
 		.filter_map(|(name, pids)| {
@@ -225,13 +238,34 @@ pub fn process_summaries() -> Vec<ProcessSummary> {
 				tcp_connections: flows.iter().map(|f| f.tcp_connections).sum(),
 				sent_bps: flows.iter().map(|f| f.sent_bps).sum(),
 				recv_bps: flows.iter().map(|f| f.recv_bps).sum(),
+				recent: false,
 			})
 		})
 		.collect();
 	list.sort_by(|a, b| {
 		(b.sent_bps + b.recv_bps).total_cmp(&(a.sent_bps + a.recv_bps)).then(b.remotes.cmp(&a.remotes)).then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
 	});
-	list
+
+	let mut recent: Vec<ProcessSummary> = Vec::new();
+	for pid in tables::processes_by_recent_focus() {
+		if recent.len() >= RECENT_PROGRAMS {
+			break;
+		}
+		let Some(name) = name_of.get(&pid) else { continue };
+		let key = name.to_lowercase();
+		// PingTracer's own processes are not in `instances`.
+		let Some(&count) = instances.get(&key) else { continue };
+		if NOT_RECENT.contains(&key.as_str()) || recent.iter().any(|r| r.name.to_lowercase() == key) {
+			continue;
+		}
+		let summary = match list.iter().position(|p| p.name.to_lowercase() == key) {
+			Some(i) => list.remove(i),
+			None => ProcessSummary { name: name.clone(), instances: count, remotes: 0, tcp_connections: 0, sent_bps: 0.0, recv_bps: 0.0, recent: false },
+		};
+		recent.push(ProcessSummary { recent: true, ..summary });
+	}
+	recent.extend(list);
+	recent
 }
 
 // ----- The trace session's lifetime -----

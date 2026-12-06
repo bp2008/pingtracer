@@ -26,12 +26,13 @@
 					<input id="cfg-process" ref="processName" v-model="form.processName" type="text" class="form-input" placeholder="e.g. Game.exe"
 						autocomplete="off" spellcheck="false" />
 					<div class="proc-picker">
-						<div class="proc-head"><span>Programs using the network now</span><span class="proc-num">Hosts</span><span class="proc-num">Traffic</span></div>
+						<div class="proc-head"><span>Recent windows, then programs using the network</span><span class="proc-num">Hosts</span><span class="proc-num">Traffic</span></div>
 						<div class="proc-rows">
-							<button v-for="p in processRows" :key="p.name" type="button" class="proc-row" :class="{ on: p.name.toLowerCase() === chosenProcess }"
+							<button v-for="(p, i) in processRows" :key="p.name" type="button" class="proc-row"
+								:class="{ on: p.name.toLowerCase() === chosenProcess, 'recent-last': p.recent && !(processRows[i + 1] && processRows[i + 1].recent) && i < processRows.length - 1 }"
 								@click="chooseProcess(p.name)" :title="processTitle(p)">
 								<span class="proc-name">{{ p.name }}<span v-if="p.instances > 1" class="proc-inst"> ×{{ p.instances }}</span></span>
-								<span class="proc-num">{{ p.remotes }}</span>
+								<span class="proc-num">{{ p.remotes || (p.recent ? '' : p.remotes) }}</span>
 								<span class="proc-num">{{ p.sentBps + p.recvBps > 0 ? formatRate(p.sentBps + p.recvBps) : '' }}</span>
 							</button>
 							<div v-if="!store.processes" class="proc-empty">Looking for programs…</div>
@@ -311,7 +312,9 @@ export default {
 		},
 		processTitle(p)
 		{
+			if (p.recent && !p.remotes) return 'A program you used recently. It is not using the network now; it can still be monitored once it does.';
 			const parts = [`${p.remotes} remote host${p.remotes === 1 ? '' : 's'}`];
+			if (p.recent) parts.unshift('A program you used recently');
 			if (p.tcpConnections) parts.push(`${p.tcpConnections} TCP connection${p.tcpConnections === 1 ? '' : 's'}`);
 			if (p.sentBps || p.recvBps) parts.push(`sending ${formatRate(p.sentBps)}, receiving ${formatRate(p.recvBps)}`);
 			return parts.join(' · ');
@@ -428,6 +431,8 @@ export default {
 }
 .proc-row:hover { background: #26263a; }
 .proc-row.on { background: #23406a; }
+/* The last of the programs with recently used windows, which lead the list. */
+.proc-row.recent-last { border-bottom: 1px solid #2c2c3c; }
 .proc-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .proc-inst { color: #8f93aa; }
 .proc-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }

@@ -24,7 +24,7 @@ If every ping shows as lost on Linux (for example on Ubuntu 24.04 or Linux Mint 
 
 ## Command line arguments
 
-These are optional, for opening PingTracer a particular way from a shortcut or script.  The **Startup** button in PingTracer makes such a command line for you.
+These are optional, for opening PingTracer a particular way from a shortcut or script.  The **Startup** button in PingTracer's settings makes such a command line for you.
 
 - `-h "name"` (or `--host`): show a configuration, found by display name or host.  Each `-h` is a pane.  If none matches, a configuration with that name as its host is created.
 - `-4` or `-6`, `-t1` or `-t0`: after `-h`, prefer a configuration that uses IPv4 / IPv6, and that traces the route / does not (and create it so).

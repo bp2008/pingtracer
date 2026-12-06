@@ -13,7 +13,8 @@
 				<div class="opts">
 					<label class="check"><input type="checkbox" v-model="withLocation" /> Position and size</label>
 					<label class="check"><input type="checkbox" v-model="graphsOnly" /> Graphs only</label>
-					<label class="check" :class="{ dim: !shown.length }"><input type="checkbox" v-model="start" :disabled="!shown.length" /> Start monitoring {{ shown.length === 1 ? 'its configuration' : 'its configurations' }}</label>
+					<!-- The overview names no configurations, so there is nothing to start. -->
+					<label v-if="shown.length" class="check" :title="startTitle"><input type="checkbox" v-model="start" /> Start monitoring {{ shown.length === 1 ? 'its configuration' : 'its configurations' }}</label>
 				</div>
 				<div class="cmd-row">
 					<textarea readonly rows="3" class="mono" :value="commandLine" @focus="$event.target.select()" title="The arguments that open a window like this one"></textarea>
@@ -48,7 +49,7 @@
 				<div class="row folder-row">
 					<button class="btn" @click="openFolder">Open the startup folder</button>
 					<span class="help">To monitor from the moment the computer starts, even before anyone signs in, install the background
-						service (Web &amp; service).</span>
+						service (Settings, Web interface &amp; service).</span>
 				</div>
 				<div v-if="error" class="form-error" role="alert">{{ error }}</div>
 
@@ -133,6 +134,11 @@ export default {
 			return { hosts, layout: a.layout, start: this.start && hosts.length > 0, graphsOnly: this.graphsOnly, location: this.withLocation };
 		},
 		commandLine() { return this.line ? this.line.args : ''; },
+		startTitle()
+		{
+			return 'Adds -s: when the window opens, it starts monitoring what it shows, if that is not running already.\n'
+				+ 'Without it, configurations that were running when PingTracer closed start again anyway; this also starts ones you had stopped.';
+		},
 		defaultName()
 		{
 			const names = this.shown.map(c => c.displayName);
@@ -237,7 +243,6 @@ export default {
 h4 { margin: 16px 0 8px; font-size: 13px; color: #b0b0c0; border-top: 1px solid #2c2c3a; padding-top: 12px; }
 .mono { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; }
 .opts { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 8px; }
-.opts .dim { opacity: 0.5; }
 .cmd-row, .add-row { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
 .cmd-row { align-items: flex-start; }
 .cmd-row textarea {
