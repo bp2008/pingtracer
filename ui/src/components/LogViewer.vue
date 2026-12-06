@@ -69,6 +69,10 @@ export default {
 		},
 		classify(line)
 		{
+			// Event log lines: "<host> <EVENT> key=value ...".
+			if (/ (OUTAGE|LOSS|LATENCY)_END /.test(line)) return 'good';
+			if (/ (OUTAGE|LOSS|LATENCY) /.test(line)) return 'bad';
+			if (/ ROUTE /.test(line)) return 'route';
 			if (/lost|failed|unable|error|outage/i.test(line)) return 'bad';
 			if (/route|hop \d+ is now|shortened|lengthened/i.test(line)) return 'route';
 			if (/resumed|reached/i.test(line)) return 'good';

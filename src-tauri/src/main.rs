@@ -26,6 +26,7 @@ mod client;
 mod clock;
 mod configs;
 mod dns;
+mod event_log;
 mod frames;
 mod hub;
 mod legacy;

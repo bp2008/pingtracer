@@ -7,6 +7,7 @@
 use crate::clock;
 use crate::configs::{PingConfiguration, is_valid_ping_interval_ms, MAX_PING_INTERVAL_MS, MIN_PING_INTERVAL_MS};
 use crate::dns;
+use crate::event_log::{self, EventLog};
 use crate::logger;
 use crate::ping::{self, Pinger, simulated};
 use crate::process_net;
@@ -14,7 +15,6 @@ use crate::route_monitor::{RouteMonitor, RouteMonitorOptions};
 use crate::settings::SharedSettings;
 use crate::storage::config_data::{ConfigDataSet, RunLock};
 use crate::storage::data_file::Compression;
-use crate::storage::records::RouteEventKind;
 use crate::storage::session::{MonitoringSession, SessionEvent, SessionListener, SessionMode, SessionState, normalize_host_key};
 use crate::storage::writer::PingDataWriter;
 use serde_json::{Value, json};
@@ -111,14 +111,14 @@ struct ProcessWatch {
 	lease: Option<process_net::Lease>,
 }
 
-/// Counters and logging shared with the session listeners.
+/// Counters shared with the session listeners.
 struct RunShared {
 	sent: AtomicI64,
 	lost: AtomicI64,
-	log: Arc<dyn Fn(String) + Send + Sync>,
-	log_failures: bool,
-	log_successes: bool,
 }
+
+/// How often the event log analyzes the results that are in.
+const EVENT_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct RunState {
@@ -133,8 +133,8 @@ struct RunState {
 	/// The host string each monitored session was started from.
 	host_sessions: Vec<(String, Arc<MonitoringSession>)>,
 	unresolved: Vec<String>,
-	/// The listener this run attached to each session (sessions outlive runs).
-	listeners: Vec<(Arc<MonitoringSession>, u64, Arc<Mutex<LossTracker>>)>,
+	/// The listeners this run attached to each session (sessions outlive runs): the counting one and the event log's.
+	listeners: Vec<(Arc<MonitoringSession>, u64, u64)>,
 	timers: Vec<JoinHandle<()>>,
 }
 
@@ -155,6 +155,7 @@ pub struct PingSession {
 	/// Becomes true when start has finished (successfully or not).  `watch` is a value that tasks can wait to change.
 	start_done: watch::Sender<bool>,
 	shared: Arc<RunShared>,
+	event_log: EventLog,
 	events: PingSessionEvents,
 }
 
@@ -163,13 +164,8 @@ impl PingSession {
 		let hosts = host_list(&config);
 		// Each host of a process is traced on its own, so its route can be traced however many there are.
 		let trace_route = config.do_trace_route && (hosts.len() == 1 || config.is_process());
-		let shared = Arc::new(RunShared {
-			sent: AtomicI64::new(0),
-			lost: AtomicI64::new(0),
-			log: Arc::clone(&events.log),
-			log_failures: config.log_failures,
-			log_successes: config.log_successes,
-		});
+		let shared = Arc::new(RunShared { sent: AtomicI64::new(0), lost: AtomicI64::new(0) });
+		let event_log = EventLog::new(&config, config.event_log_file, Arc::clone(&events.log));
 		let interval_ms = config.ping_interval_ms;
 		Arc::new(PingSession {
 			config,
@@ -185,6 +181,7 @@ impl PingSession {
 			stop_requested: AtomicBool::new(false),
 			start_done: watch::channel(false).0,
 			shared,
+			event_log,
 			events,
 		})
 	}
@@ -213,6 +210,18 @@ impl PingSession {
 	/// global setting applies to a run in progress).
 	fn retention_ms(&self) -> i64 {
 		self.settings.lock().unwrap().retention_seconds_for(self.config.data_retention_override_seconds).max(60) * 1000
+	}
+
+	fn timeout_ms(&self) -> i32 {
+		self.settings.lock().unwrap().ping_timeout_ms.clamp(200, 30000)
+	}
+
+	/// Runs the event log's analysis every second.
+	fn event_log_timer(self: &Arc<Self>) -> JoinHandle<()> {
+		self.spawn_timer(EVENT_LOG_INTERVAL, |run| {
+			run.event_log.tick(run.timeout_ms() as i64);
+			true
+		})
 	}
 
 	fn save_to_disk(&self) -> bool {
@@ -262,6 +271,13 @@ impl PingSession {
 		self.data.begin_run(now);
 		// Starting is when old data is discarded (never merely loading it): see ConfigDataSet.
 		self.prune_saved_data(now);
+		self.event_log.start(&format!(
+			"mode={} interval={} timeout={}ms hosts={}",
+			if self.trace_route { "traceroute" } else { "ping" },
+			fmt_interval(self.state.lock().unwrap().interval_ms),
+			self.timeout_ms(),
+			event_log::quote(&hosts.join(","))
+		));
 
 		let mut unresolved = Vec::new();
 		for host in &hosts {
@@ -282,7 +298,7 @@ impl PingSession {
 			}
 			st.unresolved.extend(unresolved.iter().cloned());
 		}
-		let mut timers = Vec::new();
+		let mut timers = vec![self.event_log_timer()];
 		if !unresolved.is_empty() {
 			self.log(format!("Will keep trying to resolve {} every {} seconds.", unresolved.join(", "), RESOLVE_RETRY_SECONDS));
 			timers.push(self.spawn_timer(Duration::from_secs(RESOLVE_RETRY_SECONDS), |run| run.retry_unresolved()));
@@ -403,6 +419,7 @@ impl PingSession {
 			Ok(r) => r,
 			Err(e) => {
 				if !quiet_failure {
+					self.event_log.note(&host_key, "UNRESOLVED", format!("error={}", event_log::quote(&e)));
 					self.log(e);
 				}
 				return false;
@@ -469,6 +486,7 @@ impl PingSession {
 				self.log(format!("{host} now resolves to {ip} (was {previous_target})."));
 			}
 		}
+		self.event_log.note(&host_key, "HOST", format!("ip={ip}"));
 		self.log(format!(
 			"{}{}{}{}",
 			if self.trace_route { "Tracing route to " } else { "Pinging " },
@@ -500,6 +518,13 @@ impl PingSession {
 		let now = clock::now_unix_ms();
 		self.data.begin_run(now);
 		self.prune_saved_data(now);
+		self.event_log.start(&format!(
+			"mode={} interval={} timeout={}ms process={}",
+			if self.trace_route { "traceroute" } else { "ping" },
+			fmt_interval(self.state.lock().unwrap().interval_ms),
+			self.timeout_ms(),
+			event_log::quote(&name)
+		));
 		let lease = process_net::acquire();
 		let note = process_net::tracing_status().err();
 		{
@@ -516,6 +541,7 @@ impl PingSession {
 		}
 		self.poll_process();
 		let timers = vec![
+			self.event_log_timer(),
 			self.spawn_timer(PROCESS_POLL_INTERVAL, |run| {
 				run.poll_process();
 				true
@@ -551,9 +577,18 @@ impl PingSession {
 		let running = !pids.is_empty();
 		if p.process_running != Some(running) {
 			match (p.process_running, running) {
-				(_, true) => self.log(format!("{name} is running{}.", if pids.len() > 1 { format!(" ({} instances)", pids.len()) } else { String::new() })),
-				(None, false) => self.log(format!("Waiting for {name} to start.")),
-				(Some(_), false) => self.log(format!("{name} is no longer running.")),
+				(_, true) => {
+					self.event_log.note("-", "PROCESS", format!("state=running instances={}", pids.len()));
+					self.log(format!("{name} is running{}.", if pids.len() > 1 { format!(" ({} instances)", pids.len()) } else { String::new() }));
+				}
+				(None, false) => {
+					self.event_log.note("-", "PROCESS", "state=waiting");
+					self.log(format!("Waiting for {name} to start."));
+				}
+				(Some(_), false) => {
+					self.event_log.note("-", "PROCESS", "state=stopped");
+					self.log(format!("{name} is no longer running."));
+				}
 			}
 			p.process_running = Some(running);
 		}
@@ -695,8 +730,9 @@ impl PingSession {
 		if let Some(m) = monitor {
 			tauri::async_runtime::block_on(m.stop());
 		}
-		self.flush_loss_summary(&session);
+		self.event_log.remove_session(session.id, "host-unused");
 		self.unwire_session_events(&session);
+		self.event_log.note(&session.host_key, "HOST_END", "reason=unused");
 		if let Some(w) = writer {
 			w.dispose();
 		}
@@ -709,6 +745,7 @@ impl PingSession {
 	}
 
 	fn fail_start(&self) {
+		self.event_log.finish();
 		self.data.cancel_run();
 		self.release_run_lock();
 		self.state.lock().unwrap().is_running = false;
@@ -739,7 +776,7 @@ impl PingSession {
 		for m in &monitors {
 			m.stop().await;
 		}
-		self.flush_loss_summaries();
+		self.event_log.finish();
 		// Closing files blocks, so it runs on a thread meant for that.
 		let _ = tokio::task::spawn_blocking(move || {
 			for (_, w) in writers {
@@ -781,6 +818,13 @@ impl PingSession {
 		let status_changed = {
 			let mut st = self.state.lock().unwrap();
 			let was_paused = st.interval_ms <= 0;
+			if st.interval_ms != interval_ms && st.is_running && !self.stop_requested.load(Ordering::Relaxed) {
+				match (was_paused, paused) {
+					(_, true) => self.event_log.note("-", "PAUSE", ""),
+					(true, false) => self.event_log.note("-", "RESUME", format!("interval={}", fmt_interval(interval_ms))),
+					(false, false) => self.event_log.note("-", "INTERVAL", format!("interval={}", fmt_interval(interval_ms))),
+				}
+			}
 			st.interval_ms = interval_ms;
 			for m in &st.monitors {
 				if !paused {
@@ -900,9 +944,9 @@ impl PingSession {
 	}
 
 	fn wire_session_events(&self, session: &Arc<MonitoringSession>) {
-		let tracker = Arc::new(Mutex::new(LossTracker::default()));
-		let id = session.add_listener(Arc::new(RunListener { shared: Arc::clone(&self.shared), tracker: Arc::clone(&tracker) }));
-		self.state.lock().unwrap().listeners.push((Arc::clone(session), id, tracker));
+		let id = session.add_listener(Arc::new(RunListener { shared: Arc::clone(&self.shared) }));
+		let log_id = session.add_listener(self.event_log.add_session(session));
+		self.state.lock().unwrap().listeners.push((Arc::clone(session), id, log_id));
 	}
 
 	fn unwire_session_events(&self, session: &Arc<MonitoringSession>) {
@@ -911,66 +955,36 @@ impl PingSession {
 			let pos = st.listeners.iter().position(|(s, _, _)| Arc::ptr_eq(s, session));
 			pos.map(|i| st.listeners.remove(i))
 		};
-		if let Some((s, id, _)) = removed {
+		if let Some((s, id, log_id)) = removed {
 			s.remove_listener(id);
-		}
-	}
-
-	/// Logs one session's loss summary that is still being collected.
-	fn flush_loss_summary(&self, session: &Arc<MonitoringSession>) {
-		let tracker = self.state.lock().unwrap().listeners.iter().find(|(s, _, _)| Arc::ptr_eq(s, session)).map(|(_, _, t)| Arc::clone(t));
-		if let Some(t) = tracker {
-			let summary = t.lock().unwrap().flush(&|ms| format_time(session, ms));
-			if let Some(summary) = summary {
-				let name = session.lock().display_name.clone();
-				self.log(format!("{name}: {summary}"));
-			}
-		}
-	}
-
-	/// Logs the loss summaries that are still being collected (when monitoring stops).
-	fn flush_loss_summaries(&self) {
-		let all: Vec<_> = self.state.lock().unwrap().listeners.iter().map(|(s, _, t)| (Arc::clone(s), Arc::clone(t))).collect();
-		for (s, t) in all {
-			let summary = t.lock().unwrap().flush(&|ms| format_time(&s, ms));
-			if let Some(summary) = summary {
-				let name = s.lock().display_name.clone();
-				self.log(format!("{name}: {summary}"));
-			}
+			s.remove_listener(log_id);
 		}
 	}
 }
 
-fn format_time(s: &MonitoringSession, time_ms: i64) -> String {
-	let t = clock::local::from_unix_ms(s.to_unix_ms(time_ms));
-	format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second)
+/// "1s", "250ms", or "paused".
+fn fmt_interval(ms: i32) -> String {
+	if ms <= 0 {
+		"paused".into()
+	} else if ms % 1000 == 0 {
+		format!("{}s", ms / 1000)
+	} else {
+		format!("{ms}ms")
+	}
 }
 
-/// Counts results and logs route changes for one session of a run.
+/// Counts the results of the sessions of a run.
 struct RunListener {
 	shared: Arc<RunShared>,
-	tracker: Arc<Mutex<LossTracker>>,
 }
 
 impl SessionListener for RunListener {
-	fn on_event(&self, s: &MonitoringSession, st: &SessionState, event: &SessionEvent) {
+	fn on_event(&self, _s: &MonitoringSession, _st: &SessionState, event: &SessionEvent) {
 		match event {
-			SessionEvent::SampleCompleted { ttl, sample } => {
+			SessionEvent::SampleCompleted { sample, .. } => {
 				self.shared.sent.fetch_add(1, Ordering::Relaxed);
 				if sample.is_lost() {
 					self.shared.lost.fetch_add(1, Ordering::Relaxed);
-				}
-				let dest = if s.mode == SessionMode::Direct { 0 } else { st.destination_ttl };
-				if *ttl == dest && (s.mode == SessionMode::Direct || dest > 0) {
-					if self.shared.log_failures {
-						let summary = self.tracker.lock().unwrap().add(sample.is_lost(), sample.time_ms, &|ms| format_time(s, ms));
-						if let Some(summary) = summary {
-							(self.shared.log)(format!("{}: {summary}", st.display_name));
-						}
-					}
-					if !sample.is_lost() && self.shared.log_successes {
-						(self.shared.log)(format!("{}: reply in {} ms at {}", st.display_name, sample.rtt, format_time(s, sample.time_ms)));
-					}
 				}
 			}
 			SessionEvent::SampleVoided { previous, .. } => {
@@ -979,73 +993,7 @@ impl SessionListener for RunListener {
 					self.shared.lost.fetch_sub(1, Ordering::Relaxed);
 				}
 			}
-			SessionEvent::RouteEvent(e) if !e.initial && e.kind == RouteEventKind::HopAddress => {
-				let ip = st.addresses.address(e.value).map(|a| a.to_string()).unwrap_or_default();
-				let host = match st.addresses.hostname(e.value) {
-					Some(h) if !h.is_empty() => format!(" ({h})"),
-					_ => String::new(),
-				};
-				(self.shared.log)(format!("{}: hop {} is now answering from {ip}{host}", st.display_name, e.ttl));
-			}
 			_ => {}
 		}
-	}
-}
-
-/// Turns the destination's lost pings into log lines: one summary per 10 seconds of results that had any loss, e.g.
-/// "12 of 100 pings lost (12%) from 13:58:10 to 13:58:19".  Per-ping lines flood the log at high ping rates, and results do
-/// not arrive in order (a lost ping reports at its timeout, after newer replies).
-#[derive(Default)]
-struct LossTracker {
-	window_start: Option<Instant>,
-	total: u32,
-	lost: u32,
-	first_lost_ms: i64,
-	last_lost_ms: i64,
-}
-
-const LOSS_WINDOW: Duration = Duration::from_secs(10);
-
-impl LossTracker {
-	/// Counts one result.  Returns a summary line when this result closes a window that had loss.
-	fn add(&mut self, is_lost: bool, time_ms: i64, format_time: &dyn Fn(i64) -> String) -> Option<String> {
-		let mut summary = None;
-		if self.window_start.is_some_and(|w| w.elapsed() >= LOSS_WINDOW) {
-			summary = self.flush(format_time);
-		}
-		if self.window_start.is_none() {
-			self.window_start = Some(Instant::now());
-		}
-		self.total += 1;
-		if is_lost {
-			if self.lost == 0 {
-				self.first_lost_ms = time_ms;
-				self.last_lost_ms = time_ms;
-			}
-			self.lost += 1;
-			self.first_lost_ms = self.first_lost_ms.min(time_ms);
-			self.last_lost_ms = self.last_lost_ms.max(time_ms);
-		}
-		summary
-	}
-
-	/// Ends the current window.  Returns its summary, or None if it had no loss.
-	fn flush(&mut self, format_time: &dyn Fn(i64) -> String) -> Option<String> {
-		let summary = match self.lost {
-			0 => None,
-			1 => Some(format!("ping lost at {}", format_time(self.first_lost_ms))),
-			lost => {
-				let range = format!("from {} to {}", format_time(self.first_lost_ms), format_time(self.last_lost_ms));
-				if lost == self.total {
-					Some(format!("all {lost} pings lost {range}"))
-				} else {
-					let p = 100.0 * lost as f64 / self.total as f64;
-					let pct = if p < 1.0 { "<1%".to_string() } else { format!("{}%", p.round()) };
-					Some(format!("{lost} of {} pings lost ({pct}) {range}", self.total))
-				}
-			}
-		};
-		*self = LossTracker::default();
-		summary
 	}
 }

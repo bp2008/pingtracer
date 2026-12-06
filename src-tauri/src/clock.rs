@@ -60,6 +60,30 @@ pub mod local {
 		imp::to_unix_ms(y, m, d, 0, 0, 0)
 	}
 
+	/// The local time zone's offset from UTC at `unix_ms`, in minutes (e.g. -420 for UTC-07:00).
+	pub fn utc_offset_minutes(unix_ms: i64) -> i32 {
+		let t = from_unix_ms(unix_ms);
+		let local_as_utc_s = days_from_civil(t.year, t.month, t.day) * 86_400 + (t.hour * 3600 + t.minute * 60 + t.second) as i64;
+		((local_as_utc_s - unix_ms.div_euclid(1000)) as f64 / 60.0).round() as i32
+	}
+
+	/// The Unix milliseconds of the next start of a local clock hour (hh:00:00) after `unix_ms`.
+	pub fn next_hour_unix_ms(unix_ms: i64) -> i64 {
+		let offset = utc_offset_minutes(unix_ms) as i64 * 60_000;
+		((unix_ms + offset).div_euclid(3_600_000) + 1) * 3_600_000 - offset
+	}
+
+	/// Days from 1970-01-01 to the given date of the proleptic Gregorian calendar.
+	fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+		let y = if m <= 2 { y as i64 - 1 } else { y as i64 };
+		let era = y.div_euclid(400);
+		let yoe = y - era * 400;
+		let m = m as i64;
+		let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d as i64 - 1;
+		let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+		era * 146_097 + doe - 719_468
+	}
+
 	fn days_in_month(y: i32, m: u32) -> u32 {
 		match m {
 			1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,

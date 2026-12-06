@@ -1066,8 +1066,7 @@ impl Hub {
 		cfg.upper_limit = int_or_none(t, "upperLimit").unwrap_or(cfg.upper_limit);
 		cfg.lower_limit = int_or_none(t, "lowerLimit").unwrap_or(cfg.lower_limit);
 		cfg.scaling_method_id = int_or_none(t, "scalingMethodID").unwrap_or(cfg.scaling_method_id);
-		cfg.log_failures = b("logFailures", cfg.log_failures);
-		cfg.log_successes = b("logSuccesses", cfg.log_successes);
+		cfg.event_log_file = b("eventLogFile", cfg.event_log_file);
 		// 0 (or less) means the global setting.
 		if let Some(r) = long_or_none(t, "dataRetentionOverrideSeconds") {
 			cfg.data_retention_override_seconds = if r <= 0 { 0 } else { r.clamp(MIN_RETENTION_SECONDS, MAX_RETENTION_SECONDS) };

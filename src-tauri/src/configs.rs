@@ -50,8 +50,8 @@ pub struct PingConfiguration {
 	pub upper_limit: i32,
 	pub lower_limit: i32,
 	pub scaling_method_id: i32,
-	pub log_failures: bool,
-	pub log_successes: bool,
+	/// Write the configuration's significant network events to a file in the event log folder (see event_log/mod.rs).
+	pub event_log_file: bool,
 }
 
 impl Default for PingConfiguration {
@@ -80,8 +80,7 @@ impl Default for PingConfiguration {
 			upper_limit: 300,
 			lower_limit: 0,
 			scaling_method_id: 0,
-			log_failures: true,
-			log_successes: false,
+			event_log_file: true,
 		}
 	}
 }
@@ -128,8 +127,7 @@ impl PingConfiguration {
 			upper_limit: e.get_i32("upperLimit", d.upper_limit),
 			lower_limit: e.get_i32("lowerLimit", d.lower_limit),
 			scaling_method_id: e.get_i32("ScalingMethodID", d.scaling_method_id),
-			log_failures: e.get_bool("logFailures", d.log_failures),
-			log_successes: e.get_bool("logSuccesses", d.log_successes),
+			event_log_file: e.get_bool("eventLogFile", d.event_log_file),
 		};
 		// A PingTracer 2.x hosts.cfg has a ping rate instead of an interval.
 		if let Some(rate) = e.get_opt_i32("rate") {
@@ -171,8 +169,7 @@ impl PingConfiguration {
 		e.set("upperLimit", self.upper_limit);
 		e.set("lowerLimit", self.lower_limit);
 		e.set("ScalingMethodID", self.scaling_method_id);
-		e.set("logFailures", self.log_failures);
-		e.set("logSuccesses", self.log_successes);
+		e.set("eventLogFile", self.event_log_file);
 		e
 	}
 
@@ -211,8 +208,7 @@ impl PingConfiguration {
 			"upperLimit": self.upper_limit,
 			"lowerLimit": self.lower_limit,
 			"scalingMethodID": self.scaling_method_id,
-			"logFailures": self.log_failures,
-			"logSuccesses": self.log_successes,
+			"eventLogFile": self.event_log_file,
 			"dataRetentionOverrideSeconds": self.data_retention_override_seconds,
 		})
 	}
@@ -348,8 +344,6 @@ impl HostSettings {
 			upper_limit: e.get_i32("upperLimit", d.upper_limit),
 			lower_limit: e.get_i32("lowerLimit", d.lower_limit),
 			scaling_method_id: e.get_i32("ScalingMethodID", d.scaling_method_id),
-			log_failures: e.get_bool("logFailures", d.log_failures),
-			log_successes: e.get_bool("logSuccesses", d.log_successes),
 			..d
 		}
 	}

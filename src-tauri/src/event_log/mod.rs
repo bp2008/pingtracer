@@ -1,0 +1,342 @@
+//! The event log: the significant network events of a running configuration (outages, packet loss and latency episodes,
+//! route changes, hourly statistics), written to a text file per configuration in the data folder's `Event Logs` folder,
+//! and shown in the application's own log.  README.txt (written to that folder too) describes the format.
+//!
+//! Session listeners only queue results.  A timer calls [`EventLog::tick`] every second, which analyzes the results whose
+//! outcome is certain (sent longer ago than the ping timeout) in the order they were sent, and writes the lines.
+
+mod analyzer;
+
+use crate::clock::{self, local};
+use crate::configs::PingConfiguration;
+use crate::storage::records::RouteEventKind;
+use crate::storage::session::{MonitoringSession, SessionEvent, SessionListener, SessionMode, SessionState};
+use analyzer::{HostAnalyzer, Item, Line};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+
+/// The folder, in the data folder, that holds the event logs.
+pub const FOLDER_NAME: &str = "Event Logs";
+const README: &str = include_str!("README.txt");
+/// A file larger than this is renamed "<name> (older).txt" (replacing an older one) and a new one begun.
+const MAX_FILE_BYTES: u64 = 20_000_000;
+/// Results are analyzed this long after their ping's timeout.
+const SETTLE_MS: i64 = 1500;
+/// The events also shown in the application's log.
+const SHOWN_KINDS: [&str; 7] = ["OUTAGE", "OUTAGE_END", "LOSS", "LOSS_END", "LATENCY", "LATENCY_END", "ROUTE"];
+const EOL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
+
+pub struct EventLog {
+	inner: Mutex<Inner>,
+	ui_log: Arc<dyn Fn(String) + Send + Sync>,
+}
+
+struct Inner {
+	file: Option<LogFile>,
+	hosts: Vec<HostEntry>,
+	/// Lines from outside the analyzers, held until the analyzers have caught up with their time.
+	notes: Vec<Line>,
+	utc_offset: Option<i32>,
+	/// START was logged, and STOP not yet.
+	started: bool,
+}
+
+struct HostEntry {
+	session_id: u32,
+	queue: Arc<Mutex<Vec<Item>>>,
+	analyzer: HostAnalyzer,
+}
+
+impl EventLog {
+	/// `write_file`: write the configuration's file (otherwise events only go to `ui_log`).
+	pub fn new(config: &PingConfiguration, write_file: bool, ui_log: Arc<dyn Fn(String) + Send + Sync>) -> EventLog {
+		let file = write_file.then(|| LogFile {
+			dir: crate::settings::data_folder().join(FOLDER_NAME),
+			guid: config.guid.clone(),
+			name: config.display_name.clone(),
+			path: None,
+			readme_checked: false,
+			failed: false,
+		});
+		EventLog { inner: Mutex::new(Inner { file, hosts: Vec::new(), notes: Vec::new(), utc_offset: None, started: false }), ui_log }
+	}
+
+	/// Logs a line about the whole configuration (host "-") or one host, now.
+	pub fn note(&self, host: &str, kind: &'static str, fields: impl Into<String>) {
+		let line = Line { time: clock::now_unix_ms(), host: host_column(host), kind, fields: fields.into() };
+		self.inner.lock().unwrap().notes.push(line);
+	}
+
+	/// Logs the START line (adding the time zone and version to `fields`).
+	pub fn start(&self, fields: &str) {
+		let now = clock::now_unix_ms();
+		let offset = local::utc_offset_minutes(now);
+		{
+			let mut inner = self.inner.lock().unwrap();
+			inner.utc_offset = Some(offset);
+			inner.started = true;
+		}
+		self.note("-", "START", format!("{fields} utc_offset={} version={}", fmt_offset(offset), env!("CARGO_PKG_VERSION")));
+	}
+
+	/// Starts following a session; returns the listener to attach to it.
+	pub fn add_session(&self, session: &Arc<MonitoringSession>) -> Arc<dyn SessionListener> {
+		let mut inner = self.inner.lock().unwrap();
+		if let Some(e) = inner.hosts.iter().find(|e| e.session_id == session.id) {
+			return Arc::new(Listener { queue: Arc::clone(&e.queue) });
+		}
+		let queue = Arc::new(Mutex::new(Vec::new()));
+		let target = session.lock().target;
+		let analyzer = HostAnalyzer::new(&host_column(&session.host_key), session.mode == SessionMode::TraceRoute, Some(target), clock::now_unix_ms());
+		inner.hosts.push(HostEntry { session_id: session.id, queue: Arc::clone(&queue), analyzer });
+		Arc::new(Listener { queue })
+	}
+
+	/// Stops following a session (whose monitor has stopped), closing what is open for it.
+	pub fn remove_session(&self, session_id: u32, reason: &str) {
+		let mut inner = self.inner.lock().unwrap();
+		let Some(i) = inner.hosts.iter().position(|e| e.session_id == session_id) else { return };
+		let mut e = inner.hosts.remove(i);
+		let items = std::mem::take(&mut *e.queue.lock().unwrap());
+		e.analyzer.push(items);
+		let lines = e.analyzer.finish(clock::now_unix_ms(), reason);
+		inner.notes.extend(lines);
+	}
+
+	/// Analyzes the results that are all in (sent more than `timeout_ms` ago, plus a margin) and writes the lines.
+	pub fn tick(&self, timeout_ms: i64) {
+		let cutoff = clock::now_unix_ms() - timeout_ms - SETTLE_MS;
+		let mut inner = self.inner.lock().unwrap();
+		let mut lines = Vec::new();
+		for e in &mut inner.hosts {
+			let items = std::mem::take(&mut *e.queue.lock().unwrap());
+			e.analyzer.push(items);
+			lines.extend(e.analyzer.advance(cutoff));
+		}
+		let offset = local::utc_offset_minutes(cutoff);
+		if inner.utc_offset.is_some_and(|o| o != offset) {
+			lines.push(Line { time: cutoff, host: "-".into(), kind: "TIMEZONE", fields: format!("utc_offset={}", fmt_offset(offset)) });
+		}
+		inner.utc_offset = Some(offset);
+		let notes = std::mem::take(&mut inner.notes);
+		let (due, later): (Vec<Line>, Vec<Line>) = notes.into_iter().partition(|l| l.time <= cutoff);
+		inner.notes = later;
+		lines.extend(due);
+		self.output(&mut inner, lines);
+	}
+
+	/// Ends the log of a run (after its monitors stopped): closes everything open and writes STOP.
+	pub fn finish(&self) {
+		let now = clock::now_unix_ms();
+		let mut inner = self.inner.lock().unwrap();
+		if !std::mem::take(&mut inner.started) {
+			return;
+		}
+		let mut lines = std::mem::take(&mut inner.notes);
+		for mut e in std::mem::take(&mut inner.hosts) {
+			let items = std::mem::take(&mut *e.queue.lock().unwrap());
+			e.analyzer.push(items);
+			lines.extend(e.analyzer.finish(now, "stop"));
+		}
+		lines.push(Line { time: now, host: "-".into(), kind: "STOP", fields: String::new() });
+		self.output(&mut inner, lines);
+	}
+
+	fn output(&self, inner: &mut Inner, mut lines: Vec<Line>) {
+		if lines.is_empty() {
+			return;
+		}
+		lines.sort_by_key(|l| l.time);
+		if let Some(file) = &mut inner.file {
+			let text: String = lines.iter().map(|l| l.to_text() + EOL).collect();
+			match file.append(&text) {
+				Ok(()) => file.failed = false,
+				Err(e) => {
+					if !file.failed {
+						(self.ui_log)(format!("Unable to write the event log file: {e}"));
+					}
+					file.failed = true;
+				}
+			}
+		}
+		for l in lines.iter().filter(|l| SHOWN_KINDS.contains(&l.kind)) {
+			(self.ui_log)(format!("{} {} {}", l.host, l.kind, l.fields));
+		}
+	}
+}
+
+/// "-07:00"
+fn fmt_offset(minutes: i32) -> String {
+	let sign = if minutes < 0 { '-' } else { '+' };
+	format!("{sign}{:02}:{:02}", minutes.abs() / 60, minutes.abs() % 60)
+}
+
+/// A host for the host column: no spaces (host entries never contain any, but be sure).
+fn host_column(host: &str) -> String {
+	let h: String = host.trim().chars().map(|c| if c.is_whitespace() { '_' } else { c }).collect();
+	if h.is_empty() { "?".into() } else { h }
+}
+
+/// A value for a key=value field: in double quotes if it has spaces (and no double quotes inside).
+pub fn quote(value: &str) -> String {
+	let v = value.replace(['\r', '\n'], " ").replace('"', "'");
+	if v.is_empty() || v.contains(char::is_whitespace) { format!("\"{v}\"") } else { v }
+}
+
+/// Queues a session's results and route changes for its analyzer.  Runs with the session locked, so it only queues.
+struct Listener {
+	queue: Arc<Mutex<Vec<Item>>>,
+}
+
+impl SessionListener for Listener {
+	fn on_event(&self, s: &MonitoringSession, st: &SessionState, event: &SessionEvent) {
+		let item = match event {
+			SessionEvent::SampleCompleted { ttl, sample } => {
+				let direct = s.mode == SessionMode::Direct;
+				let dest_ttl = if direct { 0 } else { st.destination_ttl };
+				Item::Sample {
+					time: s.to_unix_ms(sample.time_ms),
+					ttl: *ttl,
+					dest: direct || (dest_ttl > 0 && *ttl == dest_ttl),
+					dest_ttl,
+					rtt: sample.is_success().then_some(sample.rtt),
+					addr: st.addresses.address(sample.addr),
+				}
+			}
+			SessionEvent::RouteEvent(e) if !e.initial => {
+				let time = s.to_unix_ms(e.time_ms);
+				match e.kind {
+					RouteEventKind::HopAddress => Item::HopChanged { time, ttl: e.ttl, addr: st.addresses.address(e.value) },
+					RouteEventKind::DestinationTtl => Item::HopCount { time, hops: e.ttl, previous: e.value as u8 },
+					RouteEventKind::Target => match st.addresses.address(e.value) {
+						Some(ip) => Item::Target { time, ip },
+						None => return,
+					},
+				}
+			}
+			_ => return,
+		};
+		self.queue.lock().unwrap().push(item);
+	}
+}
+
+/// The configuration's file.  Opened for each batch of lines (they are few), so it may be read, moved or deleted freely.
+struct LogFile {
+	dir: PathBuf,
+	guid: String,
+	name: String,
+	path: Option<PathBuf>,
+	readme_checked: bool,
+	/// The last write failed (and the failure was reported).
+	failed: bool,
+}
+
+impl LogFile {
+	fn append(&mut self, text: &str) -> std::io::Result<()> {
+		fs::create_dir_all(&self.dir)?;
+		if !self.readme_checked {
+			self.readme_checked = true;
+			let readme = README.replace("\r\n", "\n").replace('\n', EOL);
+			let path = self.dir.join("README.txt");
+			if fs::read_to_string(&path).ok().as_deref() != Some(readme.as_str()) {
+				let _ = fs::write(&path, readme);
+			}
+		}
+		let path = match &self.path {
+			Some(p) => p.clone(),
+			None => {
+				let p = self.choose_path();
+				self.path = Some(p.clone());
+				p
+			}
+		};
+		let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+		if size > MAX_FILE_BYTES {
+			let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+			let older = path.with_file_name(format!("{stem} (older).txt"));
+			let _ = fs::remove_file(&older);
+			fs::rename(&path, &older)?;
+		}
+		let is_new = size == 0 || size > MAX_FILE_BYTES;
+		let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
+		let mut out = String::new();
+		if is_new {
+			out.push_str(&self.header());
+		}
+		out.push_str(text);
+		f.write_all(out.as_bytes())
+	}
+
+	/// "<configuration name>.txt", unless that file is another configuration's (with the same name): then the name with
+	/// the start of this configuration's id added.
+	fn choose_path(&self) -> PathBuf {
+		let base = safe_file_name(&self.name);
+		let plain = self.dir.join(format!("{base}.txt"));
+		if self.is_ours_or_absent(&plain) {
+			return plain;
+		}
+		self.dir.join(format!("{base} ({}).txt", self.guid.chars().take(8).collect::<String>()))
+	}
+
+	fn is_ours_or_absent(&self, path: &PathBuf) -> bool {
+		let Ok(mut f) = fs::File::open(path) else { return true };
+		let mut start = [0u8; 512];
+		let n = f.read(&mut start).unwrap_or(0);
+		n == 0 || String::from_utf8_lossy(&start[..n]).contains(&self.guid)
+	}
+
+	fn header(&self) -> String {
+		[
+			format!("# PingTracer event log of the configuration {} (id {})", quote(&self.name), self.guid),
+			"# Significant network events, and one STATS line per host per hour.  README.txt in this folder explains them all.".into(),
+			"# Lines: <date> <time> <host> <EVENT> key=value...  (local time; host - is the whole configuration)".into(),
+			"# OUTAGE: no replies.  LOSS with med= near base=: link loss.  LATENCY with little loss: bufferbloat.".into(),
+			"# LOSS and LATENCY together: congestion.  from_hop=: the first hop of the route that shows the problem.".into(),
+		]
+		.iter()
+		.map(|l| format!("{l}{EOL}"))
+		.collect()
+	}
+}
+
+/// A configuration name made safe as a file name on every platform.
+fn safe_file_name(name: &str) -> String {
+	let mut s: String = name.chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).collect();
+	s = s.trim().trim_end_matches(['.', ' ']).chars().take(80).collect::<String>().trim().to_string();
+	if s.is_empty() {
+		return "Untitled".into();
+	}
+	let upper = s.split('.').next().unwrap_or("").to_ascii_uppercase();
+	let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+		|| ((upper.starts_with("COM") || upper.starts_with("LPT")) && upper.len() == 4 && upper.as_bytes()[3].is_ascii_digit());
+	if reserved {
+		s.push('_');
+	}
+	s
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn file_names() {
+		assert_eq!(safe_file_name("Home Internet"), "Home Internet");
+		assert_eq!(safe_file_name("a/b: c?"), "a_b_ c_");
+		assert_eq!(safe_file_name("  ...  "), "Untitled");
+		assert_eq!(safe_file_name("con"), "con_");
+		assert_eq!(safe_file_name("Game.exe."), "Game.exe");
+	}
+
+	#[test]
+	fn quoting() {
+		assert_eq!(quote("Game.exe"), "Game.exe");
+		assert_eq!(quote("My \"Game\".exe"), "\"My 'Game'.exe\"");
+		assert_eq!(quote(""), "\"\"");
+		assert_eq!(fmt_offset(-420), "-07:00");
+		assert_eq!(fmt_offset(330), "+05:30");
+	}
+}

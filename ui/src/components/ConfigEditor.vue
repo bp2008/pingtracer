@@ -132,9 +132,9 @@
 					</select>
 				</div>
 
-				<div class="form-row">
-					<label class="checkbox-label"><input type="checkbox" v-model="form.logFailures" /> Log Failures</label>
-					<label class="checkbox-label"><input type="checkbox" v-model="form.logSuccesses" /> Log Successes</label>
+				<div class="form-group">
+					<label class="checkbox-label"><input type="checkbox" v-model="form.eventLogFile" /> Write an event log file</label>
+					<div class="hint">Outages, packet loss, latency spikes, route changes and hourly statistics, in a text file named after this configuration in the <code>Event Logs</code> folder of the data folder. Its <code>README.txt</code> explains the format.</div>
 				</div>
 			</div>
 
@@ -202,8 +202,7 @@ export default {
 			upperLimit: 300,
 			lowerLimit: 0,
 			scalingMethodID: 0,
-			logFailures: true,
-			logSuccesses: false,
+			eventLogFile: true,
 			/** 0: the global setting. */
 			dataRetentionOverrideSeconds: 0,
 		};
