@@ -25,7 +25,7 @@ namespace PingTracer
 		public static Pen penSuccessWorse = new Pen(brushSuccessWorse, 1);
 		public static Brush brushFailure = new SolidBrush(Color.FromArgb(255, 0, 0));
 		public static Pen penFailure = new Pen(brushFailure, 1);
-		public static Brush brushLateReply = new SolidBrush(Color.FromArgb(0, 160, 255));
+		public static Brush brushLateReply = new SolidBrush(Color.FromArgb(255, 140, 0));
 		public static Pen penLateReply = new Pen(brushLateReply, 1);
 		public static Brush brushText = new SolidBrush(Color.FromArgb(255, 255, 255));
 		public static Color colorBackground = Color.FromArgb(0, 0, 0);
@@ -353,6 +353,7 @@ namespace PingTracer
 			int sum = 0;
 			int successCount = 0;
 			int completedCount = 0;
+			int lateCount = 0; // Timed out, but the reply came later.
 			long jitterSum = 0;
 			int jitterSamples = 0;
 			int previousTime = -1; // Response time of the previous ping, or -1 if it did not get a response.
@@ -383,15 +384,23 @@ namespace PingTracer
 					previousTime = last;
 				}
 				else
+				{
 					previousTime = -1;
+					if (p.late)
+						lateCount++;
+				}
 			}
 
 			// Jitter is the mean absolute difference between the response times of consecutive pings.
 			jitter = jitterSamples == 0 ? 0 : (int)Math.Round((double)jitterSum / jitterSamples);
 
 			decimal packetLoss = 0;
+			decimal lateShare = 0;
 			if (completedCount > 0)
+			{
 				packetLoss = ((completedCount - successCount) / (decimal)completedCount) * 100;
+				lateShare = (lateCount / (decimal)completedCount) * 100;
+			}
 
 			avg = sum == 0 || successCount == 0 ? 0 : (int)((double)sum / (double)successCount);
 			if (min == int.MaxValue)
@@ -584,7 +593,12 @@ namespace PingTracer
 			if (scrollXOffset != 0 && settings.warnGraphNotLive)
 				statusStr += "NOT LIVE -" + scrollXOffset + ": ";
 			if (ShowPacketLoss)
+			{
 				statusStr += packetLoss.ToString("0.00") + "% ";
+				// Of the loss, the share whose replies came after the timeout: late, not lost.
+				if (lateCount > 0)
+					statusStr += "(" + lateShare.ToString("0.00") + "% late) ";
+			}
 
 			List<int> intVals = new List<int>();
 			if (ShowLastPing)
