@@ -55,6 +55,17 @@ namespace PingTracer.Tracer
 			return Math.Max(pingTimeoutMsMin, Math.Min(pingTimeoutMsMax, pingTimeoutMs));
 		}
 		/// <summary>
+		/// How much longer (in milliseconds) to keep listening for a reply after the ping has been shown as timed out.  A reply which arrives in that time is recorded as late, with its real round trip time, so a late packet can be told apart from a lost one.  0 turns this off.
+		/// </summary>
+		public int lateReplyWaitMs = 0;
+		/// <summary>
+		/// Gets <see cref="lateReplyWaitMs"/>, limited so that the timeout plus this wait stays within <see cref="pingTimeoutMsMax"/>.
+		/// </summary>
+		public int GetLateReplyWaitMs()
+		{
+			return Math.Max(0, Math.Min(pingTimeoutMsMax - GetPingTimeoutMs(), lateReplyWaitMs));
+		}
+		/// <summary>
 		/// Size in bytes of the payload sent with each ping, or -1 to use the program-wide <see cref="Settings.pingPayloadSizeBytes"/>.  Configurations saved before this field existed load as -1, so they keep behaving as they did.
 		/// </summary>
 		public int pingPayloadSizeBytes = -1;
