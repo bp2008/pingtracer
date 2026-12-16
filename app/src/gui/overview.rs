@@ -301,7 +301,7 @@ impl Overview {
 }
 
 fn config_menu(ui: &mut egui::Ui, c: &super::model::Config, m: &Model, conn: &Connection, actions: &mut Vec<Action>, reordering: &mut bool) {
-	use theme::{MenuIcon, menu_item};
+	use theme::{MenuIcon, menu_item, menu_separator};
 	ui.spacing_mut().item_spacing.y = 0.0;
 	// `.m-head`.
 	ui.add_space(2.0);
@@ -338,11 +338,6 @@ fn config_menu(ui: &mut egui::Ui, c: &super::model::Config, m: &Model, conn: &Co
 	}
 }
 
-/// `.m-sep`.
-fn menu_separator(ui: &mut egui::Ui) {
-	let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
-	ui.painter().hline(r.x_range(), r.center().y, egui::Stroke::new(1.0, Color32::from_rgb(0x2e, 0x2e, 0x3e)));
-}
 
 /// The list of every configuration, to put in order: drag a row, or use its arrows.
 fn reorder(ui: &mut egui::Ui, model: &mut Model, conn: &Connection) {

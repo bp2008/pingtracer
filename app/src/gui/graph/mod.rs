@@ -185,6 +185,9 @@ pub struct GraphView {
 	pub view: ViewInfo,
 	/// Not saved as the preferred zoom (a history file's graph).
 	pub history: bool,
+	/// Leaves room at the right for the LIVE strip even without one, to keep the same width as the graphs it zooms and
+	/// scrolls with.
+	pub reserve_strip: bool,
 }
 
 impl GraphView {
@@ -205,6 +208,7 @@ impl GraphView {
 			highlight: None,
 			view: ViewInfo::default(),
 			history: false,
+			reserve_strip: false,
 		}
 	}
 
@@ -261,7 +265,7 @@ impl GraphView {
 		}
 		let now = env.conn.server_now();
 		let live_state = self.r.live_state(env.data);
-		let strip_w = if live_state.is_some() { STRIP_W } else { 0.0 };
+		let strip_w = if live_state.is_some() || self.reserve_strip { STRIP_W } else { 0.0 };
 		let plot = Rect::from_min_max(rect.min, pos2(rect.right() - strip_w, rect.bottom()));
 		let w_dev = (plot.width() * ppp).round() as i32;
 		let h_dev = (plot.height() * ppp).round() as i32;
@@ -768,8 +772,10 @@ impl GraphView {
 		let galley = painter.layout_no_wrap(text, font, Color32::WHITE);
 		let tw = galley.size().x;
 		let lx = if p.x + 8.0 + tw > rect.right() { p.x - tw - 8.0 } else { p.x + 8.0 };
-		painter.rect_filled(Rect::from_min_size(pos2(lx - 2.0, y - 14.0), vec2(tw + 4.0, 13.0)), 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 178));
-		painter.galley(pos2(lx, y - 13.5), galley, Color32::WHITE);
+		// Above the line, or below it where the graph's top edge would cut it off.
+		let top = if y - 14.0 < rect.top() { y + 1.0 } else { y - 14.0 };
+		painter.rect_filled(Rect::from_min_size(pos2(lx - 2.0, top), vec2(tw + 4.0, 13.0)), 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 178));
+		painter.galley(pos2(lx, top + 0.5), galley, Color32::WHITE);
 	}
 
 	fn tooltip(&self, ctx: &egui::Context, p: Pos2, rect: Rect, data: &DataStore, ppp: f32, paused: bool) {
@@ -1077,6 +1083,9 @@ impl GraphView {
 		let id = ui.scope_id().with(("strip", self.r.id));
 		let resp = ui.interact(strip, id, Sense::click());
 		let go_live = !live && resp.clicked();
+		if !live && resp.hovered() {
+			ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+		}
 		let label_rect = Rect::from_min_max(pos2(strip.left() + 2.0 + LAMP_W, strip.top()), strip.max);
 		if live {
 			let mut mesh = Mesh::default();

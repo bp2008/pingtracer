@@ -8,7 +8,11 @@ Found by the user in the first egui build (December 2026). Fixed since: the dark
 and menus drawn like the web interface's (symbols as shapes, never from the emoji font), the hand pointer on
 clickable things, hover contrast, the selection color, and dialogs (sized to their content, scrolling beyond 88% of the
 window, with an always-visible close button), and the dialogs' fields (labels, help text, inputs, checkboxes, the
-configuration editor's Hosts / program choice and program list). Still open:
+configuration editor's Hosts / program choice and program list). The second round (December 2026) is done too: a
+"Main Menu" in the header and a ☰ menu on every pane's toolbar (so nothing is lost in a narrow window), Overview and
+Panes as icons in narrow windows, the Go live button removed (the LIVE strip does that), an even plus sign, the
+hovered value's label kept inside the graph, the hand pointer on the LIVE strip, the title bar dark from the start, and
+stacked panes that zoom and scroll together (a setting). Still open:
 
 - **The LIVE strip's color bars** sometimes render gray where green was expected. Gray means a hop's replies are
   overdue (none for 2.5 ping intervals although it was answering). The native code matches the web interface's line
@@ -17,6 +21,14 @@ configuration editor's Hosts / program choice and program list). Still open:
   a row, which the web interface shows too. Needs a case where the two differ: note the configuration and the hop
   when it happens again, and compare with a browser on the same data at the same time.
 - The selection color and the configuration context menu have not been checked on screen yet.
+- **The web interface has none of the second round yet**: its toolbars still move items into a menu only when they do
+  not fit, it has no "Main Menu", and its stacked panes do not zoom and scroll together (the server keeps the setting,
+  `syncStackedPanes`, for it already). Bring it in line, or decide that the two differ here.
+- **Popup menus and screen readers**: the accessibility rectangles of a popup menu's items are about 16 pixels off
+  their drawn place, so assistive technology (and background clicks in testing) cannot reach them. Probably egui's
+  popup positioning on its first frame; check with Accessibility Insights or Narrator.
+- Zooming and scrolling stacked panes together is covered by unit tests (grouping, which pane leads, the copied view);
+  the user should confirm it in use, with the mouse wheel and dragging, on their own three stacked configurations.
 - Go through every screen side by side with the web interface for other differences in spacing, colors, fonts and
   states (disabled, hovered, pressed, focused).
 

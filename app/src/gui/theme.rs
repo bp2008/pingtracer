@@ -132,12 +132,6 @@ pub enum Tone {
 	Accept,
 	/// The overview's Start on a stopped configuration (`.btn.start`): a quiet button with green text.
 	StartText,
-	/// The Live button while showing the latest data (`.live-btn.on`).
-	LiveOn,
-	/// The Live button while scrolled back (`.live-btn:not(.on)`).
-	LiveOff,
-	/// The Live button's flash while scrolled back (`.live-btn.flash`).
-	Flash,
 	/// The header's Overview and Panes (`.nav a`, `.nav a.on`).
 	Tab(bool),
 	/// No frame, the text brightens on hover: a dialog's close button (`.dlg-close`).
@@ -150,7 +144,6 @@ struct Look {
 	border: Color32,
 	text: Color32,
 	hover_text: Color32,
-	dot: Color32,
 }
 
 fn look(tone: Tone) -> Look {
@@ -160,7 +153,6 @@ fn look(tone: Tone) -> Look {
 		border: rgb(border),
 		text: rgb(text),
 		hover_text: rgb(text),
-		dot: rgb(text),
 	};
 	match tone {
 		Tone::Tool => l(0x2a2a38, 0x383850, 0x44445a, 0xe0e0e0),
@@ -171,9 +163,6 @@ fn look(tone: Tone) -> Look {
 		Tone::Stop => l(0x5e1d1d, 0x742626, 0x8a2e2e, 0xe0e0e0),
 		Tone::Accept => l(0x24481c, 0x2e5a24, 0x3a7030, 0xe8ffe8),
 		Tone::StartText => l(0x22222e, 0x33334a, 0x3c3c50, 0x9fe89f),
-		Tone::LiveOn => Look { dot: rgb(0xe8f3ff), ..l(0x2a2a38, 0x383850, 0x4a7cc4, 0xcfe4ff) },
-		Tone::LiveOff => Look { dot: rgb(0xffc36b), ..l(0x2a2a38, 0x383850, 0xa86410, 0xffd9a0) },
-		Tone::Flash => Look { dot: Color32::WHITE, ..l(0xd07a10, 0xd07a10, 0xffc36b, 0xffffff) },
 		Tone::Tab(true) => Look { border: Color32::TRANSPARENT, ..l(0x26304a, 0x26304a, 0, 0xe6ecff) },
 		Tone::Tab(false) => Look { fill: Color32::TRANSPARENT, border: Color32::TRANSPARENT, hover_text: rgb(0xdcdce8), ..l(0, 0x22222e, 0, 0x9a9eb4) },
 		Tone::Bare => Look { fill: Color32::TRANSPARENT, hover_fill: Color32::TRANSPARENT, border: Color32::TRANSPARENT, hover_text: Color32::WHITE, ..l(0, 0, 0, 0xaaaaaa) },
@@ -194,8 +183,14 @@ pub enum Icon {
 	Minus,
 	/// ✕
 	Cross,
-	/// The Live button's dot.
-	Dot,
+	/// ☰, a menu.
+	Menu,
+	/// The overview (four tiles).
+	Grid,
+	/// The panes (a frame split in two).
+	Panes,
+	/// Four corners: show only the graphs.
+	Expand,
 }
 
 /// A button styled like the browser interface's: a 1-pixel border, a fill that lightens on hover, the hand pointer,
@@ -210,11 +205,13 @@ pub struct Btn {
 	min_width: f32,
 	badge: Option<String>,
 	name: Option<String>,
+	/// Its menu is open (`.menu-btn.open`).
+	open: bool,
 }
 
 impl Btn {
 	pub fn new(text: impl Into<String>) -> Btn {
-		Btn { text: text.into(), icon: None, tone: Tone::Tool, size: 13.0, height: None, pad: 8.0, min_width: 0.0, badge: None, name: None }
+		Btn { text: text.into(), icon: None, tone: Tone::Tool, size: 13.0, height: None, pad: 8.0, min_width: 0.0, badge: None, name: None, open: false }
 	}
 	/// A symbol alone: a square-ish button.
 	pub fn icon(icon: Icon) -> Btn {
@@ -251,6 +248,10 @@ impl Btn {
 		self
 	}
 	/// A small red count after the text (`.badge`).
+	pub fn open(mut self, open: bool) -> Btn {
+		self.open = open;
+		self
+	}
 	pub fn badge(mut self, text: impl Into<String>) -> Btn {
 		self.badge = Some(text.into());
 		self
@@ -269,10 +270,9 @@ impl egui::Widget for Btn {
 		let badge = self.badge.as_ref().map(|b| ui.painter().layout_no_wrap(b.clone(), FontId::proportional(10.0), Color32::WHITE));
 		let icon_w = match self.icon {
 			None => 0.0,
-			Some(Icon::Dot) => 8.0,
 			Some(_) => (self.size * 0.72).round(),
 		};
-		let gap = if self.icon.is_some() && galley.is_some() { if self.icon == Some(Icon::Dot) { 6.0 } else { 5.0 } } else { 0.0 };
+		let gap = if self.icon.is_some() && galley.is_some() { 5.0 } else { 0.0 };
 		let text_w = galley.as_ref().map_or(0.0, |g| g.size().x);
 		let badge_w = badge.as_ref().map_or(0.0, |g| g.size().x + 10.0 + 5.0);
 		let content_w = icon_w + gap + text_w + badge_w;
@@ -290,17 +290,18 @@ impl egui::Widget for Btn {
 		}
 		let p = ui.painter();
 		let pressed = hovered && resp.is_pointer_button_down_on();
-		let mut fill = if hovered { look.hover_fill } else { look.fill };
+		let mut fill = if hovered || self.open { look.hover_fill } else { look.fill };
 		if pressed && fill.a() > 0 {
 			fill = fill.gamma_multiply(1.15);
 		}
 		let text_color = if hovered { look.hover_text } else { look.text };
-		p.rect(rect, 3.0, fill, egui::Stroke::new(1.0, look.border), egui::StrokeKind::Inside);
+		let border = if self.open { rgb(0x5a5a78) } else { look.border };
+		p.rect(rect, 3.0, fill, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
 		let mut x = rect.center().x - content_w / 2.0;
 		let cy = rect.center().y;
 		if let Some(icon) = self.icon {
 			let c = egui::pos2(x + icon_w / 2.0, cy);
-			paint_icon(p, icon, c, icon_w, if icon == Icon::Dot { look.dot } else { text_color });
+			paint_icon(p, icon, c, icon_w, text_color);
 			x += icon_w + gap;
 		}
 		if let Some(g) = galley {
@@ -328,27 +329,84 @@ pub fn paint_icon(p: &egui::Painter, icon: Icon, c: egui::Pos2, w: f32, color: C
 		Icon::Square => {
 			p.rect_filled(Rect::from_center_size(c, vec2(s * 1.35, s * 1.35)), 1.0, color);
 		}
-		Icon::Plus => {
-			let r = s * 0.8;
-			p.line_segment([pos2(c.x - r, c.y), pos2(c.x + r, c.y)], Stroke::new(1.3, color));
-			p.line_segment([pos2(c.x, c.y - r), pos2(c.x, c.y + r)], Stroke::new(1.3, color));
+		Icon::Plus => crisp_cross(p, c, s * 0.8, true, color),
+		Icon::Minus => crisp_cross(p, c, s * 0.8, false, color),
+		Icon::Menu => {
+			// ☰: three bars on whole device pixels.
+			let ppp = p.pixels_per_point();
+			let t = (1.5 * ppp).round().max(1.0);
+			let l = (2.0 * s * 0.85 * ppp).round();
+			let gap = (3.5 * ppp).round();
+			let left = (c.x * ppp - l / 2.0).round();
+			let mid = (c.y * ppp - t / 2.0).round();
+			for k in [-1.0, 0.0, 1.0] {
+				let top = mid + k * (gap + t);
+				p.rect_filled(Rect::from_min_max(pos2(left, top) / ppp, pos2(left + l, top + t) / ppp), 0.0, color);
+			}
 		}
-		Icon::Minus => {
-			let r = s * 0.8;
-			p.line_segment([pos2(c.x - r, c.y), pos2(c.x + r, c.y)], Stroke::new(1.3, color));
+		Icon::Expand => {
+			let (h, k) = (s * 0.75, s * 0.5);
+			let stroke = Stroke::new(1.2, color);
+			for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+				let corner = c + vec2(sx * h, sy * h);
+				p.line_segment([corner, corner - vec2(sx * k, 0.0)], stroke);
+				p.line_segment([corner, corner - vec2(0.0, sy * k)], stroke);
+			}
+		}
+		Icon::Grid => {
+			// The overview: four tiles.
+			let ppp = p.pixels_per_point();
+			let a = (4.0 * ppp).round();
+			let g = (2.0 * ppp).round().max(1.0);
+			let left = (c.x * ppp - (2.0 * a + g) / 2.0).round();
+			let top = (c.y * ppp - (2.0 * a + g) / 2.0).round();
+			for (i, j) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+				let min = pos2(left + i * (a + g), top + j * (a + g));
+				p.rect_filled(Rect::from_min_size(min / ppp, vec2(a, a) / ppp), 0.0, color);
+			}
+		}
+		Icon::Panes => {
+			// Panes: a frame split in two, one above the other.
+			let ppp = p.pixels_per_point();
+			let w = (10.0 * ppp).round();
+			let h = (10.0 * ppp).round();
+			let t = (1.2 * ppp).round().max(1.0);
+			let left = (c.x * ppp - w / 2.0).round();
+			let top = (c.y * ppp - h / 2.0).round();
+			let r = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::from_min_max(pos2(left + x0, top + y0) / ppp, pos2(left + x1, top + y1) / ppp);
+			let mid = ((h - t) / 2.0).round();
+			for rect in [r(0.0, 0.0, w, t), r(0.0, h - t, w, h), r(0.0, t, t, h - t), r(w - t, t, w, h - t), r(t, mid, w - t, mid + t)] {
+				p.rect_filled(rect, 0.0, color);
+			}
 		}
 		Icon::Cross => {
 			let r = s * 0.62;
 			p.line_segment([pos2(c.x - r, c.y - r), pos2(c.x + r, c.y + r)], Stroke::new(1.3, color));
 			p.line_segment([pos2(c.x - r, c.y + r), pos2(c.x + r, c.y - r)], Stroke::new(1.3, color));
 		}
-		Icon::Dot => {
-			if color == rgb(0xe8f3ff) {
-				// `.live-btn.on .live-dot`'s glow.
-				p.circle_filled(c, 5.5, Color32::from_rgba_unmultiplied(0x9c, 0xca, 0xff, 50));
-			}
-			p.circle_filled(c, 4.0, color);
-		}
+	}
+}
+
+/// A plus (or a minus) of bars on whole device pixels, its arms all the same length: lines at fractional positions
+/// are smoothed unevenly, so some arms looked shorter than others.
+fn crisp_cross(p: &egui::Painter, c: egui::Pos2, r: f32, vertical: bool, color: Color32) {
+	use egui::pos2;
+	let ppp = p.pixels_per_point();
+	let t = (1.3 * ppp).round().max(1.0);
+	let mut l = (2.0 * r * ppp).round();
+	if (l - t) % 2.0 != 0.0 {
+		l += 1.0;
+	}
+	let left = (c.x * ppp - l / 2.0).round();
+	let top = (c.y * ppp - t / 2.0).round();
+	let px = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::from_min_max(pos2(x0, y0) / ppp, pos2(x1, y1) / ppp);
+	p.rect_filled(px(left, top, left + l, top + t), 0.0, color);
+	if vertical {
+		// Above and below the horizontal bar (not over it, so that a translucent color is even).
+		let arm = (l - t) / 2.0;
+		let vx = left + arm;
+		p.rect_filled(px(vx, top - arm, vx + t, top), 0.0, color);
+		p.rect_filled(px(vx, top + t, vx + t, top + t + arm), 0.0, color);
 	}
 }
 
@@ -486,9 +544,17 @@ pub enum MenuIcon<'a> {
 
 /// A menu item like the browser interface's (`.m-item`): the whole row highlights, with the icon in a column of its own.
 pub fn menu_item(ui: &mut egui::Ui, enabled: bool, icon: MenuIcon, text: &str) -> egui::Response {
+	menu_entry(ui, enabled, icon, text, None, None)
+}
+
+/// A menu item with, on its right, a count (`badge`, red like the button's) and a keyboard shortcut (`key`, dim).
+pub fn menu_entry(ui: &mut egui::Ui, enabled: bool, icon: MenuIcon, text: &str, badge: Option<String>, key: Option<&str>) -> egui::Response {
 	let font = FontId::proportional(13.0);
 	let galley = ui.painter().layout_no_wrap(text.to_string(), font.clone(), rgb(0xe0e0e0));
-	let w = (10.0 + 22.0 + 6.0 + galley.size().x + 14.0).max(ui.available_width()).max(210.0);
+	let badge = badge.map(|b| ui.painter().layout_no_wrap(b, FontId::proportional(10.0), Color32::WHITE));
+	let key = key.map(|k| ui.painter().layout_no_wrap(k.to_string(), FontId::proportional(12.0), rgb(0x7c7c8c)));
+	let extra = badge.as_ref().map_or(0.0, |b| b.size().x + 10.0 + 8.0) + key.as_ref().map_or(0.0, |k| k.size().x + 18.0);
+	let w = (10.0 + 22.0 + 6.0 + galley.size().x + extra + 14.0).max(ui.available_width()).max(220.0f32.min(ui.available_width()));
 	let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
 	resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::MenuItem, enabled, text));
 	let resp = if enabled { hand(resp) } else { resp };
@@ -505,7 +571,48 @@ pub fn menu_item(ui: &mut egui::Ui, enabled: bool, icon: MenuIcon, text: &str) -
 				p.text(ico, egui::Align2::CENTER_CENTER, g, font.clone(), rgb(0xb8bcd8).gamma_multiply(fade));
 			}
 		}
-		p.galley(egui::pos2(rect.left() + 38.0, rect.center().y - galley.size().y / 2.0), galley, rgb(0xe0e0e0).gamma_multiply(fade));
+		let x = rect.left() + 38.0;
+		let tw = galley.size().x;
+		p.galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, rgb(0xe0e0e0).gamma_multiply(fade));
+		if let Some(b) = badge {
+			let r = Rect::from_min_size(egui::pos2(x + tw + 8.0, rect.center().y - 7.0), vec2(b.size().x + 10.0, 14.0));
+			p.rect_filled(r, 7.0, rgb(0xb03030));
+			p.galley(egui::pos2(r.center().x - b.size().x / 2.0, rect.center().y - b.size().y / 2.0), b, Color32::WHITE);
+		}
+		if let Some(k) = key {
+			p.galley(egui::pos2(rect.right() - 14.0 - k.size().x, rect.center().y - k.size().y / 2.0), k, Color32::PLACEHOLDER);
+		}
 	}
+	resp
+}
+
+/// `.m-sep`: a line between groups of menu items.
+pub fn menu_separator(ui: &mut egui::Ui) {
+	let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), egui::Sense::hover());
+	ui.painter().hline(r.x_range(), r.center().y, egui::Stroke::new(1.0, rgb(0x2e2e3e)));
+}
+
+/// A button that opens a menu below it, right-aligned with it.  The menu stays open while it is clicked in (its items
+/// close it with `ui.close()`) and closes on a click elsewhere or Escape.
+pub fn menu_button(ui: &mut egui::Ui, id: egui::Id, btn: Btn, hover: &str, contents: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+	let popup_id = id.with("menu");
+	let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+	let mut resp = ui.add(btn.open(open));
+	if !open {
+		resp = resp.on_hover_text(hover);
+	}
+	egui::Popup::menu(&resp)
+		.id(popup_id)
+		.align(egui::RectAlign::BOTTOM_END)
+		.align_alternatives(&[egui::RectAlign::TOP_END, egui::RectAlign::BOTTOM_START])
+		.gap(2.0)
+		.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+		.show(|ui| {
+			// Items fill the menu's width, which on its first frame is all the room there is: as wide as the widest
+			// item needs instead (`.tb-menu`'s 220-pixel minimum, up to 300), and never wider than the window.
+			ui.set_max_width(300.0f32.min(ui.ctx().content_rect().width() - 8.0));
+			ui.spacing_mut().item_spacing.y = 0.0;
+			contents(ui);
+		});
 	resp
 }

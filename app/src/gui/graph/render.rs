@@ -235,13 +235,23 @@ struct Shape {
 }
 
 /// A slide of the view to a new position (going live, Home, the end of a stopped run).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Slide {
 	from: i64,
 	to: i64,
 	live: bool,
 	start: Instant,
 	dur: f64,
+}
+
+/// The view that graphs stacked in one column share (`Renderer::view_sync`): the zoom and the position, including a
+/// slide in progress (copied with its start time, so that the graphs slide in step).
+#[derive(Clone, Copy, PartialEq)]
+pub struct ViewSync {
+	ms: i64,
+	live: bool,
+	right_col: i64,
+	slide: Option<Slide>,
 }
 
 /// The view on screen: its left edge in ms and ms per device column (fractional during a zoom animation).
@@ -665,6 +675,27 @@ impl Renderer {
 		if let Some(s) = self.earliest_start(data) {
 			self.go_to(s + self.w as f64 * self.ms as f64 * 0.75, data, now);
 		}
+	}
+
+	/// What graphs that zoom and scroll together share (see `follow`).
+	pub fn view_sync(&self) -> ViewSync {
+		ViewSync { ms: self.ms, live: self.live, right_col: self.right_col, slide: self.slide }
+	}
+
+	/// Shows what another graph of the same width shows: its zoom (animated from this graph's own view) and position.
+	/// The focus marker stays this graph's own.
+	pub fn follow(&mut self, v: &ViewSync, now: f64) {
+		if v.ms != self.ms {
+			let from = self.shown_view(now);
+			let old = self.ms;
+			self.slide = None;
+			self.ms = v.ms;
+			self.begin_zoom_anim(from, old);
+		}
+		self.live = v.live;
+		self.right_col = v.right_col;
+		self.slide = v.slide;
+		self.view_changed();
 	}
 
 	/// Changes the zoom level.  A live view stays live.  Otherwise the zoom keeps one time at a fixed screen position: the
@@ -1906,6 +1937,26 @@ mod tests {
 		assert_eq!(fit_zoom(5.0), 10);
 		assert_eq!(fit_zoom(1234.0), 1300);
 		assert_eq!(fit_zoom(1e12), 14400000);
+	}
+
+	#[test]
+	fn follow_shows_the_same_view() {
+		let mut a = Renderer::new("cfg:a".into(), 1);
+		let mut b = Renderer::new("cfg:b".into(), 2);
+		a.w = 800;
+		b.w = 800;
+		let now = 1_700_000_000_000.0;
+		a.ms = 2000;
+		a.live = false;
+		a.right_col = 850_000_000;
+		assert!(b.view_sync() != a.view_sync());
+		b.follow(&a.view_sync(), now);
+		assert!(b.view_sync() == a.view_sync());
+		assert_eq!(b.visible_range(now), a.visible_range(now));
+		// Live again: both follow the clock.
+		a.live = true;
+		b.follow(&a.view_sync(), now);
+		assert_eq!(b.visible_range(now + 5000.0), a.visible_range(now + 5000.0));
 	}
 
 	#[test]

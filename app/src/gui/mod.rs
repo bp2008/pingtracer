@@ -37,7 +37,7 @@ use layout::{Dir, Node, Pane};
 use model::Model;
 use pane::PaneState;
 use prefs::Prefs;
-use theme::{Btn, Tone};
+use theme::{Btn, Icon, Tone};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -168,6 +168,8 @@ pub struct App {
 	last_state: Option<(WindowState, bool)>,
 	state_check: Instant,
 	location_applied: u32,
+	/// Frames the dark title bar was set on (see window_frame::dark_title_bar).
+	title_bar_frames: u32,
 	/// A pane border being dragged: (split id, index of the border, start sizes, total length, start position).
 	border_drag: Option<(u64, usize, Vec<f32>, f32, Pos2)>,
 	/// With PINGTRACER_FPS set: frames drawn and the time spent in them, logged every 10 seconds.
@@ -207,6 +209,7 @@ impl App {
 			last_state: None,
 			state_check: Instant::now(),
 			location_applied: 0,
+			title_bar_frames: 0,
 			border_drag: None,
 			fps: std::env::var_os("PINGTRACER_FPS").map(|_| (Instant::now(), 0, Duration::ZERO)),
 			host,
@@ -368,6 +371,10 @@ impl App {
 		}
 		drop(o);
 		self.hwnd = crate::window_frame::handle_number(frame);
+		// The dark title bar from the first frame on screen (a few times: the window shows after the first frame).
+		if self.title_bar_frames < 3 && crate::window_frame::dark_title_bar(frame) {
+			self.title_bar_frames += 1;
+		}
 		// `-l`: the window's visible bounds, from the command line (on the first frames, once the window exists).
 		if let Some(r) = self.host.options.location {
 			if self.location_applied < 3 {
@@ -479,19 +486,23 @@ impl App {
 		let ui = &mut child;
 		ui.spacing_mut().item_spacing.x = 10.0;
 		let w = rect.width();
-		if w > 640.0 {
-			ui.label(RichText::new("PingTracer").size(12.0).strong().color(Color32::from_rgb(0xb8, 0xbc, 0xd8)));
-		}
-		let tab = |ui: &mut egui::Ui, on: bool, text: &str| ui.add(Btn::new(text).tone(Tone::Tab(on)).size(12.0).height(HDR_BTN_H)).clicked();
+		// Narrow windows: Overview and Panes as icons (they stay out of the menu).
+		let icons = w < 330.0;
 		let overview_label = if matches!(self.view, View::Config(_)) { "‹ Overview" } else { "Overview" };
-		if tab(ui, self.view == View::Overview, overview_label) {
+		let tab = |ui: &mut egui::Ui, on: bool, text: &str, icon: Icon| {
+			let b = if icons { Btn::icon(icon).named(text.trim_start_matches("‹ ")).min_width(30.0) } else { Btn::new(text) };
+			let r = ui.add(b.tone(Tone::Tab(on)).size(12.0).height(HDR_BTN_H));
+			let r = if icons { r.on_hover_text(text.trim_start_matches("‹ ")) } else { r };
+			r.clicked()
+		};
+		if tab(ui, self.view == View::Overview, overview_label, Icon::Grid) {
 			self.view = View::Overview;
 		}
-		if tab(ui, self.view == View::Panes, "Panes") {
+		if tab(ui, self.view == View::Panes, "Panes", Icon::Panes) {
 			self.view = View::Panes;
 		}
 		let n = self.model.running_count();
-		if w > 520.0 {
+		if w > 470.0 {
 			let text = match n {
 				0 => "Nothing running".to_string(),
 				1 => "1 configuration running".to_string(),
@@ -507,25 +518,77 @@ impl App {
 			ui.painter().circle_filled(r.center(), 4.5, if self.model.connected { Color32::from_rgb(0x4c, 0xc0, 0x4c) } else { Color32::from_rgb(0xc0, 0x40, 0x40) });
 			resp.on_hover_text(self.connection_text());
 			ui.spacing_mut().item_spacing.x = 6.0;
-			if ui.add(header_btn("?").named("Help")).on_hover_text("Graph controls and legend (?)").clicked() {
-				self.dialogs.help = true;
+			// The main menu: its badge is the sum of its items' (the log's unseen events).
+			let unread = if self.dialogs.log { 0 } else { self.model.log_unread.min(99) };
+			let mut btn = header_btn("Main Menu").with_icon(Icon::Menu);
+			if unread > 0 {
+				btn = btn.badge(unread.to_string());
 			}
-			let settings = if w > 420.0 { "⚙ Settings" } else { "⚙" };
-			if ui.add(header_btn(settings).named("Settings")).on_hover_text("Settings, the web interface and service, and opening PingTracer when you sign in").clicked() {
-				self.dialogs.open_settings(&self.model);
-			}
-			let unread = self.model.log_unread.min(99);
-			let mut log = header_btn("Log");
-			if unread > 0 && !self.dialogs.log {
-				log = log.badge(unread.to_string());
-			}
-			if ui.add(log).on_hover_text("Show or hide the event log (L)").clicked() {
-				self.dialogs.toggle_log(&mut self.model);
-			}
-			if expand_button(ui).on_hover_text("Show only the graphs: no title bar, menus or toolbars (G)").clicked() {
-				self.toggle_graphs_only(&ctx);
+			let mut command = None;
+			theme::menu_button(ui, egui::Id::unique("main-menu"), btn, "Show only the graphs, the event log, settings and help", |ui| {
+				use theme::{MenuIcon, menu_entry, menu_separator};
+				let icon = Color32::from_rgb(0xb8, 0xbc, 0xd8);
+				ui.add_space(4.0);
+				if menu_entry(ui, true, MenuIcon::Shape(Icon::Expand, icon), "Show only the graphs", None, Some("G")).clicked() {
+					command = Some('g');
+				}
+				let badge = (unread > 0).then(|| unread.to_string());
+				let log = if self.dialogs.log { "Hide the event log" } else { "Event log" };
+				if menu_entry(ui, true, MenuIcon::Glyph("≡"), log, badge, Some("L")).clicked() {
+					command = Some('l');
+				}
+				menu_separator(ui);
+				if menu_entry(ui, true, MenuIcon::Glyph("⚙"), "Settings…", None, None).clicked() {
+					command = Some('s');
+				}
+				if menu_entry(ui, true, MenuIcon::Glyph("?"), "Graph controls and legend", None, Some("?")).clicked() {
+					command = Some('?');
+				}
+				ui.add_space(4.0);
+				if command.is_some() {
+					ui.close();
+				}
+			});
+			match command {
+				Some('g') => self.toggle_graphs_only(&ctx),
+				Some('l') => self.dialogs.toggle_log(&mut self.model),
+				Some('s') => self.dialogs.open_settings(&self.model),
+				Some('?') => self.dialogs.help = true,
+				_ => {}
 			}
 		});
+	}
+
+	/// Makes the graphs of each group of stacked panes show the same: the view of the one that changed since the last
+	/// frame (zoomed, scrolled, went live), else the group's.  A pane new to its group takes the group's view.  True if
+	/// a graph changed.
+	fn sync_stacked(&mut self, groups: &[Vec<u64>]) -> bool {
+		let mut changed = false;
+		let now = self.conn.server_now();
+		for (id, st) in self.panes.iter_mut() {
+			if !groups.iter().any(|g| g.contains(id)) {
+				st.synced = None;
+			}
+		}
+		for g in groups {
+			let states: Vec<(u64, graph::render::ViewSync, Option<graph::render::ViewSync>)> =
+				g.iter().filter_map(|id| self.panes.get(id).and_then(|st| st.graph.as_ref().map(|gr| (*id, gr.r.view_sync(), st.synced)))).collect();
+			if states.len() < 2 {
+				continue;
+			}
+			let leader = states[leader_of(&states.iter().map(|(_, v, last)| (*v, *last)).collect::<Vec<_>>())].1;
+			for (id, view, _) in &states {
+				let Some(st) = self.panes.get_mut(id) else { continue };
+				if *view != leader {
+					if let Some(gr) = &mut st.graph {
+						gr.r.follow(&leader, now);
+						changed = true;
+					}
+				}
+				st.synced = Some(leader);
+			}
+		}
+		changed
 	}
 
 	fn connection_text(&self) -> &'static str {
@@ -618,8 +681,20 @@ impl App {
 		self.panes.retain(|id, _| panes.iter().any(|(p, _)| p.id == *id));
 		let mut all_actions: Vec<(u64, pane::Action)> = Vec::new();
 		let graphs_only = self.graphs_only;
+		// Panes stacked in one column zoom and scroll together; they all leave room for the LIVE strip if one has it.
+		let sync = self.model.settings.as_ref().is_none_or(|s| s.sync_stacked_panes);
+		let groups = if sync { stacked_groups(&panes) } else { Vec::new() };
+		let strip_ids: Vec<u64> = groups
+			.iter()
+			.filter(|g| g.iter().any(|id| self.panes.get(id).and_then(|st| st.graph.as_ref()).is_some_and(|gr| gr.view.live.is_some())))
+			.flatten()
+			.copied()
+			.collect();
 		for (p, r) in &panes {
 			let mut st = self.panes.remove(&p.id).unwrap_or_default();
+			if let Some(g) = &mut st.graph {
+				g.reserve_strip = strip_ids.contains(&p.id);
+			}
 			let active = self.active_pane == Some(p.id);
 			let actions = {
 				let (env, model) = self.env();
@@ -628,6 +703,9 @@ impl App {
 			};
 			self.panes.insert(p.id, st);
 			all_actions.extend(actions.into_iter().map(|a| (p.id, a)));
+		}
+		if self.sync_stacked(&groups) {
+			ui.ctx().request_repaint();
 		}
 		// Borders between panes: drag to resize.
 		for (split_id, i, r, dir, total, sizes) in borders {
@@ -737,24 +815,60 @@ fn header_btn(text: &str) -> Btn {
 	Btn::new(text).tone(Tone::Header).size(12.0).height(HDR_BTN_H).pad(9.0)
 }
 
-/// A button showing four corners (the "graphs only" icon, drawn: fonts rarely have a glyph for it).
-fn expand_button(ui: &mut egui::Ui) -> egui::Response {
-	let r = ui.add(header_btn("").named("Show only the graphs").min_width(28.0));
-	let c = r.rect.center();
-	let (h, k) = (4.5, 3.0);
-	let stroke = egui::Stroke::new(1.2, Color32::from_rgb(0xd8, 0xd8, 0xe0));
-	let p = ui.painter();
-	for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-		let corner = c + vec2(sx * h, sy * h);
-		p.line_segment([corner, corner - vec2(sx * k, 0.0)], stroke);
-		p.line_segment([corner, corner - vec2(0.0, sy * k)], stroke);
+/// The space between panes (a border that can be dragged).
+const GAP: f32 = 4.0;
+
+/// The panes stacked in one column with the same width, whose graphs zoom and scroll as one (Settings): groups of two or
+/// more.  A pane split side by side has a different width, so it separates the panes above it from those below; so does
+/// a pane showing a saved session (its times are elsewhere).
+fn stacked_groups(panes: &[(Pane, Rect)]) -> Vec<Vec<u64>> {
+	let list: Vec<(u64, Rect)> = panes.iter().filter(|(p, _)| p.file.is_none()).map(|(p, r)| (p.id, *r)).collect();
+	let mut group: Vec<usize> = (0..list.len()).collect();
+	fn root(group: &mut [usize], mut i: usize) -> usize {
+		while group[i] != i {
+			group[i] = group[group[i]];
+			i = group[i];
+		}
+		i
 	}
-	r
+	for (i, (_, a)) in list.iter().enumerate() {
+		for (j, (_, b)) in list.iter().enumerate() {
+			let gap = b.top() - a.bottom();
+			if i != j && (a.left() - b.left()).abs() < 0.5 && (a.right() - b.right()).abs() < 0.5 && (-0.5..=GAP + 1.0).contains(&gap) {
+				let (x, y) = (root(&mut group, i), root(&mut group, j));
+				group[x] = y;
+			}
+		}
+	}
+	let mut out: Vec<Vec<u64>> = Vec::new();
+	let mut roots: Vec<usize> = Vec::new();
+	for i in 0..list.len() {
+		let r = root(&mut group, i);
+		match roots.iter().position(|x| *x == r) {
+			Some(k) => out[k].push(list[i].0),
+			None => {
+				roots.push(r);
+				out.push(vec![list[i].0]);
+			}
+		}
+	}
+	out.retain(|g| g.len() > 1);
+	out
+}
+
+/// Which graph of a group of stacked panes the others follow, from each one's view now and when the group last matched:
+/// the first that changed since, else the first that was in the group then (a new one takes the group's view), else the
+/// first.
+fn leader_of<T: PartialEq + Copy>(views: &[(T, Option<T>)]) -> usize {
+	views
+		.iter()
+		.position(|(now, last)| last.is_some_and(|l| l != *now))
+		.or_else(|| views.iter().position(|(_, last)| last.is_some()))
+		.unwrap_or(0)
 }
 
 /// The rectangles of the panes, and of the borders between them, in `rect`.
 fn collect(node: &Node, rect: Rect, panes: &mut Vec<(Pane, Rect)>, borders: &mut Vec<Border>) {
-	const GAP: f32 = 4.0;
 	match node {
 		Node::Pane(p) => panes.push((p.clone(), rect)),
 		Node::Split { id, dir, sizes, children } => {
@@ -918,5 +1032,63 @@ impl App {
 		if let Some(d) = self.prefs.tick() {
 			ctx.request_repaint_after(d);
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn pane(id: u64, file: bool) -> Pane {
+		Pane { id, guid: Some(format!("g{id}")), file: file.then(|| "f".to_string()) }
+	}
+
+	fn r(x0: f32, y0: f32, x1: f32, y1: f32) -> Rect {
+		Rect::from_min_max(pos2(x0, y0), pos2(x1, y1))
+	}
+
+	#[test]
+	fn stacked_panes_group() {
+		// Three panes stacked in one column: one group, top to bottom.
+		let panes = vec![(pane(1, false), r(0.0, 0.0, 800.0, 296.0)), (pane(2, false), r(0.0, 300.0, 800.0, 596.0)), (pane(3, false), r(0.0, 600.0, 800.0, 900.0))];
+		assert_eq!(stacked_groups(&panes), vec![vec![1, 2, 3]]);
+	}
+
+	#[test]
+	fn a_side_by_side_split_separates() {
+		// The middle pane split in two: the top and bottom panes are no longer adjacent, and the halves have another width.
+		let panes = vec![
+			(pane(1, false), r(0.0, 0.0, 800.0, 296.0)),
+			(pane(2, false), r(0.0, 300.0, 398.0, 596.0)),
+			(pane(4, false), r(402.0, 300.0, 800.0, 596.0)),
+			(pane(3, false), r(0.0, 600.0, 800.0, 900.0)),
+		];
+		assert!(stacked_groups(&panes).is_empty());
+		// Two columns of two: two groups.
+		let panes = vec![
+			(pane(1, false), r(0.0, 0.0, 398.0, 446.0)),
+			(pane(2, false), r(0.0, 450.0, 398.0, 900.0)),
+			(pane(3, false), r(402.0, 0.0, 800.0, 446.0)),
+			(pane(4, false), r(402.0, 450.0, 800.0, 900.0)),
+		];
+		assert_eq!(stacked_groups(&panes), vec![vec![1, 2], vec![3, 4]]);
+	}
+
+	#[test]
+	fn the_pane_that_changed_leads() {
+		// The second was zoomed.
+		assert_eq!(leader_of(&[(1, Some(1)), (2, Some(1)), (1, Some(1))]), 1);
+		// A new pane (no last view) takes the group's.
+		assert_eq!(leader_of(&[(5, None), (1, Some(1))]), 1);
+		// All new: the top one.
+		assert_eq!(leader_of(&[(5, None), (1, None)]), 0);
+		// Nothing changed.
+		assert_eq!(leader_of(&[(1, Some(1)), (1, Some(1))]), 0);
+	}
+
+	#[test]
+	fn a_saved_session_is_on_its_own() {
+		let panes = vec![(pane(1, false), r(0.0, 0.0, 800.0, 296.0)), (pane(2, true), r(0.0, 300.0, 800.0, 596.0)), (pane(3, false), r(0.0, 600.0, 800.0, 900.0))];
+		assert!(stacked_groups(&panes).is_empty());
 	}
 }

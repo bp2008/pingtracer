@@ -115,6 +115,8 @@ pub struct ServerSettings {
 	pub max_hops: i64,
 	pub payload_bytes: i64,
 	pub save_session_data: bool,
+	/// Panes one above the other, of the same width, zoom and scroll together.
+	pub sync_stacked_panes: bool,
 	pub data_retention_seconds: i64,
 	pub data_directory: String,
 	pub log_size_limit_mb: i64,
@@ -130,6 +132,7 @@ impl ServerSettings {
 			max_hops: i("maxHops"),
 			payload_bytes: i("payloadBytes"),
 			save_session_data: v.get("saveSessionData").and_then(Value::as_bool).unwrap_or(true),
+			sync_stacked_panes: v.get("syncStackedPanes").and_then(Value::as_bool).unwrap_or(true),
 			data_retention_seconds: i("dataRetentionSeconds"),
 			data_directory: s("dataDirectory"),
 			log_size_limit_mb: i("logSizeLimitMB"),
@@ -371,6 +374,7 @@ impl Model {
 			"maxHops": s.max_hops,
 			"payloadBytes": s.payload_bytes,
 			"saveSessionData": s.save_session_data,
+			"syncStackedPanes": s.sync_stacked_panes,
 			"dataRetentionSeconds": s.data_retention_seconds,
 			"logSizeLimitMB": s.log_size_limit_mb,
 		} }));

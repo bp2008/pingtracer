@@ -5,7 +5,7 @@ use super::layout::{Dir, Pane};
 use super::model::{Config, Model};
 use super::theme::{Btn, Icon, Tone};
 use super::{format, theme};
-use eframe::egui::{self, Align, Color32, Layout, Rect, RichText, Sense, Vec2, vec2};
+use eframe::egui::{self, Align, Color32, Layout, Rect, RichText, pos2, vec2};
 
 /// What a pane asks the window to do.
 pub enum Action {
@@ -34,6 +34,9 @@ pub struct PaneState {
 	flows: super::flows::FlowsState,
 	/// The session of the host the pointer is on in the list of the program's hosts (its rows are highlighted).
 	flow_hover: Option<u32>,
+	/// The view shared with the panes stacked with this one, when last made the same (None: not in such a group, or a
+	/// new graph, which takes the group's view).
+	pub synced: Option<super::graph::render::ViewSync>,
 }
 
 pub struct PaneCtx<'a> {
@@ -67,6 +70,7 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, pane: &Pane, st: &mut PaneState, cx: 
 	if st.graph.as_ref().map(|g| g.r.channel.as_str()) != Some(channel.as_str()) {
 		st.graph = if channel.is_empty() { None } else { Some(GraphView::new(channel.clone(), super::layout::new_id())) };
 		st.zoom_defaulted = false;
+		st.synced = None;
 		// A saved session opens fitted to the screen.
 		st.fit_pending = pane.file.is_some();
 		if let Some(g) = &mut st.graph {
@@ -245,48 +249,26 @@ fn toolbar(ui: &mut egui::Ui, bar: Rect, pane: &Pane, st: &mut PaneState, cx: &m
 	ui.painter().rect_filled(bar, 0.0, theme::BAR_BG);
 	ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, egui::Stroke::new(1.0, theme::BORDER));
 	let w = bar.width();
-	// What fits: items give way as the pane narrows (the most useful stay).
-	let show_edit = w >= 430.0;
-	// The zoom group keeps its room (when the pane is wide enough for it): the status and the counts show only where
-	// they fit in the rest.
-	let zoom_w = if w >= 360.0 { 215.0 } else { 0.0 };
-	let show_zoom = w >= 360.0;
-	let show_layout = w >= 300.0;
-	let compact_run = w < 480.0;
-	// The right-hand buttons first, so that the rest of the bar knows exactly how much room it has.
-	let mut left_rect = bar.shrink2(vec2(4.0, 2.0));
-	if show_layout {
-		let mut right = ui.new_child(egui::UiBuilder::new().max_rect(left_rect).layout(Layout::right_to_left(Align::Center)));
-		right.spacing_mut().item_spacing = vec2(4.0, 0.0);
-		right.spacing_mut().button_padding = vec2(6.0, 1.0);
-		let ui = &mut right;
-		if cx.multiple && !cx.standalone && ui.add(Btn::icon(Icon::Cross).named("Close this pane").height(BTN_H)).on_hover_text("Close this pane").clicked() {
-			actions.push(Action::Close);
-		}
-		if !cx.standalone {
-			if ui.add(Btn::new("⊟").named("Split: add a pane below").height(BTN_H).min_width(28.0).pad(6.0)).on_hover_text("Split: add a pane below").clicked() {
-				actions.push(Action::Split(Dir::Column));
-			}
-			if ui.add(Btn::new("◫").named("Split: add a pane to the right").height(BTN_H).min_width(28.0).pad(6.0)).on_hover_text("Split: add a pane to the right").clicked() {
-				actions.push(Action::Split(Dir::Row));
-			}
-		}
-		if ui.add(Btn::new("History").height(BTN_H)).on_hover_text("Open a saved session in this pane").clicked() {
-			actions.push(Action::OpenHistory);
-		}
-		left_rect.max.x = right.min_rect().left() - 6.0;
-	}
-	let mut child = ui.new_child(egui::UiBuilder::new().max_rect(left_rect).layout(Layout::left_to_right(Align::Center)));
+	let inner = bar.shrink2(vec2(4.0, 2.0));
+	let connected = cx.model.connected;
+	let guid = pane.guid.clone().unwrap_or_default();
+	// The menu, always at the right: everything but the configuration, Edit and Start / Stop.
+	let mut right = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)));
+	pane_menu(&mut right, pane, st, cx, status, history, actions);
+	let menu_left = right.min_rect().left();
+	let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(inner.min, pos2(menu_left - 6.0, inner.max.y))).layout(Layout::left_to_right(Align::Center)));
 	let ui = &mut child;
 	ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
 	ui.spacing_mut().button_padding = vec2(6.0, 1.0);
 	// The combo box as tall as the buttons beside it (its border adds 2 pixels to this).
 	ui.spacing_mut().interact_size.y = BTN_H - 2.0;
-	let connected = cx.model.connected;
-	let guid = pane.guid.clone().unwrap_or_default();
-	// The configuration.
+	// Start and Stop lose their label in narrow panes; the configuration list takes what the buttons leave.
+	let compact_run = w < 330.0;
+	let run_w = if compact_run { 30.0 } else { 66.0 };
+	// Room for the list: what Edit and Start / Stop leave (the list's arrow adds 26 pixels to its width).
+	let room = menu_left - 6.0 - inner.left() - (4.0 + 28.0 + 4.0 + run_w + 6.0);
+	let combo_w = (w * 0.45).clamp(90.0, 260.0).min(room - 26.0).max(40.0);
 	let selected = config.as_ref().map(|c| format!("{}{}", if status.is_running { "● " } else { "" }, c.name())).unwrap_or_else(|| "Select a configuration…".into());
-	let combo_w = (w * 0.35).clamp(90.0, 260.0);
 	ui.add_enabled_ui(connected, |ui| {
 		theme::combo(ui, egui::ComboBox::from_id_salt(("cfg", pane.id)).selected_text(RichText::new(selected).color(Color32::WHITE)).width(combo_w).truncate(), |ui| {
 			for c in &cx.model.configurations {
@@ -300,13 +282,8 @@ fn toolbar(ui: &mut egui::Ui, bar: Rect, pane: &Pane, st: &mut PaneState, cx: &m
 	})
 	.response
 	.on_hover_text("Configuration shown in this pane");
-	if show_edit {
-		if ui.add_enabled(config.is_some(), Btn::new("✎").named("Edit configuration").height(BTN_H).min_width(28.0).pad(6.0)).on_hover_text("Edit configuration").clicked() {
-			actions.push(Action::Edit);
-		}
-		if ui.add(Btn::icon(Icon::Plus).named("New configuration").height(BTN_H).min_width(28.0)).on_hover_text("New configuration").clicked() {
-			actions.push(Action::New);
-		}
+	if ui.add_enabled(config.is_some(), Btn::new("✎").named("Edit configuration").height(BTN_H).min_width(28.0).pad(6.0)).on_hover_text("Edit configuration").clicked() {
+		actions.push(Action::Edit);
 	}
 	if !status.is_running {
 		let enabled = config.is_some() && connected && !history && !status.starting;
@@ -320,89 +297,125 @@ fn toolbar(ui: &mut egui::Ui, bar: Rect, pane: &Pane, st: &mut PaneState, cx: &m
 			cx.model.stop(cx.env.conn, &guid);
 		}
 	}
-	let status_w = 8.0 + ui.fonts_mut(|f| f.layout_no_wrap(status.status.clone(), egui::FontId::proportional(14.0), Color32::WHITE).size().x);
-	let show_status = ui.available_width() >= zoom_w + status_w;
-	if show_status && !guid.is_empty() {
-		let paused = status.is_running && status.status == "Paused";
-		let color = if paused {
-			Color32::from_rgb(0xe0, 0xb0, 0x40)
-		} else if status.is_running {
-			Color32::from_rgb(0x7c, 0xd0, 0x7c)
-		} else {
-			Color32::from_gray(150)
-		};
-		let r = ui.label(RichText::new(&status.status).color(color));
-		if paused {
-			r.on_hover_text("Running, but sending no pings: the ping rate is 0. Edit the configuration to raise it.");
+	// The status, where it fits (it is in the menu too).
+	if !guid.is_empty() && !status.status.is_empty() {
+		let galley = ui.painter().layout_no_wrap(status.status.clone(), egui::FontId::proportional(13.0), Color32::WHITE);
+		if ui.available_width() >= galley.size().x + 4.0 {
+			ui.add_space(2.0);
+			status_label(ui, status);
 		}
 	}
-	let counts_w = 30.0 + 8.0 * (group(status.sent).len() + group(status.lost).len()) as f32 + 60.0;
-	let show_counts = ui.available_width() >= zoom_w + counts_w;
-	if show_counts && status.sent > 0 {
-		ui.label(RichText::new(format!("{} sent ·", group(status.sent))).color(Color32::from_gray(170)))
-			.on_hover_text(format!("{} pings sent, {} lost", status.sent, status.lost));
-		ui.label(RichText::new(format!("{} lost", group(status.lost))).color(if status.lost > 0 { Color32::from_rgb(0xff, 0x80, 0x80) } else { Color32::from_gray(170) }));
+}
+
+/// The status text ("Running", "Idle", …) in its color.
+fn status_label(ui: &mut egui::Ui, status: &super::model::Status) {
+	let paused = status.is_running && status.status == "Paused";
+	let color = if paused {
+		Color32::from_rgb(0xe0, 0xb0, 0x40)
+	} else if status.is_running {
+		Color32::from_rgb(0x7c, 0xd0, 0x7c)
+	} else {
+		Color32::from_gray(150)
+	};
+	let r = ui.add(egui::Label::new(RichText::new(&status.status).color(color)).selectable(false));
+	if paused {
+		r.on_hover_text("Running, but sending no pings: the ping rate is 0. Edit the configuration to raise it.");
 	}
+}
+
+/// The pane's menu (`.tb-menu`): the counts, the zoom, a new configuration, saved sessions and the layout.
+fn pane_menu(ui: &mut egui::Ui, pane: &Pane, st: &mut PaneState, cx: &mut PaneCtx, status: &super::model::Status, history: bool, actions: &mut Vec<Action>) {
+	use super::graph::render::ZOOM_LEVELS;
+	use theme::{MenuIcon, menu_item, menu_separator};
+	let btn = Btn::icon(Icon::Menu).named("Pane menu").height(BTN_H).min_width(30.0);
 	let view = st.graph.as_ref().map(|g| g.view.clone()).unwrap_or_default();
-	// The zoom group in what is left: all of it, or without the span and Fit, or the live button alone.
-	let room = ui.available_width();
-	let (zoom_full, zoom_buttons, live_button) = (room >= 215.0, room >= 140.0, room >= 70.0);
-	if show_zoom && st.graph.is_some() && live_button {
-		ui.add_space(6.0);
-	}
-	if show_zoom && st.graph.is_some() && zoom_buttons {
-		let ms = view.ms_per_col;
-		let can_out = ms < super::graph::render::ZOOM_LEVELS[super::graph::render::ZOOM_LEVELS.len() - 1];
-		let can_in = ms > super::graph::render::ZOOM_LEVELS[0];
-		if ui.add_enabled(can_out, Btn::icon(Icon::Minus).named("Zoom out").height(BTN_H).min_width(28.0)).on_hover_text("Zoom out (−, mouse wheel)").clicked() {
-			if let Some(g) = &mut st.graph {
-				g.zoom_out(&mut cx.env);
-			}
+	let ppp = ui.ctx().pixels_per_point();
+	let guid = pane.guid.clone().unwrap_or_default();
+	theme::menu_button(ui, egui::Id::unique(("pane-menu", pane.id)), btn, "Zoom, counts, new configuration, saved sessions and layout", |ui| {
+		// `.m-info`: the status and the counts.
+		if !guid.is_empty() && (!status.status.is_empty() || status.sent > 0) {
+			ui.add_space(4.0);
+			ui.horizontal(|ui| {
+				ui.add_space(12.0);
+				ui.spacing_mut().item_spacing.x = 10.0;
+				if !status.status.is_empty() {
+					status_label(ui, status);
+				}
+				if status.sent > 0 {
+					ui.spacing_mut().item_spacing.x = 4.0;
+					ui.add(egui::Label::new(RichText::new(format!("{} sent ·", group(status.sent))).color(Color32::from_gray(170))).selectable(false))
+						.on_hover_text(format!("{} pings sent, {} lost", status.sent, status.lost));
+					ui.add(egui::Label::new(RichText::new(format!("{} lost", group(status.lost))).color(if status.lost > 0 { Color32::from_rgb(0xff, 0x80, 0x80) } else { Color32::from_gray(170) })).selectable(false));
+				}
+			});
+			ui.add_space(2.0);
 		}
-		let ppp = ui.ctx().pixels_per_point();
-		if zoom_full {
-			ui.add(egui::Label::new(RichText::new(format::span(view.span_ms)).color(Color32::from_gray(210))).sense(Sense::hover()))
-				.on_hover_text(format!("Visible span. Each pixel is {}.", format::span(ms as f64 * ppp as f64)));
-		}
-		if ui.add_enabled(can_in, Btn::icon(Icon::Plus).named("Zoom in").height(BTN_H).min_width(28.0)).on_hover_text("Zoom in (+, mouse wheel)").clicked() {
-			if let Some(g) = &mut st.graph {
-				g.zoom_in(&mut cx.env);
-			}
-		}
-		if zoom_full && ui.add(Btn::new("Fit").height(BTN_H)).on_hover_text("Show everything (F)").clicked() {
-			if let Some(g) = &mut st.graph {
-				g.fit_all(&mut cx.env);
-			}
-		}
-	}
-	if show_zoom && st.graph.is_some() && live_button {
-		match view.live {
-			Some(live) if !history => {
-				let blink = !live && (super::conn::local_now_ms() as u64 / 1000) % 2 == 0;
-				let tone = if live {
-					Tone::LiveOn
-				} else if blink {
-					Tone::Flash
-				} else {
-					Tone::LiveOff
-				};
-				let text = if live { "Live" } else { "Go live" };
-				if ui.add(Btn::new(text).with_icon(Icon::Dot).tone(tone).height(BTN_H)).on_hover_text(if live { "Showing the latest data" } else { "Jump to the latest data (End)" }).clicked() {
+		// `.m-row`: the zoom.
+		if st.graph.is_some() {
+			ui.add_space(4.0);
+			ui.horizontal(|ui| {
+				ui.add_space(10.0);
+				ui.spacing_mut().item_spacing.x = 4.0;
+				let ms = view.ms_per_col;
+				let (can_out, can_in) = (ms < ZOOM_LEVELS[ZOOM_LEVELS.len() - 1], ms > ZOOM_LEVELS[0]);
+				if ui.add_enabled(can_out, Btn::icon(Icon::Minus).named("Zoom out").height(BTN_H).min_width(28.0)).on_hover_text("Zoom out (−, mouse wheel)").clicked() {
+					if let Some(g) = &mut st.graph {
+						g.zoom_out(&mut cx.env);
+					}
+				}
+				let span = egui::Label::new(RichText::new(format::span(view.span_ms)).color(Color32::from_gray(210))).selectable(false);
+				ui.add_sized(vec2(62.0, BTN_H), span).on_hover_text(format!("Visible span. Each pixel is {}.", format::span(ms as f64 * ppp as f64)));
+				if ui.add_enabled(can_in, Btn::icon(Icon::Plus).named("Zoom in").height(BTN_H).min_width(28.0)).on_hover_text("Zoom in (+, mouse wheel)").clicked() {
+					if let Some(g) = &mut st.graph {
+						g.zoom_in(&mut cx.env);
+					}
+				}
+				ui.add_space(4.0);
+				if ui.add(Btn::new("Fit").height(BTN_H)).on_hover_text("Show everything (F)").clicked() {
+					if let Some(g) = &mut st.graph {
+						g.fit_all(&mut cx.env);
+					}
+				}
+				// No live edge to go to in a saved session: its end instead.
+				if history && ui.add(Btn::new("End ⇥").height(BTN_H)).on_hover_text("Jump to the end of the data (End)").clicked() {
 					if let Some(g) = &mut st.graph {
 						g.go_live(&mut cx.env);
 					}
 				}
+				ui.add_space(10.0);
+			});
+			ui.add_space(4.0);
+		}
+		if ui.min_rect().height() > 0.0 {
+			menu_separator(ui);
+		} else {
+			ui.add_space(4.0);
+		}
+		let mut chosen = None;
+		if menu_item(ui, true, MenuIcon::Shape(Icon::Plus, Color32::from_rgb(0xb8, 0xbc, 0xd8)), "New configuration…").clicked() {
+			chosen = Some(Action::New);
+		}
+		menu_separator(ui);
+		if menu_item(ui, true, MenuIcon::Glyph("⟲"), "History…").clicked() {
+			chosen = Some(Action::OpenHistory);
+		}
+		if !cx.standalone {
+			if menu_item(ui, true, MenuIcon::Glyph("◫"), "Split: add a pane to the right").clicked() {
+				chosen = Some(Action::Split(Dir::Row));
 			}
-			_ => {
-				if ui.add(Btn::new("End ⇥").height(BTN_H)).on_hover_text("Jump to the end of the data (End)").clicked() {
-					if let Some(g) = &mut st.graph {
-						g.go_live(&mut cx.env);
-					}
-				}
+			if menu_item(ui, true, MenuIcon::Glyph("⊟"), "Split: add a pane below").clicked() {
+				chosen = Some(Action::Split(Dir::Column));
+			}
+			if cx.multiple && menu_item(ui, true, MenuIcon::Shape(Icon::Cross, Color32::from_rgb(0xb8, 0xbc, 0xd8)), "Close this pane").clicked() {
+				chosen = Some(Action::Close);
 			}
 		}
-	}
-	let _ = Vec2::ZERO;
+		ui.add_space(4.0);
+		if let Some(a) = chosen {
+			actions.push(a);
+			ui.close();
+		}
+	});
 }
 
 /// 12345 -> "12,345".

@@ -313,6 +313,10 @@ impl Dialogs {
 					ui.label("MB");
 				});
 			});
+			theme::check(ui, &mut f.s.sync_stacked_panes, "Zoom and scroll stacked panes together");
+			ui.add_space(-2.0);
+			theme::help(ui, "Panes one above the other, of the same width, zoom and scroll as if they were one. A pane split side by side, or showing a saved session, is on its own.");
+			ui.add_space(8.0);
 			ui.label(RichText::new("Changes apply as soon as you save them, also to configurations that are running.").color(Color32::from_rgb(0x7c, 0x7c, 0x8c)));
 			if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
 				save = true;

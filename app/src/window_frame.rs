@@ -55,6 +55,29 @@ mod platform {
 		}
 		true
 	}
+
+	/// Makes the title bar dark once the window is on screen, and repaints it.  eframe creates the window hidden and
+	/// gives it egui's dark theme before showing it, and Windows then draws the title bar of the active window light
+	/// until it is next deactivated.  False until the window is visible.
+	pub fn dark_title_bar(w: &dyn raw_window_handle::HasWindowHandle) -> bool {
+		use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+		use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindowVisible, SendMessageW, WM_NCACTIVATE};
+		let Some(h) = hwnd(w) else { return true };
+		// SAFETY: a window handle; DWMWA_USE_IMMERSIVE_DARK_MODE takes a BOOL.
+		unsafe {
+			if IsWindowVisible(h) == 0 {
+				return false;
+			}
+			let on: i32 = 1;
+			DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &on as *const i32 as *const _, size_of::<i32>() as u32);
+			// Inactive, then active again if it is: Windows repaints the title bar in its new colors.
+			SendMessageW(h, WM_NCACTIVATE, 0, 0);
+			if GetForegroundWindow() == h {
+				SendMessageW(h, WM_NCACTIVATE, 1, 0);
+			}
+		}
+		true
+	}
 }
 
 #[cfg(not(windows))]
@@ -69,6 +92,11 @@ mod platform {
 	/// Not possible here: the window is placed with egui's viewport commands instead.
 	pub fn set_visible_rect(_w: &dyn raw_window_handle::HasWindowHandle, _target: Rect) -> bool {
 		false
+	}
+
+	/// Nothing to do: egui sets the window's theme.
+	pub fn dark_title_bar(_w: &dyn raw_window_handle::HasWindowHandle) -> bool {
+		true
 	}
 }
 
@@ -86,7 +114,7 @@ pub fn handle_number(w: &dyn raw_window_handle::HasWindowHandle) -> isize {
 		0
 	}
 }
-pub use platform::{set_visible_rect, visible_rect};
+pub use platform::{dark_title_bar, set_visible_rect, visible_rect};
 
 /// A monitor's rectangle in physical pixels.
 #[derive(Clone, Copy, Debug)]
