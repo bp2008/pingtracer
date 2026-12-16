@@ -1,0 +1,135 @@
+# The native window (egui)
+
+On the `egui` branch, PingTracer's window is drawn by [egui](https://github.com/emilk/egui) through OpenGL instead of
+being a web page in Tauri's webview. Everything else is unchanged: the hub, the ping sessions, storage, the web server
+(which still gives browsers the Vue interface in `ui/`), the local link between PingTracer instances, and the
+Windows service.
+
+## Why egui, and not GPUI
+
+GPUI was the suggestion. Before porting anything, I built the same small test window in each candidate and measured
+them on this PC (Windows 11, release builds):
+
+| | Executable | Working set | CPU, idle window | Threads | Runs in a browser |
+|---|---|---|---|---|---|
+| Tauri (PingTracer 3 today) | 6.5 MB | 230–300 MB (7 processes) | — | 200+ | yes (it is a web page) |
+| GPUI | 7.5 MB | — | 2.7% of a core | 32–42 | experimental |
+| egui, wgpu renderer | — | 265 MB | — | — | yes (WebGL/WebGPU) |
+| **egui, OpenGL renderer** | **4.8 MB** | **84 MB** | **0.6% of a core** | **~16** | **yes (WebGL)** |
+
+GPUI is Zed's framework: fast, but its API changes with Zed's needs, its documentation is thin, it has no stable
+release, and its web target is experimental. Even idle it used more CPU than egui. egui is mature (version 0.38,
+widely used), has a stable API with good documentation, draws nothing when nothing changes, and compiles to
+WebAssembly, so the same window code could also run in a browser (see "Next steps"). Its OpenGL renderer ("glow")
+uses far less memory than its wgpu renderer, so the branch uses glow.
+
+egui is "immediate mode": every frame, the code describes the whole window again from the current state. That makes
+the interface code short and hard to get out of sync with the data (no widget state to update), which helps
+maintenance. A frame is drawn only when something happens: input, data from the hub, an animation, or a timer the code
+asked for.
+
+## Measurements of the port
+
+Release builds, one traced configuration (`-h sim:demo -s`, 13 hops at one ping a second), the graph showing, fresh
+data folder, measured 45 s after start, CPU averaged over the next 60 s. The window was in the background. Ranges are
+over three runs of each.
+
+**Windows 11** (this PC, GPU drivers):
+
+| | Executable | Window shown after | Processes | Working set | Private | Threads | CPU (one core = 100%) |
+|---|---|---|---|---|---|---|---|
+| Tauri (master) | 6.5 MB | 182–253 ms | 7 | 403–417 MB | 297–317 MB | 211–239 | 14.8–16.9% |
+| egui | 9.3 MB | 53–194 ms | 1 | 91 MB | 101–102 MB | 18–19 | 0.4–1.0% |
+
+Measured once at 152 MB working set (all other runs 91–93 MB); I could not reproduce that. Over 2.5 minutes the
+working set stayed at 91–94 MB. Closing the window takes 100–130 ms. Before the repaint changes described below, the
+egui build used 1.1–2.3% of a core.
+
+**Linux** (Ubuntu 24.04 VM, Xfce on X11, no GPU: everything is drawn in software, which makes every frame expensive):
+
+| | Executable | Processes | Resident memory | Threads | CPU |
+|---|---|---|---|---|---|
+| Tauri (master) | 7.0 MB | 3 | 651 MB (302 MB anonymous) | 69 | 230% |
+| egui | 14.0 MB | 1 | 129 MB (43 MB anonymous) | 21 | 16% |
+
+Frames drawn while a live graph scrolls: 5 a second (measured with `PINGTRACER_FPS`). Earlier, a pulsing LIVE dot
+asked for 10 repaints a second and each reply from a hop for its own; the dot is now steady and live replies share one
+repaint at most every 150 ms. On Linux that took CPU from 44% to 16%.
+
+The executable is larger than Tauri's (Tauri uses the system's webview; egui brings its own renderer, fonts and text
+layout), but within the 20 MB limit. The Linux one is larger than the Windows one. Measured by building without each
+optional part:
+
+| Linux build | Executable |
+|---|---|
+| As released (accessibility, Wayland and X11, system fonts) | 14.0 MB |
+| Without accessibility (AccessKit, which talks to screen readers over D-Bus) | 11.8 MB |
+| Without Wayland (X11 programs still run under Wayland) | 13.7 MB |
+| Without the system's fonts (egui's own font only) | 13.5 MB |
+
+Accessibility is most of the difference. I kept all three: screen reader support is worth 2.2 MB, and the build stays
+under the 20 MB limit.
+
+The Linux executable needs no graphics libraries to start: it loads them when it opens its window, so `--service`
+runs on a machine without a display (tested with no display: it monitored and served the web interface).
+
+## How it is put together
+
+- `app/src/main.rs`, `host.rs`: start-up, the instance lock, and the backend on its own Tokio runtime (`rt.rs`). The
+  window connects to the hub like any client: directly when this PingTracer monitors, or through the local link
+  (named pipe) when another one does, and it reconnects and takes over as before.
+- `app/src/gui/`: the window. `conn.rs` receives the hub's JSON and binary messages; `model.rs` and `data.rs` hold what
+  they say (ports of the Vue store and DataStore.js). `graph/` is a port of GraphRenderer.js and GraphView.vue: the
+  bars are drawn into textures by a small OpenGL shader (`graph/bars.rs`), with a CPU fallback. The other files are
+  listed at the top of `gui/mod.rs`.
+- The window remembers its own preferences (zoom, the overview's time scale, the layout of panes) in
+  `window-prefs.json` in the data folder, as the browser keeps them in its local storage.
+
+Comments explain the Rust where it is not obvious (ownership, `Arc<Mutex<…>>`, why something runs on another thread).
+
+## Status
+
+Working and tested by hand in the window (on Windows; the graphs also on Linux):
+
+- Graphs: zoom levels and the scaling methods, zoom and layout animations, panning and pull-to-live, fill-forward,
+  markers, the live strip, the axis, tooltips, the focus marker, saved sessions (History).
+- Panes: split, close, resize by dragging, the layout saved and restored when the window opens again; one-graph view;
+  graphs only (G). The pane toolbar drops the status, the counts and then the zoom buttons as a pane narrows.
+- The overview: waterfalls for every running configuration on one time scale (all the single and stepped scales),
+  summaries, cell tooltips, a menu per configuration (right-click), reordering, the configurations not running.
+- The configuration editor (hosts or a program, the ping rate slider with live preview, display options), settings,
+  the event log, help, the web interface and service dialog (address, port, network access, service install and
+  control, data folder), and the startup dialog (command line, adding and changing shortcuts).
+- Command line arguments `-h`, `--panes`, `-l`, `-s` and `--data`; the window's position and size restored.
+- Two windows on one data folder: the second shows the first one's graphs through the local link, and takes over
+  monitoring the moment the first closes (the graphs carry on in it).
+
+Ported but not tested:
+
+- The list of a monitored program's hosts below its graph (`flows.rs`). Only "waiting for the program to start" was
+  seen; testing the rows needs a real program and real network traffic.
+- The background service with this window: installing, starting and stopping it need administrator rights (a UAC
+  prompt), so I did not try them. The dialog showed the existing service's state correctly. The service itself is the
+  unchanged backend.
+- `-m` (maximized) and a window restored maximized.
+
+Not done yet:
+
+- Running the window's code in a browser (see below). Until then the browser gets the Vue interface, so there are two
+  interfaces to keep in step.
+- Keyboard focus and screen reader labels have had no testing (egui supports AccessKit, which is enabled).
+- macOS has never been built.
+- Fonts: on Windows the window uses Segoe UI; on Linux DejaVu or Noto if installed, else egui's own font. A few
+  symbols depend on the system's fonts.
+
+## Next steps
+
+1. **One interface for the window and the browser.** egui compiles to WebAssembly (eframe's web target draws with
+   WebGL). The window's code talks to the hub only through `gui/conn.rs`, using the same messages as the web
+   interface, so a browser build needs a WebSocket transport in `conn.rs` and replacements for the few things only the
+   desktop can do (the service, startup shortcuts, opening folders), which the web interface already leaves out. The
+   web server would then serve the WebAssembly build instead of `ui/`, and `ui/` could be retired. That removes Node.js
+   from the build and the duplication between the two interfaces; it adds a few MB (compressed) to the executable.
+   This is the step that would let one interface replace the HTML, JavaScript and CSS entirely.
+2. Test the program-hosts list with real traffic.
+3. Test keyboard use and a screen reader in the window, now that accessibility costs 2.2 MB on Linux (above).

@@ -14,7 +14,7 @@ use crate::hub::Hub;
 use crate::settings::{self, Settings, WindowState};
 use crate::web_server::{WebFiles, WebServer};
 use crate::window_args::{self, WindowOptions};
-use crate::{legacy, local_link, logger, process_net, service, startup, storage, window_frame};
+use crate::{legacy, local_link, logger, process_net, service, startup, storage};
 use serde_json::json;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -201,13 +201,6 @@ impl Host {
 
 	pub fn folder(&self) -> &'static Path {
 		settings::data_folder()
-	}
-
-	fn local_hub(&self) -> Option<Arc<Hub>> {
-		match &*lock(&self.backend) {
-			Backend::Local(m) => Some(Arc::clone(&m.hub)),
-			_ => None,
-		}
 	}
 
 	pub fn is_client(&self) -> bool {
@@ -543,7 +536,3 @@ pub fn shell_open(target: &str) -> Result<(), String> {
 	}
 }
 
-/// The window's visible bounds (physical pixels), and places it there.
-pub fn place_window(w: &dyn raw_window_handle::HasWindowHandle, r: window_args::Rect) -> bool {
-	window_frame::set_visible_rect(w, r)
-}

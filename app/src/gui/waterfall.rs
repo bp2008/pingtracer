@@ -621,16 +621,15 @@ impl Waterfall {
 		let s = data.sessions.get(&row.sid)?;
 		let st = combine(s, row.ttl, ms, a, b);
 		let addr = st.as_ref().map_or(ADDR_NONE, |x| x.addr);
-		let label = |id: u16| s.addresses.get(&id).map(|a| if a.host.is_empty() { a.ip.clone() } else { format!("{} [{}]", a.host, a.ip) });
 		let host = if row.ttl == 0 {
 			let m = &s.meta;
 			if !m.target.is_empty() && m.target != m.display_name { format!("{} [{}]", m.display_name, m.target) } else { m.display_name.clone() }
 		} else if row.unreached {
 			format!("{}: not reached", if s.meta.target.is_empty() { &s.meta.display_name } else { &s.meta.target })
-		} else if let Some(l) = label(addr) {
-			l
+		} else if let Some(a) = s.addresses.get(&addr) {
+			a.label()
 		} else {
-			s.hop_addresses.get(&row.ttl).and_then(|l| l.last()).and_then(|id| label(*id)).unwrap_or_else(|| "No reply".into())
+			s.hop_name(row.ttl).unwrap_or_else(|| "No reply".into())
 		};
 		let title = if row.ttl == 0 { host } else { format!("Hop {}{}: {}", row.ttl, if row.dest { " (destination)" } else { "" }, host) };
 		let group = (data.sessions_of(&self.channel).len() > 1 && row.ttl != 0).then(|| s.meta.display_name.clone());

@@ -1104,7 +1104,6 @@ impl GraphView {
 		// Lamps.
 		let lamp_x = strip.left() + 2.0;
 		painter.rect_filled(Rect::from_min_max(pos2(lamp_x, bars_rect.top()), pos2(lamp_x + LAMP_W, bars_rect.bottom())), 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 140));
-		let (bad, worse) = (cfg.bad_threshold as f64, cfg.worse_threshold as f64);
 		for row in &self.r.rows {
 			let Some(s) = data.sessions.get(&row.sid) else { continue };
 			let probed = s.meta.running && !s.meta.paused && !(s.meta.mode == "trace" && s.meta.dest_ttl > 0 && row.ttl > s.meta.dest_ttl);
@@ -1117,26 +1116,7 @@ impl GraphView {
 			if h <= 0.0 {
 				continue;
 			}
-			let health = s.recent_health(row.ttl, now);
-			let (color, lost) = match health {
-				None => (hex(0x24242e), 0.0),
-				Some(hl) if hl.n == 0 && hl.replies == 0 => (hex(0x24242e), 0.0),
-				Some(hl) => (
-					match hl.avg {
-						Some(a) if !hl.overdue => {
-							if a >= worse {
-								bars::c::WORSE
-							} else if a >= bad {
-								bars::c::BAD
-							} else {
-								bars::c::GOOD
-							}
-						}
-						_ => hex(0x4a4a58),
-					},
-					if hl.lost > 0 { hl.lost as f32 / hl.n.max(1) as f32 } else { 0.0 },
-				),
-			};
+			let (color, lost) = lamp(s.recent_health(row.ttl, now), cfg);
 			let red = if lost > 0.0 { (lost * h).max(2.0).min(h) } else { 0.0 };
 			if red < h {
 				painter.rect_filled(Rect::from_min_max(pos2(lamp_x, top + red), pos2(lamp_x + LAMP_W, bottom)), 0.0, color);
@@ -1151,11 +1131,10 @@ impl GraphView {
 		let cx = label_rect.center().x;
 		let mut y = label_rect.top() + 8.0;
 		if live {
-			let pulse = 0.65 + 0.35 * ((crate::gui::conn::local_now_ms() / 2000.0 * std::f64::consts::TAU).cos() as f32);
-			painter.circle_filled(pos2(cx, y + 3.5), 3.5, hex(0xe8f3ff).gamma_multiply(pulse));
+			// A steady dot: the browser's pulsing one would cost ten repaints of the whole window a second here.
+			painter.circle_filled(pos2(cx, y + 3.5), 3.5, hex(0xe8f3ff));
 			y += 15.0;
 			vertical_text(painter, pos2(cx, y), "LIVE", font, color);
-			ui.ctx().request_repaint_after(Duration::from_millis(100));
 		} else {
 			painter.text(pos2(cx, y), Align2::CENTER_TOP, "⇥", FontId::proportional(13.0), color);
 			y += 20.0;
@@ -1239,4 +1218,29 @@ fn fit_text(text: &str, max: f32, measure: &dyn Fn(&str) -> f32) -> String {
 		}
 	}
 	chars[..lo].iter().collect::<String>().trim_end().to_string() + "…"
+}
+
+/// A lamp's color for a host's recent health (see the live strip), and the fraction of its pings lost, which hangs
+/// from the top in red.
+pub fn lamp(health: Option<crate::gui::data::Health>, cfg: &Config) -> (Color32, f32) {
+	let (bad, worse) = (cfg.bad_threshold as f64, cfg.worse_threshold as f64);
+	match health {
+		None => (hex(0x24242e), 0.0),
+		Some(hl) if hl.n == 0 && hl.replies == 0 => (hex(0x24242e), 0.0),
+		Some(hl) => (
+			match hl.avg {
+				Some(a) if !hl.overdue => {
+					if a >= worse {
+						bars::c::WORSE
+					} else if a >= bad {
+						bars::c::BAD
+					} else {
+						bars::c::GOOD
+					}
+				}
+				_ => hex(0x4a4a58),
+			},
+			if hl.lost > 0 { hl.lost as f32 / hl.n.max(1) as f32 } else { 0.0 },
+		),
+	}
 }

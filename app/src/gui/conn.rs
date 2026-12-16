@@ -30,8 +30,9 @@ pub enum Inbound {
 	Lost(u64),
 }
 
-/// Live ping results wake the window at most this often (they arrive in many small batches); anything else at once.
-const LIVE_REPAINT: Duration = Duration::from_millis(25);
+/// Live results are drawn at most this long after they arrive: results that arrive meanwhile share the repaint (egui
+/// keeps the earliest repaint asked for), so a trace of many hops costs a few repaints a second, not one per reply.
+const LIVE_REPAINT: Duration = Duration::from_millis(150);
 
 /// Messages waiting for the window's next frame.
 pub struct Inbox {

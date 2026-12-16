@@ -162,6 +162,7 @@ impl Node {
 		}
 	}
 
+	#[cfg(test)]
 	pub fn pane_count(&self) -> usize {
 		self.panes().len()
 	}

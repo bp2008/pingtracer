@@ -90,7 +90,7 @@ impl Overview {
 				b.label(RichText::new(text).color(theme::DIM));
 			}
 			b.with_layout(Layout::right_to_left(Align::Center), |ui| {
-				if ui.button("＋ New configuration").on_hover_text("Create a configuration").clicked() {
+				if ui.button("+ New configuration").on_hover_text("Create a configuration").clicked() {
 					actions.push(Action::New);
 				}
 				if ui.add_enabled(cx.model.configurations.len() >= 2, egui::Button::new("⇅ Reorder")).on_hover_text("Change the order of the configurations").clicked() {

@@ -1504,19 +1504,16 @@ impl Renderer {
 		}
 		let mut col = c;
 		let mut d = s.column(ms, row.ttl, col).filter(|(h, i)| h.n[*i] > 0);
-		let mut filled = false;
 		if d.is_none() {
 			let max_back = self.fill_lookback(data, ms);
 			let back = recent_pings(s, ms, row.ttl, c, max_back);
 			if !back.is_empty() && fill_allows(c, back[0], back.get(1).copied().unwrap_or(i64::MIN), back.get(2).copied().unwrap_or(i64::MIN), self.fill_cols(data, ms), max_back) {
 				col = back[0];
 				d = s.column(ms, row.ttl, col).filter(|(h, i)| h.n[*i] > 0);
-				filled = true;
 			}
 		}
 		let mut info = CellInfo {
 			ttl: row.ttl,
-			key: row.key,
 			unreached: row.unreached,
 			collapsed: row.collapsed,
 			session_name: s.meta.display_name.clone(),
@@ -1524,7 +1521,6 @@ impl Renderer {
 			start_ms: (col * ms) as f64,
 			end_ms: ((col + 1) * ms) as f64,
 			ms_per_col: ms,
-			filled,
 			n: 0,
 			lost: 0,
 			min: None,
@@ -1590,7 +1586,6 @@ impl ShownView {
 #[derive(Clone, Debug)]
 pub struct CellInfo {
 	pub ttl: u8,
-	pub key: RowKey,
 	pub unreached: bool,
 	pub collapsed: bool,
 	pub session_name: String,
@@ -1598,7 +1593,6 @@ pub struct CellInfo {
 	pub start_ms: f64,
 	pub end_ms: f64,
 	pub ms_per_col: i64,
-	pub filled: bool,
 	pub n: u32,
 	pub lost: u32,
 	pub min: Option<f64>,

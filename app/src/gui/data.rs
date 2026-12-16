@@ -180,7 +180,6 @@ pub struct SessionMeta {
 	pub replied_ttls: Vec<u8>,
 	pub running: bool,
 	pub paused: bool,
-	pub read_only: bool,
 }
 
 impl SessionMeta {
@@ -208,13 +207,7 @@ impl SessionMeta {
 			replied_ttls: v.get("repliedTtls").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|t| t as u8).collect()).unwrap_or_default(),
 			running: b("running"),
 			paused: b("paused"),
-			read_only: b("readOnly"),
 		}
-	}
-
-	/// Pinging one host (no route).
-	pub fn is_ping_only(&self) -> bool {
-		self.dest_ttl == 0
 	}
 }
 
@@ -485,19 +478,9 @@ impl DataStore {
 		self.meta_versions.insert(channel.to_string(), v);
 	}
 
-	/// Changes whenever a channel's sessions or their data change.
-	pub fn version_of(&self, channel: &str) -> u64 {
-		self.channel_versions.get(channel).copied().unwrap_or(0)
-	}
-
 	/// Changes whenever a channel's session metadata changes.
 	pub fn meta_version_of(&self, channel: &str) -> u64 {
 		self.meta_versions.get(channel).copied().unwrap_or(0)
-	}
-
-	/// Incremented whenever any cached column changes.
-	pub fn data_version(&self) -> u64 {
-		self.data_version
 	}
 
 	/// The sequence number of the latest change of cached columns.

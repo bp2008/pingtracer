@@ -14,7 +14,7 @@ anything that affects the server, such as:
 
 Starting points (December 2026):
 
-- Each `ClientConnection` (`src-tauri/src/client.rs`) already has a `local` flag. It is true only for PingTracer's own
+- Each `ClientConnection` (`app/src/client.rs`) already has a `local` flag. It is true only for PingTracer's own
   window, and `hub.rs` uses it to keep `setWebServer`, `listNetInterfaces` and `setAppWindow` away from browsers. The
   read-only mode needs a second distinction: a browser on this computer (loopback peer) versus one on another
   computer. `web_server.rs` knows the peer address in `handle_connection`.

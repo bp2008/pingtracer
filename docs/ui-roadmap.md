@@ -101,7 +101,7 @@ each (or traces the route to each, with Trace Route) as a session of the configu
 seconds after the program last used it; its graph continues if the program uses it again. At most 20 hosts are pinged
 at once (the busiest). A panel under the graph lists the program's remote hosts with their traffic.
 
-- Discovery (`src-tauri/src/process_net/`): the TCP connection table (GetExtendedTcpTable, no special rights) plus a
+- Discovery (`app/src/process_net/`): the TCP connection table (GetExtendedTcpTable, no special rights) plus a
   real-time trace of the Microsoft-Windows-TCPIP provider, which gives UDP flows and per-host traffic like Resource
   Monitor. Tracing needs administrator rights or the Performance Log Users group (Microsoft-Windows-Kernel-Network,
   which Resource Monitor uses, needs administrator rights even then). Without it only TCP connections are found.

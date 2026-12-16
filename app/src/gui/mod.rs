@@ -6,12 +6,18 @@
 //! - model.rs: configurations, statuses, settings, the log: what the hub's JSON messages say.
 //! - data.rs: the ping data cache (the browser interface's DataStore.js).
 //! - graph/: a configuration's graph.  pane.rs: a graph with its toolbar.  layout.rs: the tree of panes.
-//! - overview.rs: every configuration at a glance.  dialogs.rs: the configuration editor, settings, log, history, help.
+//! - flows.rs: the hosts of a monitored program, below its graph.
+//! - overview.rs, waterfall.rs: every configuration at a glance, as waterfalls.
+//! - dialogs.rs: the configuration editor, settings, log, history, help.  desktop.rs: the web interface and service,
+//!   and startup shortcuts.
+//! - prefs.rs: what the window remembers (zoom, overview scale, layout).  theme.rs: colors and fonts.
+//! - format.rs: numbers, times and spans in words.
 
 pub mod conn;
 pub mod data;
 pub mod desktop;
 pub mod dialogs;
+pub mod flows;
 pub mod format;
 pub mod graph;
 pub mod layout;
@@ -163,6 +169,8 @@ pub struct App {
 	location_applied: u32,
 	/// A pane border being dragged: (split id, index of the border, start sizes, total length, start position).
 	border_drag: Option<(u64, usize, Vec<f32>, f32, Pos2)>,
+	/// With PINGTRACER_FPS set: frames drawn and the time spent in them, logged every 10 seconds.
+	fps: Option<(Instant, u32, Duration)>,
 }
 
 impl App {
@@ -199,6 +207,7 @@ impl App {
 			state_check: Instant::now(),
 			location_applied: 0,
 			border_drag: None,
+			fps: std::env::var_os("PINGTRACER_FPS").map(|_| (Instant::now(), 0, Duration::ZERO)),
 			host,
 		};
 		if app.pending_options {
@@ -778,6 +787,34 @@ fn set_sizes(node: &mut Node, split_id: u64, new: &[f32]) {
 
 impl eframe::App for App {
 	fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+		let started = Instant::now();
+		self.frame(ui, frame);
+		if let Some((since, n, busy)) = &mut self.fps {
+			*n += 1;
+			*busy += started.elapsed();
+			if since.elapsed() >= Duration::from_secs(10) {
+				let secs = since.elapsed().as_secs_f64();
+				crate::logger::info(&format!("{:.1} frames/s, {:.2} ms of interface code each", *n as f64 / secs, busy.as_secs_f64() * 1000.0 / *n as f64));
+				*since = Instant::now();
+				*n = 0;
+				*busy = Duration::ZERO;
+			}
+		}
+	}
+
+	fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+		self.state_check = Instant::now() - Duration::from_secs(1);
+		self.report_state();
+		self.prefs.flush();
+	}
+
+	fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+		[0.055, 0.055, 0.078, 1.0]
+	}
+}
+
+impl App {
+	fn frame(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
 		let ctx = ui.ctx().clone();
 		self.handle_events(&ctx);
 		self.track_window(&ctx, frame);
@@ -874,15 +911,5 @@ impl eframe::App for App {
 		if let Some(d) = self.prefs.tick() {
 			ctx.request_repaint_after(d);
 		}
-	}
-
-	fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-		self.state_check = Instant::now() - Duration::from_secs(1);
-		self.report_state();
-		self.prefs.flush();
-	}
-
-	fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-		[0.055, 0.055, 0.078, 1.0]
 	}
 }

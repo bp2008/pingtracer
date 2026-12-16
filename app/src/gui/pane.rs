@@ -30,6 +30,9 @@ pub struct PaneState {
 	was_running: bool,
 	/// The session whose rows the pointer is on in the graph.
 	pub hovered_session: Option<u32>,
+	flows: super::flows::FlowsState,
+	/// The session of the host the pointer is on in the list of the program's hosts (its rows are highlighted).
+	flow_hover: Option<u32>,
 }
 
 pub struct PaneCtx<'a> {
@@ -93,6 +96,15 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, pane: &Pane, st: &mut PaneState, cx: 
 			actions.push(Action::CloseHistory);
 		}
 	}
+	// The hosts of a monitored program, below the graph.
+	let mut flows_rect = None;
+	if let Some(c) = config.as_ref().filter(|c| !c.process_name.is_empty() && !viewing_history && !cx.graphs_only) {
+		let collapsed = cx.env.prefs.get("processFlowsCollapsed").and_then(|v| v.as_bool()).unwrap_or(false);
+		let h = super::flows::height(cx.model, c, collapsed, body.height());
+		let r = Rect::from_min_max(egui::pos2(body.left(), body.bottom() - h), body.max);
+		body.max.y = r.min.y;
+		flows_rect = Some((r, collapsed));
+	}
 	let graph_cfg = st.preview.clone().or(config.clone()).unwrap_or_default();
 	let sessions: Vec<(f64, bool)> = cx.env.data.sessions_of(&channel).iter().map(|s| (s.meta.interval_ms, s.meta.running)).collect();
 	if let Some(g) = &mut st.graph {
@@ -111,6 +123,7 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, pane: &Pane, st: &mut PaneState, cx: 
 			g.go_live(&mut cx.env);
 		}
 		let keys = cx.active;
+		g.highlight = st.flow_hover;
 		let out = g.show(ui, body, &mut cx.env, &graph_cfg, keys);
 		st.hovered_session = out.hovered_session;
 		if out.interacted {
@@ -118,6 +131,16 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, pane: &Pane, st: &mut PaneState, cx: 
 		}
 	}
 	st.was_running = status.is_running;
+	st.flow_hover = None;
+	if let (Some((r, mut collapsed)), Some(c)) = (flows_rect, &config) {
+		let was = collapsed;
+		let now = cx.env.conn.server_now();
+		let out = super::flows::show(ui, r, cx.model, cx.env.data, c, status.is_running, &mut collapsed, &mut st.flows, st.hovered_session, now);
+		st.flow_hover = out.hovered_session;
+		if collapsed != was {
+			cx.env.prefs.set("processFlowsCollapsed", collapsed.into());
+		}
+	}
 	if let Some(p) = placeholder(cx, &channel, pane, &config, viewing_history) {
 		let r = Rect::from_center_size(body.center(), vec2(body.width().min(420.0), 140.0));
 		let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(Layout::top_down(Align::Center)));
@@ -216,12 +239,36 @@ fn toolbar(ui: &mut egui::Ui, bar: Rect, pane: &Pane, st: &mut PaneState, cx: &m
 	let w = bar.width();
 	// What fits: items give way as the pane narrows (the most useful stay).
 	let show_edit = w >= 430.0;
-	let show_status = w >= 560.0;
-	let show_counts = w >= 700.0;
+	// The zoom group keeps its room (when the pane is wide enough for it): the status and the counts show only where
+	// they fit in the rest.
+	let zoom_w = if w >= 360.0 { 215.0 } else { 0.0 };
 	let show_zoom = w >= 360.0;
 	let show_layout = w >= 300.0;
 	let compact_run = w < 480.0;
-	let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(4.0, 2.0))).layout(Layout::left_to_right(Align::Center)));
+	// The right-hand buttons first, so that the rest of the bar knows exactly how much room it has.
+	let mut left_rect = bar.shrink2(vec2(4.0, 2.0));
+	if show_layout {
+		let mut right = ui.new_child(egui::UiBuilder::new().max_rect(left_rect).layout(Layout::right_to_left(Align::Center)));
+		right.spacing_mut().item_spacing = vec2(4.0, 0.0);
+		right.spacing_mut().button_padding = vec2(6.0, 1.0);
+		let ui = &mut right;
+		if cx.multiple && !cx.standalone && ui.button("✕").on_hover_text("Close this pane").clicked() {
+			actions.push(Action::Close);
+		}
+		if !cx.standalone {
+			if ui.button("⊟").on_hover_text("Split: add a pane below").clicked() {
+				actions.push(Action::Split(Dir::Column));
+			}
+			if ui.button("◫").on_hover_text("Split: add a pane to the right").clicked() {
+				actions.push(Action::Split(Dir::Row));
+			}
+		}
+		if ui.button("History").on_hover_text("Open a saved session in this pane").clicked() {
+			actions.push(Action::OpenHistory);
+		}
+		left_rect.max.x = right.min_rect().left() - 6.0;
+	}
+	let mut child = ui.new_child(egui::UiBuilder::new().max_rect(left_rect).layout(Layout::left_to_right(Align::Center)));
 	let ui = &mut child;
 	ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
 	ui.spacing_mut().button_padding = vec2(6.0, 1.0);
@@ -247,7 +294,7 @@ fn toolbar(ui: &mut egui::Ui, bar: Rect, pane: &Pane, st: &mut PaneState, cx: &m
 		if ui.add_enabled(config.is_some(), egui::Button::new("✎")).on_hover_text("Edit configuration").clicked() {
 			actions.push(Action::Edit);
 		}
-		if ui.button("＋").on_hover_text("New configuration").clicked() {
+		if ui.button(egui::RichText::new("+").size(16.0)).on_hover_text("New configuration").clicked() {
 			actions.push(Action::New);
 		}
 	}
@@ -265,6 +312,8 @@ fn toolbar(ui: &mut egui::Ui, bar: Rect, pane: &Pane, st: &mut PaneState, cx: &m
 			cx.model.stop(cx.env.conn, &guid);
 		}
 	}
+	let status_w = 8.0 + ui.fonts_mut(|f| f.layout_no_wrap(status.status.clone(), egui::FontId::proportional(14.0), Color32::WHITE).size().x);
+	let show_status = ui.available_width() >= zoom_w + status_w;
 	if show_status && !guid.is_empty() {
 		let paused = status.is_running && status.status == "Paused";
 		let color = if paused {
@@ -279,14 +328,21 @@ fn toolbar(ui: &mut egui::Ui, bar: Rect, pane: &Pane, st: &mut PaneState, cx: &m
 			r.on_hover_text("Running, but sending no pings: the ping rate is 0. Edit the configuration to raise it.");
 		}
 	}
+	let counts_w = 30.0 + 8.0 * (group(status.sent).len() + group(status.lost).len()) as f32 + 60.0;
+	let show_counts = ui.available_width() >= zoom_w + counts_w;
 	if show_counts && status.sent > 0 {
 		ui.label(RichText::new(format!("{} sent ·", group(status.sent))).color(Color32::from_gray(170)))
 			.on_hover_text(format!("{} pings sent, {} lost", status.sent, status.lost));
 		ui.label(RichText::new(format!("{} lost", group(status.lost))).color(if status.lost > 0 { Color32::from_rgb(0xff, 0x80, 0x80) } else { Color32::from_gray(170) }));
 	}
 	let view = st.graph.as_ref().map(|g| g.view.clone()).unwrap_or_default();
-	if show_zoom && st.graph.is_some() {
+	// The zoom group in what is left: all of it, or without the span and Fit, or the live button alone.
+	let room = ui.available_width();
+	let (zoom_full, zoom_buttons, live_button) = (room >= 215.0, room >= 140.0, room >= 70.0);
+	if show_zoom && st.graph.is_some() && live_button {
 		ui.add_space(6.0);
+	}
+	if show_zoom && st.graph.is_some() && zoom_buttons {
 		let ms = view.ms_per_col;
 		let can_out = ms < super::graph::render::ZOOM_LEVELS[super::graph::render::ZOOM_LEVELS.len() - 1];
 		let can_in = ms > super::graph::render::ZOOM_LEVELS[0];
@@ -296,18 +352,22 @@ fn toolbar(ui: &mut egui::Ui, bar: Rect, pane: &Pane, st: &mut PaneState, cx: &m
 			}
 		}
 		let ppp = ui.ctx().pixels_per_point();
-		ui.add(egui::Label::new(RichText::new(format::span(view.span_ms)).color(Color32::from_gray(210))).sense(Sense::hover()))
-			.on_hover_text(format!("Visible span. Each pixel is {}.", format::span(ms as f64 * ppp as f64)));
+		if zoom_full {
+			ui.add(egui::Label::new(RichText::new(format::span(view.span_ms)).color(Color32::from_gray(210))).sense(Sense::hover()))
+				.on_hover_text(format!("Visible span. Each pixel is {}.", format::span(ms as f64 * ppp as f64)));
+		}
 		if ui.add_enabled(can_in, egui::Button::new("+")).on_hover_text("Zoom in (+, mouse wheel)").clicked() {
 			if let Some(g) = &mut st.graph {
 				g.zoom_in(&mut cx.env);
 			}
 		}
-		if ui.button("Fit").on_hover_text("Show everything (F)").clicked() {
+		if zoom_full && ui.button("Fit").on_hover_text("Show everything (F)").clicked() {
 			if let Some(g) = &mut st.graph {
 				g.fit_all(&mut cx.env);
 			}
 		}
+	}
+	if show_zoom && st.graph.is_some() && live_button {
 		match view.live {
 			Some(live) if !history => {
 				let blink = !live && (super::conn::local_now_ms() as u64 / 1000) % 2 == 0;
@@ -333,24 +393,6 @@ fn toolbar(ui: &mut egui::Ui, bar: Rect, pane: &Pane, st: &mut PaneState, cx: &m
 				}
 			}
 		}
-	}
-	if show_layout {
-		ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-			if cx.multiple && !cx.standalone && ui.button("✕").on_hover_text("Close this pane").clicked() {
-				actions.push(Action::Close);
-			}
-			if !cx.standalone {
-				if ui.button("⊟").on_hover_text("Split: add a pane below").clicked() {
-					actions.push(Action::Split(Dir::Column));
-				}
-				if ui.button("◫").on_hover_text("Split: add a pane to the right").clicked() {
-					actions.push(Action::Split(Dir::Row));
-				}
-			}
-			if ui.button("History").on_hover_text("Open a saved session in this pane").clicked() {
-				actions.push(Action::OpenHistory);
-			}
-		});
 	}
 	let _ = Vec2::ZERO;
 }

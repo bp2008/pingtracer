@@ -5,13 +5,14 @@ This file is for people working on PingTracer's code.  If you just want to use P
 ## Branches
 
 - `master`: PingTracer 3 on [Tauri](https://tauri.app/) 2.  New work goes here.
+- `egui`: PingTracer 3 with a native window drawn by [egui](https://github.com/emilk/egui) instead of Tauri's webview (see [docs/native-ui.md](docs/native-ui.md)).  This file describes that branch.
 - `net462`: PingTracer 2.x, which must keep targeting .NET Framework 4.6.2 for older Windows installations.  Contributions based on 2.x go there.
 
-## PingTracer 3 on Tauri
+## PingTracer 3
 
-PingTracer 3 is a Tauri 2 application: a Rust backend with a Vue user interface, shown in the operating system's webview (WebView2 on Windows).  The program is a single executable with no runtime to install.
+PingTracer 3 is a Rust program with two user interfaces that show the same thing: its own window, drawn with egui and OpenGL (`app/src/gui/`), and a Vue web interface (`ui/`) that its web server gives to browsers.  Both are clients of the same hub and use the same messages.  The program is a single executable with no runtime to install.
 
-PingTracer 3 began as a C# (.NET 10) program, which is in `master`'s history; the Tauri port replaced it and keeps its data folder format (`settings.cfg`, `hosts.cfg`, `.ptrc` graph data, `Logs/`, and the lock files).
+PingTracer 3 began as a C# (.NET 10) program, which is in `master`'s history; a Tauri port replaced it and kept its data folder format (`settings.cfg`, `hosts.cfg`, `.ptrc` graph data, `Logs/`, and the lock files), and this branch replaces Tauri's webview with the native window.
 
 Not ported yet: https for the web interface, installing the background service on Linux (a systemd unit), and pinging on macOS (pings there are reported as lost until it is written).
 
@@ -44,7 +45,7 @@ PingTracer needs no root.  It sends pings with the unprivileged "ping sockets" L
 
 ### Simulated hosts
 
-Host names that begin with `sim:` (such as `sim:demo`) are pinged on a simulated network (`src-tauri/src/ping/simulated.rs`) instead of the real one: a route with a silent hop, a load-balanced hop, a rate-limited hop, a periodic route change, and periodic loss bursts, latency spikes and brief outages.  Use it to work on the user interface without depending on real network conditions.
+Host names that begin with `sim:` (such as `sim:demo`) are pinged on a simulated network (`app/src/ping/simulated.rs`) instead of the real one: a route with a silent hop, a load-balanced hop, a rate-limited hop, a periodic route change, and periodic loss bursts, latency spikes and brief outages.  Use it to work on the user interface without depending on real network conditions.
 
 ## Building
 
@@ -52,42 +53,46 @@ Windows x64: run `build_win_release.cmd`.  It needs [Rust](https://rustup.rs) (w
 
 For testing, `build_win_debug.cmd` makes an unoptimized build in `Releases\windows-x64-debug\PingTracer.exe`.  It rebuilds in seconds instead of most of a minute, and it opens a console window that shows the log.
 
-Linux: run `build_linux_release.sh`.  It needs Rust, Node.js and Tauri's build packages (the script lists the Debian and Ubuntu ones), and produces `Releases/linux-x86_64/PingTracer` and its zip.  That needs WebKitGTK 4.1 and glibc 2.34 or newer to run, as on Ubuntu 22.04, Debian 12 and later; build releases on Ubuntu 22.04 so they run on as many distributions as possible.
+Linux: run `build_linux_release.sh`.  It needs Rust, Node.js and a few development packages (the script lists the Debian and Ubuntu ones), and produces `Releases/linux-x86_64/PingTracer` and its zip.  It links only the C library; when it opens its window it loads OpenGL (Mesa or the graphics driver), X11 or Wayland, and `libxkbcommon` (with `libxkbcommon-x11` on X11), which desktop distributions have (a minimal Xfce install lacked `libxkbcommon-x11-0`).  It needs glibc 2.34 or newer, as on Ubuntu 22.04, Debian 12 and later; build releases on Ubuntu 22.04 so they run on as many distributions as possible.  On a machine with 4 GB of memory, set `CARGO_BUILD_JOBS=3` or the compiler can run out of memory.
 
 Each platform needs its own executable, built on that platform.  macOS has no build script yet.
 
 ### Releases
 
-The version is in `src-tauri/Cargo.toml` (only there: `tauri.conf.json` takes it from Cargo.toml), and may have a pre-release part, such as `3.0.0-a1`.  It shows in the window title and the log.
+The version is in `app/Cargo.toml` (only there), and may have a pre-release part, such as `3.0.0-a1`.  It shows in the window title and the log.
 
 Besides the executable, each release build script zips it as `Releases/<version>/PingTracer-<version>-<platform>.zip`, so that a release's folder collects every platform's zip, ready to upload to the GitHub release.  The platforms are named `windows-x64` and `linux-x64-desktop` (or `linux-arm64-desktop`); a build for macOS would be `macos-arm64`, and one without a window for servers `linux-x64-headless`.  Releases are tagged with the bare version (`3.0.0-a1`, no `v`) and titled `PingTracer <version>`.
 
 ### Working on the user interface
 
-Run `npm run dev` in `ui/` (the Vite development server, which reloads as you edit), then `cargo run` in `src-tauri/`.  A build without the `tauri/custom-protocol` feature, as `cargo run` makes, loads the user interface from the development server instead of embedding it.
+The window: `cargo run -- --data <a scratch folder> --port 8061 -h sim:demo -s` in `app/` builds and opens it with a simulated host (or `build_win_debug.cmd`).  `cargo test` runs the tests.
+
+The web interface: run `npm run dev` in `ui/` (the Vite development server, which reloads as you edit) and open the address it shows, with a PingTracer running; or build it (`build_win_debug.cmd` does) and set `PINGTRACER_WWW` (below).  `app/build.rs` embeds `ui/dist` in the executable, compressed.
 
 Environment variables for development:
 
 - `PINGTRACER_WWW` (such as `ui\dist`) makes the web server serve the files from that folder instead of those embedded in the executable.
 - `PINGTRACER_STARTUP_FOLDER` makes the Startup dialog use that folder instead of the real Startup folder, for testing startup shortcuts.
 - `PINGTRACER_WEB_PORT` does the same as `--port`, so that a second copy with its own data folder can run beside the usual one.
+- `PINGTRACER_FPS` makes the window log how many frames it draws a second, and how long its own code takes for each, every 10 seconds.
 
 ## Repository layout
 
 | Path | What it is |
 |---|---|
-| `src-tauri/` | The Rust backend: a Tauri application (`Cargo.toml`, `tauri.conf.json`, `src/`) |
-| `ui/` | The Vue user interface (Vite) |
+| `app/` | The program (`Cargo.toml`, `build.rs`, `src/`) |
+| `ui/` | The web interface for browsers (Vue, Vite) |
 | `docs/` | Design notes from PingTracer 3's development |
 | `build_win_release.cmd` | Builds the Windows x64 executable |
 | `build_win_debug.cmd` | Builds an unoptimized Windows executable for testing |
 | `build_linux_release.sh` | Builds the Linux executable, on Linux |
 
-In `src-tauri/src/`:
+In `app/src/`:
 
 | File | What it does |
 |---|---|
-| `main.rs` | Startup and the ways to run (window, service, service commands), the instance lock and taking over from the PingTracer that monitored, the window, and the IPC commands the user interface calls |
+| `main.rs`, `host.rs`, `rt.rs` | Startup and the ways to run (window, service, service commands); the instance lock and taking over from the PingTracer that monitored; what the window asks of the program (connecting to the hub, the service, startup shortcuts); the background runtime |
+| `gui/` | The window (egui): see the comment at the top of `gui/mod.rs` for its files |
 | `window_args.rs`, `window_frame.rs` | A window's arguments (`-h`, `--panes`, `-l`, `-s`, `-m`): reading and writing them, and placing the window |
 | `startup.rs` | Startup shortcuts (the Startup folder on Windows, autostart entries on Linux) |
 | `web_server.rs` | The embedded web server: the user interface's files, its WebSocket, and where it listens |
