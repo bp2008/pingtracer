@@ -184,7 +184,7 @@ impl PingDataWriter {
 		// Flush periodically.  The task holds only a weak reference, so it ends once the writer is gone or disposed.
 		let weak: Weak<PingDataWriter> = Arc::downgrade(&w);
 		let period = std::time::Duration::from_secs(flush_interval_seconds.max(1) as u64);
-		tauri::async_runtime::spawn(async move {
+		crate::rt::spawn(async move {
 			let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
 			loop {
 				interval.tick().await;

@@ -537,7 +537,7 @@ impl MonitoringSession {
 		}
 		let session = Arc::clone(self);
 		// Runs on the async runtime; the lookup itself runs on a blocking thread (see Pinger::reverse_lookup).
-		tauri::async_runtime::spawn(async move {
+		crate::rt::spawn(async move {
 			let host = {
 				let _permit = DNS_CONCURRENCY.acquire().await;
 				resolver.reverse_lookup(ip).await

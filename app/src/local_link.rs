@@ -21,7 +21,7 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::async_runtime::JoinHandle;
+use crate::rt::JoinHandle;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const KIND_JSON: u8 = 1;
@@ -113,11 +113,11 @@ where
 {
 	let n = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
 	let conns = Arc::clone(connections);
-	let task = tauri::async_runtime::spawn(async move {
+	let task = crate::rt::spawn(async move {
 		let (mut r, mut w) = tokio::io::split(stream);
 		let (tx, mut rx) = tokio::sync::mpsc::channel::<(u8, Vec<u8>)>(64);
 		let id = hub.connect(&format!("local {n}"), Box::new(FrameSink(tx)), true);
-		let mut writer = tauri::async_runtime::spawn(async move {
+		let mut writer = crate::rt::spawn(async move {
 			while let Some((kind, payload)) = rx.recv().await {
 				if write_frame(&mut w, kind, &payload).await.is_err() {
 					return;
@@ -143,7 +143,7 @@ where
 		writer.abort();
 		conns.lock().unwrap().remove(&n);
 	});
-	connections.lock().unwrap().insert(n, task.inner().abort_handle());
+	connections.lock().unwrap().insert(n, task.abort_handle());
 }
 
 #[cfg(windows)]
@@ -200,7 +200,7 @@ mod platform {
 		connections: Arc<Mutex<HashMap<u64, tokio::task::AbortHandle>>>,
 	) -> io::Result<JoinHandle<()>> {
 		let sd = security_descriptor()?;
-		Ok(tauri::async_runtime::spawn(async move {
+		Ok(crate::rt::spawn(async move {
 			// The PingTracer that monitored before this one may still be closing its pipe for a moment after it released the
 			// data folder.
 			let started = std::time::Instant::now();
@@ -268,7 +268,7 @@ mod platform {
 	) -> io::Result<JoinHandle<()>> {
 		// Left behind by a process that crashed (this process holds the data folder's lock, so no other one is using it).
 		let _ = std::fs::remove_file(&name);
-		let listener = tauri::async_runtime::block_on(async { tokio::net::UnixListener::bind(&name) })?;
+		let listener = crate::rt::block_on(async { tokio::net::UnixListener::bind(&name) })?;
 		// Only the data folder's owner may connect (a service running as root uses a user's data folder).
 		std::fs::set_permissions(&name, std::fs::Permissions::from_mode(0o600))?;
 		if let Ok(meta) = std::fs::metadata(data_folder) {
@@ -276,7 +276,7 @@ mod platform {
 			let _ = std::os::unix::fs::chown(&name, Some(meta.uid()), Some(meta.gid()));
 		}
 		logger::info(format!("Accepting PingTracer windows on {name}"));
-		Ok(tauri::async_runtime::spawn(async move {
+		Ok(crate::rt::spawn(async move {
 			loop {
 				match listener.accept().await {
 					Ok((stream, _)) => spawn_connection(Arc::clone(&hub), stream, &connections),
@@ -303,12 +303,12 @@ pub async fn connect(data_folder: &Path) -> io::Result<impl AsyncRead + AsyncWri
 
 /// True if another PingTracer monitors this data folder and answers.
 pub fn is_served(data_folder: &Path) -> bool {
-	tauri::async_runtime::block_on(async { connect(data_folder).await.is_ok() })
+	crate::rt::block_on(async { connect(data_folder).await.is_ok() })
 }
 
 /// Sends one message over a new connection, then closes it, waiting up to 2 seconds.  For a window that is closing.
 pub fn send_once(data_folder: &Path, json: String) {
-	tauri::async_runtime::block_on(async {
+	crate::rt::block_on(async {
 		let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
 			let mut c = connect(data_folder).await?;
 			write_frame(&mut c, KIND_JSON, json.as_bytes()).await?;

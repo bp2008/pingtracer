@@ -1,0 +1,775 @@
+//! The configuration editor, settings, saved sessions, the event log and help (ports of ConfigEditor.vue,
+//! SettingsDialog.vue, HistoryDialog.vue, LogViewer.vue and App.vue's help).
+
+use super::conn::Connection;
+use super::format::{self, MAX_INTERVAL_MS, MIN_INTERVAL_MS, SLIDER_MAX, SLIDER_MIN};
+use super::model::{Config, Model, ServerSettings};
+use super::theme;
+use eframe::egui::{self, Color32, RichText, Sense, vec2};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+/// A dialog only the window itself can show (see desktop.rs), asked for from the settings.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Desktop {
+	Server,
+	Startup,
+}
+
+pub struct Dialogs {
+	/// Set when the settings ask for a dialog of desktop.rs; the window opens it.
+	pub desktop: Option<Desktop>,
+	pub log: bool,
+	pub log_height: f32,
+	log_stick: bool,
+	pub help: bool,
+	settings: Option<SettingsForm>,
+	editor: Option<Editor>,
+	history: Option<HistoryState>,
+	opened_history: Option<(Option<u64>, String)>,
+	/// A configuration the editor saved, waiting for the server to give its guid: (request id, pane).
+	saving: Option<(String, Option<u64>)>,
+}
+
+impl Default for Dialogs {
+	fn default() -> Self {
+		Dialogs { desktop: None, log: false, log_height: 190.0, log_stick: true, help: false, settings: None, editor: None, history: None, opened_history: None, saving: None }
+	}
+}
+
+struct SettingsForm {
+	s: ServerSettings,
+	error: String,
+}
+
+struct HistoryState {
+	pane: Option<u64>,
+}
+
+struct Editor {
+	pane: Option<u64>,
+	form: Config,
+	/// The configuration as saved, to undo a previewed ping rate when the editor is closed without saving.
+	original: Option<Config>,
+	hosts_text: String,
+	process_mode: bool,
+	slider: i32,
+	custom_ms: String,
+	error: String,
+	confirm_delete: bool,
+	confirm_discard: bool,
+	initial: String,
+	last_list: Option<Instant>,
+	/// The ping rate last sent to the running configuration as a preview.
+	previewed_interval: i64,
+}
+
+impl Editor {
+	fn new(config: Option<Config>, pane: Option<u64>) -> Editor {
+		let mut form = config.clone().unwrap_or_default();
+		let ms = if form.ping_interval_ms == 0 || (MIN_INTERVAL_MS..=MAX_INTERVAL_MS).contains(&form.ping_interval_ms) { form.ping_interval_ms } else { 1000 };
+		form.ping_interval_ms = ms;
+		form.ping_interval_custom = ms != 0 && (form.ping_interval_custom || !format::is_slider_interval(ms));
+		let mut e = Editor {
+			pane,
+			hosts_text: form.hosts.join(", "),
+			process_mode: !form.process_name.is_empty(),
+			slider: format::interval_ms_to_slider(ms),
+			custom_ms: if ms > 0 { ms.to_string() } else { "1000".into() },
+			original: config,
+			previewed_interval: ms,
+			form,
+			error: String::new(),
+			confirm_delete: false,
+			confirm_discard: false,
+			initial: String::new(),
+			last_list: None,
+		};
+		e.initial = e.snapshot();
+		e
+	}
+
+	fn snapshot(&self) -> String {
+		format!("{:?}|{}|{}|{}", self.form, self.hosts_text, self.process_mode, self.custom_ms)
+	}
+
+	fn custom_valid(&self) -> Option<i64> {
+		self.custom_ms.trim().parse::<i64>().ok().filter(|ms| (MIN_INTERVAL_MS..=MAX_INTERVAL_MS).contains(ms))
+	}
+}
+
+impl Dialogs {
+	/// A dialog that takes the keyboard is open (the graph and window shortcuts are off).
+	pub fn modal_open(&self) -> bool {
+		self.settings.is_some() || self.editor.is_some() || self.history.is_some()
+	}
+
+	pub fn toggle_log(&mut self, model: &mut Model) {
+		self.log = !self.log;
+		model.log_unread = 0;
+		model.log_has_problem = false;
+		self.log_stick = true;
+	}
+
+	pub fn open_settings(&mut self, model: &Model) {
+		if let Some(s) = &model.settings {
+			self.settings = Some(SettingsForm { s: s.clone(), error: String::new() });
+		}
+	}
+
+	pub fn edit(&mut self, config: Option<Config>, pane: Option<u64>) {
+		self.editor = Some(Editor::new(config, pane));
+	}
+
+	pub fn open_history(&mut self, pane: Option<u64>, conn: &Connection) {
+		conn.send(json!({ "action": "listHistory" }));
+		self.history = Some(HistoryState { pane });
+	}
+
+	pub fn take_opened_history(&mut self) -> Option<(Option<u64>, String)> {
+		self.opened_history.take()
+	}
+
+	/// The configuration being edited, for the graph of the pane it was opened from to preview.
+	pub fn preview(&self) -> Option<(Option<u64>, Config)> {
+		let e = self.editor.as_ref()?;
+		e.original.as_ref()?;
+		Some((e.pane, e.form.clone()))
+	}
+
+	/// Shows the open dialogs.  Returns a new configuration's guid once the server saved it, with the pane to show it in.
+	pub fn show(&mut self, ctx: &egui::Context, model: &mut Model, conn: &mut Connection) -> Option<(String, Option<u64>)> {
+		if self.help {
+			self.show_help(ctx);
+		}
+		if self.settings.is_some() {
+			self.show_settings(ctx, model, conn);
+		}
+		if self.history.is_some() {
+			self.show_history(ctx, model);
+		}
+		if self.editor.is_some() {
+			self.show_editor(ctx, model, conn);
+		}
+		if let Some((rid, pane)) = &self.saving {
+			if let Some(g) = model.saved.get(rid) {
+				let out = (g.clone(), *pane);
+				self.saving = None;
+				return Some(out);
+			}
+		}
+		None
+	}
+
+	/// The event log, at the bottom of the window (its height can be dragged).
+	pub fn log_panel(&mut self, ui: &mut egui::Ui, rect: egui::Rect, model: &mut Model) {
+		let p = ui.painter();
+		p.rect_filled(rect, 0.0, Color32::from_rgb(0x0c, 0x0c, 0x12));
+		let grip = egui::Rect::from_min_size(rect.min, vec2(rect.width(), 5.0));
+		let resp = ui.interact(grip, egui::Id::unique("log-grip"), Sense::drag());
+		p.rect_filled(grip, 0.0, if resp.hovered() || resp.dragged() { theme::ACCENT_DARK } else { theme::BORDER });
+		if resp.hovered() || resp.dragged() {
+			ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+		}
+		if resp.dragged() {
+			self.log_height = (self.log_height - resp.drag_delta().y).clamp(80.0, 600.0);
+		}
+		model.log_unread = 0;
+		model.log_has_problem = false;
+		let inner = egui::Rect::from_min_max(rect.min + vec2(6.0, 7.0), rect.max - vec2(6.0, 2.0));
+		let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
+		let ui = &mut child;
+		ui.horizontal(|ui| {
+			ui.label(RichText::new("Event log").strong());
+			ui.label(RichText::new(format!("{} lines", model.log.len())).small().color(theme::DIM));
+			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+				if ui.button("✕").on_hover_text("Close (L)").clicked() {
+					self.log = false;
+				}
+				if ui.button("Copy all").clicked() {
+					let text: Vec<&str> = model.log.iter().map(String::as_str).collect();
+					ui.ctx().copy_text(text.join("\n"));
+				}
+			});
+		});
+		let out = egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+			for line in &model.log {
+				let (stamp, text) = split_stamp(line);
+				ui.horizontal_wrapped(|ui| {
+					ui.spacing_mut().item_spacing.x = 8.0;
+					if !stamp.is_empty() {
+						ui.label(RichText::new(stamp).monospace().color(Color32::from_gray(110)));
+					}
+					ui.label(RichText::new(text).monospace().color(log_color(text)));
+				});
+			}
+		});
+		let _ = out;
+	}
+
+	fn show_help(&mut self, ctx: &egui::Context) {
+		let mut open = true;
+		egui::Window::new("Graph controls").open(&mut open).collapsible(false).resizable(true).default_width(620.0).default_height(520.0).show(ctx, |ui| {
+			egui::ScrollArea::vertical().show(ui, |ui| {
+				egui::Grid::new("keys").num_columns(2).spacing(vec2(16.0, 6.0)).striped(true).show(ui, |ui| {
+					for (k, v) in HELP_KEYS {
+						ui.label(RichText::new(*k).color(Color32::WHITE));
+						ui.add(egui::Label::new(*v).wrap());
+						ui.end_row();
+					}
+				});
+				ui.add_space(8.0);
+				ui.heading("Reading the graph");
+				for (colors, text) in HELP_LEGEND {
+					ui.horizontal_wrapped(|ui| {
+						for c in *colors {
+							let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+							ui.painter().rect_filled(r, 2.0, *c);
+						}
+						ui.label(*text);
+					});
+				}
+			});
+		});
+		if !open {
+			self.help = false;
+		}
+	}
+
+	fn show_settings(&mut self, ctx: &egui::Context, model: &mut Model, conn: &Connection) {
+		let Some(f) = &mut self.settings else { return };
+		let mut cancel = false;
+		let mut save = false;
+		let mut close = modal(ctx, "Settings", 520.0, |ui| {
+			egui::Grid::new("settings").num_columns(2).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
+				ui.label("Ping timeout");
+				ui.horizontal(|ui| {
+					ui.add(egui::DragValue::new(&mut f.s.ping_timeout_ms).range(200..=30000).speed(10));
+					ui.label("ms");
+				});
+				ui.end_row();
+				ui.label("");
+				ui.label(RichText::new("A ping with no reply after this long is counted as lost.").small().color(theme::DIM));
+				ui.end_row();
+				ui.label("Maximum hops");
+				ui.add(egui::DragValue::new(&mut f.s.max_hops).range(1..=255));
+				ui.end_row();
+				ui.label("Ping payload size");
+				ui.horizontal(|ui| {
+					ui.add(egui::DragValue::new(&mut f.s.payload_bytes).range(0..=65500));
+					ui.label("bytes");
+				});
+				ui.end_row();
+				ui.label("");
+				ui.checkbox(&mut f.s.save_session_data, "Save graph data to disk");
+				ui.end_row();
+				ui.label("");
+				ui.add(egui::Label::new(RichText::new(format!("Each configuration's graphs are saved (compressed) and reloaded when it is selected. Folder: {}", f.s.data_directory)).small().color(theme::DIM)).wrap());
+				ui.end_row();
+				ui.label("Keep graph data for");
+				egui::ComboBox::from_id_salt("retention").selected_text(format::retention(f.s.data_retention_seconds)).show_ui(ui, |ui| {
+					for v in format::retention_choices(f.s.data_retention_seconds) {
+						ui.selectable_value(&mut f.s.data_retention_seconds, v, format::retention(v));
+					}
+				});
+				ui.end_row();
+				ui.label("");
+				ui.add(egui::Label::new(RichText::new("of monitoring, for every configuration that does not set its own. Time a configuration is not running does not count.").small().color(theme::DIM)).wrap());
+				ui.end_row();
+				ui.label("Log size limit");
+				ui.horizontal(|ui| {
+					ui.add(egui::DragValue::new(&mut f.s.log_size_limit_mb).range(1..=1_000_000));
+					ui.label("MB");
+				});
+				ui.end_row();
+				ui.label("");
+				ui.add(egui::Label::new(RichText::new(format!("PingTracer's own log files. Folder: {}", f.s.log_directory)).small().color(theme::DIM)).wrap());
+				ui.end_row();
+			});
+			ui.add_space(6.0);
+			ui.horizontal(|ui| {
+				if ui.button("Web interface & service…").on_hover_text("The web interface's address and network access, the background service, and the data folder").clicked() {
+					self.desktop = Some(Desktop::Server);
+				}
+				if ui.button("Startup…").on_hover_text("Open PingTracer windows like this one when you sign in").clicked() {
+					self.desktop = Some(Desktop::Startup);
+				}
+			});
+			if !f.error.is_empty() {
+				ui.colored_label(theme::ERROR, &f.error);
+			}
+			ui.separator();
+			ui.horizontal(|ui| {
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					if ui.add(egui::Button::new(RichText::new("Save").color(Color32::WHITE)).fill(theme::ACCENT_DARK)).clicked() {
+						save = true;
+					}
+					if ui.button("Cancel").clicked() {
+						cancel = true;
+					}
+				});
+			});
+			if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+				save = true;
+			}
+		});
+		if save {
+			model.save_settings(conn, &f.s);
+			close = true;
+		}
+		close |= cancel || self.desktop.is_some();
+		if close {
+			self.settings = None;
+		}
+	}
+
+	fn show_history(&mut self, ctx: &egui::Context, model: &Model) {
+		let Some(h) = &self.history else { return };
+		let pane = h.pane;
+		let mut open_file = None;
+		let mut close = modal(ctx, "Saved sessions", 720.0, |ui| {
+			let Some(history) = &model.history else {
+				ui.label(RichText::new("Loading…").color(theme::DIM));
+				return;
+			};
+			let files = history.get("files").and_then(Value::as_array).cloned().unwrap_or_default();
+			if files.is_empty() {
+				ui.label(RichText::new("No saved sessions yet. Sessions are saved automatically while monitoring (see Settings).").color(theme::DIM));
+			} else {
+				egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+					egui::Grid::new("history").num_columns(5).striped(true).spacing(vec2(14.0, 4.0)).show(ui, |ui| {
+						for t in ["Started", "Duration", "Target", "Size", ""] {
+							ui.label(RichText::new(t).strong());
+						}
+						ui.end_row();
+						for f in &files {
+							let n = |k: &str| f.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+							let s = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+							let start = n("startMs");
+							let end = f.get("endMs").and_then(Value::as_f64).unwrap_or_else(|| n("lastWriteMs"));
+							ui.label(format::date_time(start));
+							ui.label(format::span((end - start).max(0.0)));
+							ui.label(format!("{}  {}", s("displayName"), if s("mode") == "trace" { "route" } else { "direct" })).on_hover_text(s("fileName"));
+							ui.label(format::bytes(n("sizeBytes")));
+							if ui.button("Open").clicked() {
+								open_file = Some(s("fileName"));
+							}
+							ui.end_row();
+						}
+					});
+				});
+			}
+			if let Some(d) = history.get("directory").and_then(Value::as_str) {
+				ui.label(RichText::new(format!("Folder: {d}")).small().color(theme::DIM));
+			}
+		});
+		if let Some(f) = open_file {
+			self.opened_history = Some((pane, f));
+			close = true;
+		}
+		if close {
+			self.history = None;
+		}
+	}
+
+	fn show_editor(&mut self, ctx: &egui::Context, model: &mut Model, conn: &Connection) {
+		let Some(e) = &mut self.editor else { return };
+		let is_new = e.form.guid.is_empty();
+		let mut save = false;
+		let mut cancel = false;
+		let mut delete = false;
+		let process_supported = model.process_monitoring || e.process_mode;
+		if e.process_mode && e.last_list.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+			e.last_list = Some(Instant::now());
+			conn.send(json!({ "action": "listProcesses" }));
+		}
+		if e.process_mode {
+			ctx.request_repaint_after(Duration::from_secs(2));
+		}
+		let global_retention = model.settings.as_ref().map(|s| s.data_retention_seconds).unwrap_or(0);
+		let close_request = modal(ctx, if is_new { "New configuration" } else { "Edit configuration" }, 620.0, |ui| {
+			egui::ScrollArea::vertical().max_height(ui.ctx().content_rect().height() - 160.0).show(ui, |ui| {
+				ui.label("Display name");
+				ui.add(egui::TextEdit::singleline(&mut e.form.display_name).hint_text("e.g. Google DNS").desired_width(f32::INFINITY));
+				ui.add_space(6.0);
+				if process_supported {
+					ui.horizontal(|ui| {
+						ui.label("Monitor");
+						ui.selectable_value(&mut e.process_mode, false, "Hosts");
+						ui.selectable_value(&mut e.process_mode, true, "A program's connections");
+					});
+					ui.add_space(4.0);
+				}
+				if e.process_mode {
+					ui.label("Program");
+					ui.label(RichText::new("Its executable file name. While it runs, PingTracer finds the hosts it communicates with and monitors each of them.").small().color(theme::DIM));
+					ui.add(egui::TextEdit::singleline(&mut e.form.process_name).hint_text("e.g. Game.exe").desired_width(f32::INFINITY));
+					process_picker(ui, e, model);
+				} else {
+					ui.label("Hosts");
+					ui.label(RichText::new("Separated by commas, spaces or new lines; one host traces the route, several hosts are pinged directly. Enter sim:demo for a simulated network.").small().color(theme::DIM));
+					let r = ui.add(egui::TextEdit::multiline(&mut e.hosts_text).hint_text("8.8.8.8, google.com").desired_rows(2).desired_width(f32::INFINITY));
+					if e.initial == e.snapshot() && is_new {
+						r.request_focus();
+					}
+				}
+				ui.add_space(6.0);
+				ui.horizontal(|ui| {
+					ui.label(if e.form.ping_interval_custom { "Milliseconds between pings" } else { "Ping rate" });
+					if ui.checkbox(&mut e.form.ping_interval_custom, "Enter milliseconds").changed() {
+						if e.form.ping_interval_custom {
+							e.custom_ms = if e.form.ping_interval_ms > 0 { e.form.ping_interval_ms.to_string() } else { "1000".into() };
+						} else {
+							e.slider = format::interval_ms_to_slider(e.form.ping_interval_ms);
+						}
+					}
+				});
+				if e.form.ping_interval_custom {
+					ui.horizontal(|ui| {
+						ui.add(egui::TextEdit::singleline(&mut e.custom_ms).desired_width(100.0));
+						match e.custom_valid() {
+							Some(ms) => {
+								e.form.ping_interval_ms = ms;
+								ui.label(format::describe_interval_ms(ms));
+							}
+							None => {
+								ui.colored_label(theme::ERROR, format!("{MIN_INTERVAL_MS} to {MAX_INTERVAL_MS} (1 day)"));
+							}
+						}
+					});
+				} else {
+					ui.horizontal(|ui| {
+						ui.spacing_mut().slider_width = 300.0;
+						ui.add(egui::Slider::new(&mut e.slider, SLIDER_MIN..=SLIDER_MAX).show_value(false)).on_hover_text(
+							"Right of the middle: pings per second.  Left of the middle: seconds per ping.\nThe middle: paused (the configuration keeps running but sends no pings).\nA rate of 1 ping per second is recommended for long-term monitoring.",
+						);
+						let label = format::slider_label(e.slider);
+						ui.label(RichText::new(label).color(if e.slider == 0 { Color32::from_rgb(0xe0, 0xb0, 0x40) } else { theme::TEXT }));
+					});
+					e.form.ping_interval_ms = format::slider_to_interval_ms(e.slider);
+				}
+				ui.add_space(4.0);
+				ui.horizontal_wrapped(|ui| {
+					ui.checkbox(&mut e.form.do_trace_route, if e.process_mode { "Trace the route to each host" } else { "Trace route" });
+					ui.checkbox(&mut e.form.reverse_dns_lookup, "Reverse DNS");
+					if !e.process_mode {
+						ui.checkbox(&mut e.form.prefer_ipv4, "Prefer IPv4");
+					}
+					ui.checkbox(&mut e.form.monitor_unresponsive_hops, "Full-size rows for silent hops").on_hover_text("Hops that never answer are normally drawn as thin rows. Check this to draw them at full size.");
+				});
+				ui.add_space(4.0);
+				ui.horizontal(|ui| {
+					ui.label("Keep graph data for");
+					let label = |v: i64| if v == 0 { if global_retention > 0 { format!("Global setting ({})", format::retention(global_retention)) } else { "Global setting".into() } } else { format::retention(v) };
+					egui::ComboBox::from_id_salt("cfg-retention").selected_text(label(e.form.data_retention_override_seconds)).show_ui(ui, |ui| {
+						ui.selectable_value(&mut e.form.data_retention_override_seconds, 0, label(0));
+						for v in format::retention_choices(e.form.data_retention_override_seconds) {
+							ui.selectable_value(&mut e.form.data_retention_override_seconds, v, format::retention(v));
+						}
+					});
+				});
+				ui.label(RichText::new("of monitoring. Time this configuration is not running does not count, so stopping it never loses data.").small().color(theme::DIM));
+				ui.add_space(8.0);
+				ui.label(RichText::new("Graph display").strong());
+				ui.horizontal_wrapped(|ui| {
+					ui.checkbox(&mut e.form.draw_server_names, "Server names");
+					ui.checkbox(&mut e.form.draw_last_ping, "Last ping");
+					ui.checkbox(&mut e.form.draw_average, "Average");
+					ui.checkbox(&mut e.form.draw_jitter, "Jitter");
+					ui.checkbox(&mut e.form.draw_min_max, "Min/Max");
+					ui.checkbox(&mut e.form.draw_packet_loss, "Packet loss");
+					ui.checkbox(&mut e.form.draw_limit_text, "Limit text");
+				});
+				egui::Grid::new("limits").num_columns(4).spacing(vec2(10.0, 4.0)).show(ui, |ui| {
+					ui.label("Bad threshold (ms)");
+					ui.add(egui::DragValue::new(&mut e.form.bad_threshold).range(0..=100000));
+					ui.label("Worse threshold (ms)");
+					ui.add(egui::DragValue::new(&mut e.form.worse_threshold).range(0..=100000));
+					ui.end_row();
+					ui.label("Upper limit (ms)");
+					ui.add(egui::DragValue::new(&mut e.form.upper_limit).range(0..=100000));
+					ui.label("Lower limit (ms)");
+					ui.add(egui::DragValue::new(&mut e.form.lower_limit).range(0..=100000));
+					ui.end_row();
+				});
+				ui.horizontal(|ui| {
+					ui.label("Y-axis scaling");
+					let names = ["Classic (1px = 1ms, zoom out if needed)", "Zoom (fit data, respect limits)", "Zoom Unlimited (fit data freely)", "Fixed (exact range, no zoom)"];
+					let cur = names.get(e.form.scaling_method_id as usize).copied().unwrap_or(names[0]);
+					egui::ComboBox::from_id_salt("scaling").selected_text(cur).width(280.0).show_ui(ui, |ui| {
+						for (i, n) in names.iter().enumerate() {
+							ui.selectable_value(&mut e.form.scaling_method_id, i as i64, *n);
+						}
+					});
+				});
+				ui.add_space(4.0);
+				ui.checkbox(&mut e.form.event_log_file, "Write an event log file");
+				ui.label(RichText::new("Outages, packet loss, latency spikes, route changes and hourly statistics, in a text file named after this configuration in the Event Logs folder of the data folder.").small().color(theme::DIM));
+			});
+			if !e.error.is_empty() {
+				ui.colored_label(theme::ERROR, &e.error);
+			}
+			ui.separator();
+			ui.horizontal(|ui| {
+				if !is_new && ui.add(egui::Button::new(RichText::new("Delete").color(Color32::WHITE)).fill(theme::STOP)).clicked() {
+					e.confirm_delete = true;
+				}
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					if ui.add(egui::Button::new(RichText::new("Save").color(Color32::WHITE)).fill(theme::ACCENT_DARK)).clicked() {
+						save = true;
+					}
+					if ui.button("Cancel").clicked() {
+						cancel = true;
+					}
+				});
+			});
+			if ui.input(|i| i.key_pressed(egui::Key::Enter) && (i.modifiers.ctrl || i.modifiers.command)) {
+				save = true;
+			}
+		});
+		// The running configuration previews a changed ping rate at once.
+		if let Some(o) = &e.original {
+			if model.status_of(&o.guid).is_running && e.form.ping_interval_ms != e.previewed_interval {
+				e.previewed_interval = e.form.ping_interval_ms;
+				model.set_ping_interval(conn, &o.guid, e.form.ping_interval_ms);
+			}
+		}
+		if close_request {
+			if e.snapshot() == e.initial {
+				cancel = true;
+			} else {
+				e.confirm_discard = true;
+			}
+		}
+		if e.confirm_discard {
+			match confirm(ctx, "Discard your changes to this configuration?", "Discard") {
+				Some(true) => cancel = true,
+				Some(false) => e.confirm_discard = false,
+				None => {}
+			}
+		}
+		if e.confirm_delete {
+			match confirm(ctx, &format!("Delete configuration \"{}\" and its saved graph data?", e.form.display_name), "Delete") {
+				Some(true) => delete = true,
+				Some(false) => e.confirm_delete = false,
+				None => {}
+			}
+		}
+		if save {
+			if let Some(config) = validate(e) {
+				let rid = model.save_config(conn, &config);
+				if is_new {
+					self.saving = rid.map(|r| (r, e.pane));
+				}
+				self.editor = None;
+			}
+			return;
+		}
+		if delete {
+			model.delete_config(conn, &e.form.guid);
+			self.editor = None;
+			return;
+		}
+		if cancel {
+			// Undo a previewed ping rate.
+			if let Some(o) = &e.original {
+				if model.status_of(&o.guid).is_running && e.previewed_interval != o.ping_interval_ms {
+					model.set_ping_interval(conn, &o.guid, o.ping_interval_ms);
+				}
+			}
+			self.editor = None;
+		}
+	}
+}
+
+/// Checks the editor's form; returns the configuration to save, or None with the editor's error set.
+fn validate(e: &mut Editor) -> Option<Config> {
+	let hosts: Vec<String> = e.hosts_text.split([',', ' ', '\t', '\n', '\r']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+	let process = if e.process_mode { e.form.process_name.trim().to_string() } else { String::new() };
+	let f = &e.form;
+	let fail = |e: &mut Editor, m: &str| {
+		e.error = m.to_string();
+		None
+	};
+	if e.process_mode && process.is_empty() {
+		return fail(e, "Enter or choose the program whose connections to monitor.");
+	}
+	if !e.process_mode && hosts.is_empty() {
+		return fail(e, "Enter at least one host to ping.");
+	}
+	if f.ping_interval_custom && e.custom_valid().is_none() {
+		return fail(e, &format!("The time between pings must be a whole number of milliseconds from {MIN_INTERVAL_MS} to {MAX_INTERVAL_MS} (1 day)."));
+	}
+	if f.upper_limit <= f.lower_limit {
+		return fail(e, "The upper limit must be greater than the lower limit.");
+	}
+	let mut c = f.clone();
+	c.process_name = process;
+	c.hosts = if e.process_mode { Vec::new() } else { hosts };
+	if c.display_name.trim().is_empty() {
+		c.display_name = if e.process_mode { c.process_name.clone() } else { c.hosts.join(", ") };
+	}
+	Some(c)
+}
+
+fn process_picker(ui: &mut egui::Ui, e: &mut Editor, model: &Model) {
+	let Some(p) = &model.processes else {
+		ui.label(RichText::new("Looking for programs…").color(theme::DIM));
+		return;
+	};
+	let items = p.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+	let typed = e.form.process_name.trim().to_lowercase();
+	let chosen = normalize_process_name(&e.form.process_name);
+	let exact = items.iter().any(|i| i.get("name").and_then(Value::as_str).is_some_and(|n| n.to_lowercase() == chosen));
+	let rows: Vec<&Value> = items.iter().filter(|i| typed.is_empty() || exact || i.get("name").and_then(Value::as_str).is_some_and(|n| n.to_lowercase().contains(&typed))).collect();
+	egui::Frame::new().fill(Color32::from_rgb(0x12, 0x12, 0x1a)).inner_margin(4.0).show(ui, |ui| {
+		ui.horizontal(|ui| {
+			ui.label(RichText::new("Recent windows, then programs using the network").small().color(theme::DIM));
+		});
+		egui::ScrollArea::vertical().max_height(160.0).id_salt("procs").show(ui, |ui| {
+			if rows.is_empty() {
+				ui.label(RichText::new(if typed.is_empty() { "No programs are using the network." } else { "No program by that name is using the network now. It can still be monitored once it starts." }).small().color(theme::DIM));
+			}
+			for r in rows {
+				let name = r.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+				let n = |k: &str| r.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+				let mut text = name.clone();
+				if n("instances") > 1.0 {
+					text += &format!(" ×{}", n("instances"));
+				}
+				let rate = n("sentBps") + n("recvBps");
+				let detail = format!("{}{}", if n("remotes") > 0.0 { format!("{} hosts", n("remotes")) } else { String::new() }, if rate > 0.0 { format!("  {}", format::rate(rate)) } else { String::new() });
+				let on = name.to_lowercase() == chosen;
+				ui.horizontal(|ui| {
+					if ui.selectable_label(on, text).clicked() {
+						let old = std::mem::replace(&mut e.form.process_name, name.clone());
+						if e.form.display_name.is_empty() || e.form.display_name == old {
+							e.form.display_name = name.clone();
+						}
+					}
+					ui.label(RichText::new(detail).small().color(theme::DIM));
+				});
+			}
+		});
+		if let Some(note) = p.get("note").and_then(Value::as_str) {
+			ui.label(RichText::new(note).small().color(theme::DIM));
+		}
+	});
+}
+
+fn normalize_process_name(name: &str) -> String {
+	let n = name.trim().rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
+	if !n.is_empty() && !n.contains('.') { format!("{n}.exe") } else { n }
+}
+
+/// A dialog in the middle of the window, over a dimmed window.  Esc or a click outside asks to close it.
+pub(super) fn modal(ctx: &egui::Context, title: &str, width: f32, add: impl FnOnce(&mut egui::Ui)) -> bool {
+	let mut close = false;
+	let screen = ctx.content_rect();
+	egui::Area::new(egui::Id::unique(("modal-bg", title))).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
+		let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+		ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(140));
+		if resp.clicked() {
+			close = true;
+		}
+	});
+	let w = width.min(screen.width() - 24.0);
+	egui::Window::new(title)
+		.id(egui::Id::unique(("modal", title)))
+		.order(egui::Order::Foreground)
+		.collapsible(false)
+		.resizable(false)
+		.fixed_size(vec2(w, 0.0))
+		.anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+		.show(ctx, |ui| {
+			ui.set_width(w);
+			add(ui);
+		});
+	close || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+}
+
+/// A question over everything: Some(true) yes, Some(false) no, None not answered yet.
+pub(super) fn confirm(ctx: &egui::Context, question: &str, yes: &str) -> Option<bool> {
+	let mut answer = None;
+	egui::Window::new("Confirm").id(egui::Id::unique("confirm")).order(egui::Order::Tooltip).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+		ui.label(question);
+		ui.add_space(8.0);
+		ui.horizontal(|ui| {
+			if ui.add(egui::Button::new(RichText::new(yes).color(Color32::WHITE)).fill(theme::STOP)).clicked() {
+				answer = Some(true);
+			}
+			if ui.button("Cancel").clicked() {
+				answer = Some(false);
+			}
+		});
+	});
+	answer
+}
+
+/// Splits a log line into its timestamp ("2026-11-22 14:03:05" or a time alone) and text.
+fn split_stamp(line: &str) -> (&str, &str) {
+	let b = line.as_bytes();
+	let time_at = |i: usize| b.len() >= i + 10 && b[i + 2] == b':' && b[i + 5] == b':' && &line[i + 8..i + 10] == "  ";
+	if b.len() >= 21 && b[4] == b'-' && b[7] == b'-' && b[10] == b' ' && time_at(11) {
+		return (&line[..19], &line[21..]);
+	}
+	if time_at(0) {
+		return (&line[..8], &line[10..]);
+	}
+	("", line)
+}
+
+fn log_color(text: &str) -> Color32 {
+	let lower = text.to_lowercase();
+	let good = Color32::from_rgb(0x8c, 0xd8, 0x8c);
+	let bad = Color32::from_rgb(0xff, 0x90, 0x90);
+	let route = Color32::from_rgb(0x8f, 0xd8, 0xff);
+	if [" OUTAGE_END ", " LOSS_END ", " LATENCY_END "].iter().any(|k| text.contains(k)) {
+		return good;
+	}
+	if [" OUTAGE ", " LOSS ", " LATENCY "].iter().any(|k| text.contains(k)) {
+		return bad;
+	}
+	if text.contains(" ROUTE ") {
+		return route;
+	}
+	if ["lost", "failed", "unable", "error", "outage"].iter().any(|k| lower.contains(k)) {
+		return bad;
+	}
+	if lower.contains("route") || lower.contains("shortened") || lower.contains("lengthened") || lower.contains("is now") {
+		return route;
+	}
+	if lower.contains("resumed") || lower.contains("reached") {
+		return good;
+	}
+	Color32::from_gray(200)
+}
+
+const HELP_KEYS: &[(&str, &str)] = &[
+	("Mouse wheel, + −", "Zoom in / out in time. While live, the latest data stays in view."),
+	("Click", "Pause and mark a spot; zooming keeps the marked spot in place. Click the marker or press Esc to remove it."),
+	("Double-click", "Mark a spot and zoom in on it"),
+	("Drag, Shift+wheel, ← →", "Scroll through time (dragging back pauses)"),
+	("PgUp PgDn", "Scroll one screen"),
+	("End, the strip at the right edge", "Go live: follow the latest data. Or drag on past the latest data until the badge reads \"Release to go live\", and let go."),
+	("Home", "Jump to the start"),
+	("F", "Fit everything on screen"),
+	("L", "Show / hide the event log"),
+	("G, ⛶", "Graphs only: hide the title bar, menus and toolbars. Point at the top edge of the window to move it or bring them back, or press G or Esc."),
+	("◫ ⊟ ✕ in a pane's toolbar", "Split the pane (a new pane to the right or below) or close it. Drag the borders between panes to resize them. Keys go to the pane last clicked."),
+];
+
+const HELP_LEGEND: &[(&[Color32], &str)] = &[
+	(
+		&[Color32::from_rgb(0x40, 0x96, 0x40), Color32::from_rgb(0x96, 0x96, 0x00), Color32::from_rgb(0xf0, 0xe6, 0x00)],
+		"Latency below the \"bad\" threshold, above it, and above the \"worse\" threshold. When several pings share a pixel, the solid bar is the average and the dimmer extension reaches the maximum.",
+	),
+	(&[Color32::from_rgb(0xff, 0x00, 0x00)], "Lost pings. When several pings share a pixel, red hangs from the top of the row in proportion to the fraction lost."),
+	(&[Color32::from_rgb(0x1a, 0x1a, 0x20)], "Pings still waiting for a reply."),
+	(&[], "A colored strip at the top of a row appears when a hop has answered from more than one address; each address has its own color. Alternating colors mean load balancing."),
+	(&[Color32::from_rgb(0x00, 0xc8, 0xff), Color32::from_rgb(0xe6, 0x00, 0xe6)], "Dashed lines mark a new address at a hop and a change in the number of hops to the destination."),
+	(&[], "Thin gray rows are hops that do not answer pings; that is normal for many routers."),
+	(&[], "Stars fill the time before the first and after the newest ping. While paused, a bright line marks the present."),
+	(&[], "The strip at the right edge is blue while live and flashes orange while paused. Beside each row it shows recent health: loss in red from the top, over the color of the recent average; gray means replies are overdue."),
+	(&[], "Click a spot to mark it: the marker's tooltip lists every row at that time, and zooming keeps the marker in place."),
+];

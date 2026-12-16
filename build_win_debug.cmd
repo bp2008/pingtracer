@@ -2,7 +2,7 @@
 rem Builds an unoptimized PingTracer for local testing: Releases\windows-x64-debug\PingTracer.exe.
 rem
 rem It rebuilds in a few seconds, but runs slower and is about 17 MB.  It opens a console window that shows the log as
-rem it is written, and its debugging symbols (PingTracer.pdb) stay in src-tauri\target\debug.  Use build_win_release.cmd
+rem it is written, and its debugging symbols (PingTracer.pdb) stay in app\target\debug.  Use build_win_release.cmd
 rem for a program to hand out.
 rem
 rem Needs Rust (https://rustup.rs, with the Visual Studio C++ build tools it asks for) and Node.js (https://nodejs.org).
@@ -32,13 +32,12 @@ popd
 
 echo.
 echo === Building PingTracer.exe (debug) ===
-pushd src-tauri
-rem tauri/custom-protocol embeds ui\dist in the executable (without it, the program loads the UI from the Vite dev server).
-cargo build --features tauri/custom-protocol || (popd & goto :fail)
+pushd app
+cargo build || (popd & goto :fail)
 popd
 
 if not exist "%OUT%" mkdir "%OUT%"
-copy /y "src-tauri\target\debug\PingTracer.exe" "%OUT%\PingTracer.exe" >nul || (echo Could not replace %OUT%\PingTracer.exe; close it if it is running. & goto :fail)
+copy /y "app\target\debug\PingTracer.exe" "%OUT%\PingTracer.exe" >nul || (echo Could not replace %OUT%\PingTracer.exe; close it if it is running. & goto :fail)
 
 echo.
 echo Built %CD%\%OUT%\PingTracer.exe

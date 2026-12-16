@@ -1,6 +1,5 @@
-# Rust build output, and the schemas Tauri generates while building
-/src-tauri/target/
-/src-tauri/gen/
+# Rust build output
+/app/target/
 
 # Web interface dependencies and build output
 node_modules/

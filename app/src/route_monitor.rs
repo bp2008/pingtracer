@@ -71,7 +71,7 @@ struct Lifecycle {
 	reset: bool,
 	/// Set when pinging resumes: a cycle is sent at once.
 	run_now: bool,
-	task: Option<tauri::async_runtime::JoinHandle<()>>,
+	task: Option<crate::rt::JoinHandle<()>>,
 }
 
 pub struct RouteMonitor {
@@ -170,7 +170,7 @@ impl RouteMonitor {
 		self.session.set_paused(self.paused.load(Ordering::Relaxed));
 		self.session.set_running(true);
 		let me = Arc::clone(self);
-		life.task = Some(tauri::async_runtime::spawn(async move { me.run_loop().await }));
+		life.task = Some(crate::rt::spawn(async move { me.run_loop().await }));
 	}
 
 	async fn run_loop(self: Arc<Self>) {
@@ -274,7 +274,7 @@ impl RouteMonitor {
 			let ping_ttl = if ttl == 0 { self.direct_ttl } else { ttl };
 			self.in_flight.fetch_add(1, Ordering::Relaxed);
 			let future = self.pinger.ping(target, ping_ttl, timeout);
-			tauri::async_runtime::spawn(async move {
+			crate::rt::spawn(async move {
 				let outcome = future.await;
 				me.on_result(number, ttl, handle, outcome);
 				me.in_flight.fetch_sub(1, Ordering::Relaxed);

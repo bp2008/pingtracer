@@ -2,12 +2,11 @@
 # Builds PingTracer for Linux on the machine it runs on: Releases/linux-<arch>/PingTracer, one file with the user
 # interface inside, and the zip to publish, Releases/<version>/PingTracer-<version>-linux-<x64|arm64>-desktop.zip.
 #
-# Needs Rust (https://rustup.rs), Node.js (https://nodejs.org) and Tauri's build packages.  On Debian and Ubuntu:
-#   sudo apt install build-essential pkg-config curl file libssl-dev libxdo-dev libwebkit2gtk-4.1-dev \
-#       libayatana-appindicator3-dev librsvg2-dev
-# The finished program needs WebKitGTK 4.1 and GTK 3, which most desktop distributions already have.  It runs on
-# distributions at least as new as the one it was built on (glibc), so build releases on the oldest one to support:
-# Ubuntu 22.04 is the oldest with WebKitGTK 4.1.
+# Needs Rust (https://rustup.rs), Node.js (https://nodejs.org) and a C toolchain.  On Debian and Ubuntu:
+#   sudo apt install build-essential pkg-config libxkbcommon-dev libfontconfig1-dev
+# The finished program needs OpenGL 2 (Mesa or the GPU's driver) and X11 or Wayland, which every desktop distribution
+# has; it loads them when it opens its window, so a server without them can still run it with --service.  It runs on
+# distributions at least as new as the one it was built on (glibc), so build releases on the oldest one to support.
 set -euo pipefail
 cd "$(dirname "$0")"
 OUT="Releases/linux-$(uname -m)"
@@ -20,9 +19,9 @@ case "$(uname -m)" in
 	*) ARCH="$(uname -m)" ;;
 esac
 PLATFORM="linux-$ARCH-desktop"
-# The version is the one in src-tauri/Cargo.toml (the first line that begins with "version", in [package]).
-VERSION="$(sed -n 's/^version *= *"\(.*\)".*/\1/p' src-tauri/Cargo.toml | head -n 1)"
-[ -n "$VERSION" ] || { echo "Could not read the version from src-tauri/Cargo.toml"; exit 1; }
+# The version is the one in app/Cargo.toml (the first line that begins with "version", in [package]).
+VERSION="$(sed -n 's/^version *= *"\(.*\)".*/\1/p' app/Cargo.toml | head -n 1)"
+[ -n "$VERSION" ] || { echo "Could not read the version from app/Cargo.toml"; exit 1; }
 ZIP="Releases/$VERSION/PingTracer-$VERSION-$PLATFORM.zip"
 export PATH="$HOME/.cargo/bin:$PATH"
 command -v cargo >/dev/null || { echo "Rust is not installed. Get it from https://rustup.rs"; exit 1; }
@@ -39,13 +38,12 @@ cd ..
 
 echo
 echo "=== Building PingTracer ==="
-cd src-tauri
-# tauri/custom-protocol embeds ui/dist in the executable (without it, the program loads the UI from the Vite dev server).
-cargo build --release --features tauri/custom-protocol
+cd app
+cargo build --release
 cd ..
 
 mkdir -p "$OUT"
-cp src-tauri/target/release/PingTracer "$OUT/PingTracer"
+cp app/target/release/PingTracer "$OUT/PingTracer"
 
 # The zip keeps the file's permission to run.  Python's zipfile does as well, where zip is not installed.
 mkdir -p "Releases/$VERSION"

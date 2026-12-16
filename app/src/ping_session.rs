@@ -23,7 +23,7 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
-use tauri::async_runtime::JoinHandle;
+use crate::rt::JoinHandle;
 use tokio::sync::watch;
 
 /// How often the host names of a running session are resolved again, to follow DNS changes.
@@ -329,7 +329,7 @@ impl PingSession {
 	/// weak reference (`Weak`), which does not keep the run alive.
 	fn spawn_timer(self: &Arc<Self>, period: Duration, work: fn(&Arc<PingSession>) -> bool) -> JoinHandle<()> {
 		let weak: Weak<PingSession> = Arc::downgrade(self);
-		tauri::async_runtime::spawn(async move {
+		crate::rt::spawn(async move {
 			let mut iv = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
 			iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 			loop {
@@ -688,7 +688,7 @@ impl PingSession {
 
 	fn spawn_reverse_lookup(self: &Arc<Self>, ip: IpAddr) {
 		let weak = Arc::downgrade(self);
-		tauri::async_runtime::spawn_blocking(move || {
+		crate::rt::spawn_blocking(move || {
 			let name = dns_lookup::lookup_addr(&ip).ok().filter(|n| *n != ip.to_string()).unwrap_or_default();
 			let Some(run) = weak.upgrade() else { return };
 			run.process.lock().unwrap().names.insert(ip, Some(name));
@@ -728,7 +728,7 @@ impl PingSession {
 		};
 		let (session, monitor, writer) = removed;
 		if let Some(m) = monitor {
-			tauri::async_runtime::block_on(m.stop());
+			crate::rt::block_on(m.stop());
 		}
 		self.event_log.remove_session(session.id, "host-unused");
 		self.unwire_session_events(&session);

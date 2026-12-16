@@ -1,0 +1,248 @@
+//! PingTracer: continuous traceroute monitoring.
+//!
+//! The window is drawn with egui (see gui/).  It talks to the hub with the same messages a browser sends over the embedded
+//! web server's WebSocket (see host.rs), and browsers still get the Vue user interface in ui/, embedded in the executable.
+//!
+//! One executable, three ways to run:
+//! - A window.  Any number of PingTracer processes, with or without windows, may use the same data folder.  The one that
+//!   holds the data folder's lock (`PingTracer.lock`) monitors: it pings, saves the data and runs the web server.  The
+//!   others are its clients, through the local link (see local_link.rs), and work the same.  When the one monitoring
+//!   ends, another takes the lock within a moment and monitors in its place.
+//! - `--service`: without a window, as the Windows service (see service.rs), or in a terminal until Ctrl+C.  No window
+//!   is ever created in this mode.  It waits for the lock, then monitors until it is stopped.
+//! - One of [`service::COMMANDS`]: installs or controls the service, and exits.  The window runs these elevated.
+//!
+//! Other arguments: `--data "folder"` uses that data folder instead of the usual one; `--port N` makes the web interface
+//! listen on that port without saving it (so does the environment variable PINGTRACER_WEB_PORT, so that a second copy
+//! with its own data folder can run beside the usual one).  The window's own arguments (which configurations it shows,
+//! where, and how) are in window_args.rs.
+
+// In release builds, a Windows GUI program (no console window).  `cfg_attr` applies the attribute only when the condition
+// holds; `debug_assertions` is on in debug builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod client;
+mod clock;
+mod configs;
+mod dns;
+mod event_log;
+mod frames;
+mod gui;
+mod host;
+mod hub;
+mod legacy;
+mod local_link;
+mod logger;
+mod net_interfaces;
+mod ping;
+mod ping_session;
+mod process_net;
+mod rt;
+mod route_monitor;
+mod service;
+mod settings;
+mod startup;
+mod storage;
+mod web_server;
+mod window_args;
+mod window_frame;
+mod xml;
+
+use host::{Backend, Host, Monitor, TAKEOVER_INTERVAL, try_instance_lock};
+use settings::Settings;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use web_server::WebFiles;
+use window_args::{WindowArgsParser, WindowOptions};
+
+// ----- Arguments -----
+
+struct Args {
+	data_folder: Option<String>,
+	service: bool,
+	command: Option<String>,
+	port: Option<u16>,
+	user_sid: Option<String>,
+	/// What the window shows, where and how (see window_args.rs).
+	window: WindowOptions,
+	/// Window arguments that could not be read.
+	window_errors: Vec<String>,
+}
+
+fn parse_args() -> Args {
+	let mut args = Args { data_folder: None, service: false, command: None, port: None, user_sid: None, window: WindowOptions::default(), window_errors: Vec::new() };
+	let mut window = WindowArgsParser::default();
+	let mut it = std::env::args().skip(1);
+	while let Some(a) = it.next() {
+		let lower = a.to_ascii_lowercase();
+		let name = lower.trim_start_matches(['-', '/']);
+		if name == "data" {
+			args.data_folder = it.next();
+		} else if let Some(v) = name.strip_prefix("data=") {
+			args.data_folder = Some(a[a.len() - v.len()..].to_string());
+		} else if window.take(name, &mut it) {
+		} else if name == "service" || lower == "svc" {
+			args.service = true;
+		} else if name == "port" {
+			args.port = it.next().and_then(|p| p.trim().parse().ok());
+		} else if name == "user-sid" {
+			args.user_sid = it.next();
+		} else if let Some(c) = service::COMMANDS.iter().find(|c| c.trim_start_matches('-') == name) {
+			args.command = Some(c.to_string());
+		}
+	}
+	(args.window, args.window_errors) = window.finish();
+	if args.port.is_none() {
+		args.port = std::env::var("PINGTRACER_WEB_PORT").ok().and_then(|p| p.trim().parse().ok()).filter(|p| *p > 0);
+	}
+	args
+}
+
+pub fn show_error(message: &str) {
+	logger::info(message);
+	#[cfg(windows)]
+	{
+		use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW};
+		let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+		let title: Vec<u16> = "PingTracer".encode_utf16().chain(std::iter::once(0)).collect();
+		// SAFETY: both strings end with a zero, as the function requires.
+		unsafe {
+			MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING);
+		}
+	}
+	#[cfg(not(windows))]
+	eprintln!("{message}");
+}
+
+// ----- Without a window -----
+
+/// Runs without a window: as the Windows service when the service manager started this process, otherwise until Ctrl+C (or
+/// on Linux, SIGTERM).
+fn run_headless(files: Arc<WebFiles>, port: Option<u16>) {
+	let body: service::Body = Box::new(move |stop: std::sync::mpsc::Receiver<()>| {
+		let folder = settings::data_folder();
+		// Wait for the data folder: another PingTracer may be monitoring it (until it closes).
+		let mut said = false;
+		let lock = loop {
+			if let Some(f) = try_instance_lock(folder) {
+				break f;
+			}
+			if !said {
+				logger::info("Another PingTracer monitors this data folder; waiting to take over when it closes.");
+				said = true;
+			}
+			if !matches!(stop.recv_timeout(TAKEOVER_INTERVAL), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+				return;
+			}
+		};
+		let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+		logger::info(format!("PingTracer {} starting without a window from {exe}, data folder {}", env!("CARGO_PKG_VERSION"), folder.display()));
+		let monitor = Monitor::start(lock, files, port, true);
+		// Until asked to stop (or the sender is gone).
+		let _ = stop.recv();
+		monitor.stop();
+	});
+	let Err(body) = service::run_dispatcher(body) else { return };
+	// Not a service: stop on Ctrl+C or when the console closes (and on Linux on SIGTERM or SIGHUP).
+	let (tx, rx) = std::sync::mpsc::channel();
+	crate::rt::spawn(async move {
+		wait_for_stop_signal().await;
+		logger::info("Stopping.");
+		let _ = tx.send(());
+		// A second signal while saving ends the process at once.
+		wait_for_stop_signal().await;
+		std::process::exit(1);
+	});
+	body(rx);
+}
+
+async fn wait_for_stop_signal() {
+	#[cfg(windows)]
+	{
+		use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+		let (Ok(mut c), Ok(mut b), Ok(mut close)) = (ctrl_c(), ctrl_break(), ctrl_close()) else { return std::future::pending().await };
+		tokio::select! {
+			_ = c.recv() => {}
+			_ = b.recv() => {}
+			_ = close.recv() => {}
+		}
+	}
+	#[cfg(unix)]
+	{
+		use tokio::signal::unix::{SignalKind, signal};
+		let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt()), signal(SignalKind::hangup())) else {
+			return std::future::pending().await;
+		};
+		tokio::select! {
+			_ = term.recv() => {}
+			_ = int.recv() => {}
+			_ = hup.recv() => {}
+		}
+	}
+}
+
+fn main() {
+	let args = parse_args();
+	let folder = settings::init_data_folder(args.data_folder.as_deref());
+	let _ = std::fs::create_dir_all(folder);
+	logger::init(&folder.join("Logs"));
+
+	if let Some(command) = &args.command {
+		std::process::exit(service::run_command(command, folder, args.user_sid.as_deref()));
+	}
+
+	// The browser interface's files, compressed into the executable by build.rs.
+	let files = Arc::new(WebFiles::new(web_server::embedded_file));
+
+	if args.service {
+		run_headless(files, args.port);
+		return;
+	}
+
+	let exe = host::this_exe();
+	if !args.window_errors.is_empty() {
+		show_error(&format!("Some of PingTracer's arguments could not be used:\n\n{}", args.window_errors.join("\n")));
+	}
+	// Monitor here if no other PingTracer does; otherwise be the client of the one that does.  Between two PingTracers
+	// (one releasing the data folder, the next not yet answering), wait a moment.
+	let deadline = Instant::now() + Duration::from_secs(5);
+	let backend = loop {
+		if let Some(instance_lock) = try_instance_lock(folder) {
+			logger::info(format!("PingTracer {} starting from {exe}", env!("CARGO_PKG_VERSION")));
+			break Backend::Local(Monitor::start(instance_lock, Arc::clone(&files), args.port, false));
+		}
+		if local_link::is_served(folder) {
+			logger::info(format!("PingTracer {} starting from {exe}; another PingTracer monitors this data folder", env!("CARGO_PKG_VERSION")));
+			break Backend::Remote;
+		}
+		if Instant::now() >= deadline {
+			show_error(&format!(
+				"Another program is using PingTracer's data folder and does not answer (it may be an older version of PingTracer):\n\n{}",
+				folder.display()
+			));
+			std::process::exit(1);
+		}
+		std::thread::sleep(Duration::from_millis(200));
+	};
+
+	// A window started from this executable's folder without --data would use this data folder only if it is the default
+	// there; otherwise shortcuts must say which.
+	let data_args = match std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+		Some(dir) if service::same_path(&settings::default_data_folder(&dir).to_string_lossy(), &folder.to_string_lossy()) => Vec::new(),
+		_ => vec!["--data".to_string(), service::native_folder_path(folder)],
+	};
+	// Read only: a client does not write the settings file (the PingTracer that monitors does).
+	let saved = Settings::load();
+	let options: WindowOptions = args.window.clone();
+	// A window whose arguments say what to show, or how, shows that instead of what the last one showed.
+	let restore = if options.hosts.is_empty() && options.location.is_none() && !options.graphs_only { saved.app_window_state.clone() } else { None };
+	let host = Host::new(files, args.port, backend, options, data_args, restore);
+	host.supervise();
+
+	let outcome = gui::run(Arc::clone(&host), saved.app_window);
+	// A client placed by its arguments does not save its position (that is for the window opened without them).  The
+	// PingTracer that monitors always does.
+	let save_position = host.options.location.is_none();
+	host.exit(outcome.params, outcome.maximized, save_position);
+}

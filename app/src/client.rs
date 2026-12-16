@@ -2,7 +2,7 @@
 //! producers (ping callbacks, which run while holding a session's lock) never wait for the user interface.  Consecutive live
 //! ping results are coalesced into a single binary frame.
 //!
-//! The transport is a [`ClientSink`]: a Tauri IPC channel, a WebSocket (web_server.rs) or the local link to the background
+//! The transport is a [`ClientSink`]: the window's in-process connection (gui/conn.rs), a WebSocket (web_server.rs) or the local link to the background
 //! service (local_link.rs).
 
 use crate::frames::{FrameWriter, LIVE_BATCH, LiveItem};
@@ -30,9 +30,9 @@ enum OutItem {
 
 pub struct ClientConnection {
 	pub id: String,
-	/// What the client runs in (the webview's label), so that a reloaded page replaces its previous connection.
+	/// What the client runs in (a window, or a browser page), so that one that reconnects replaces its previous connection.
 	pub owner: String,
-	/// A client on this computer that PingTracer trusts: the application's own window (over Tauri IPC, or over the local
+	/// A client on this computer that PingTracer trusts: the application's own window (in process, or over the local
 	/// link to the service).  Only these may change where the web interface listens; a browser may not.
 	pub local: bool,
 	queue: Mutex<VecDeque<OutItem>>,

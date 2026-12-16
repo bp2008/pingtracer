@@ -1,0 +1,369 @@
+//! One pane: a configuration's graph (or a saved session's) with its own toolbar (a port of PingPane.vue and ToolBar.vue).
+
+use super::graph::{Env, GraphView};
+use super::layout::{Dir, Pane};
+use super::model::{Config, Model};
+use super::{format, theme};
+use eframe::egui::{self, Align, Color32, Layout, Rect, RichText, Sense, Vec2, vec2};
+
+/// What a pane asks the window to do.
+pub enum Action {
+	Select(Option<String>),
+	CloseHistory,
+	OpenHistory,
+	Split(Dir),
+	Close,
+	Edit,
+	New,
+	Activate,
+}
+
+/// What a pane keeps between frames.
+#[derive(Default)]
+pub struct PaneState {
+	pub graph: Option<GraphView>,
+	/// The configuration being edited, shown in the graph while the editor is open.
+	pub preview: Option<Config>,
+	/// The first sessions to appear choose a zoom that suits their interval (unless one was chosen before).
+	zoom_defaulted: bool,
+	fit_pending: bool,
+	was_running: bool,
+	/// The session whose rows the pointer is on in the graph.
+	pub hovered_session: Option<u32>,
+}
+
+pub struct PaneCtx<'a> {
+	pub model: &'a mut Model,
+	pub env: Env<'a>,
+	pub graphs_only: bool,
+	/// More than one pane is on screen.
+	pub multiple: bool,
+	pub active: bool,
+	/// The one-graph page (opened from the overview), not part of the layout of panes: it cannot be split or closed.
+	pub standalone: bool,
+}
+
+pub const TOOLBAR_H: f32 = 28.0;
+
+pub fn channel_of(p: &Pane) -> String {
+	if let Some(f) = &p.file {
+		format!("file:{f}")
+	} else if let Some(g) = &p.guid {
+		format!("cfg:{g}")
+	} else {
+		String::new()
+	}
+}
+
+pub fn show(ui: &mut egui::Ui, rect: Rect, pane: &Pane, st: &mut PaneState, cx: &mut PaneCtx) -> Vec<Action> {
+	let mut actions = Vec::new();
+	let channel = channel_of(pane);
+	if st.graph.as_ref().map(|g| g.r.channel.as_str()) != Some(channel.as_str()) {
+		st.graph = if channel.is_empty() { None } else { Some(GraphView::new(channel.clone(), super::layout::new_id())) };
+		st.zoom_defaulted = false;
+		// A saved session opens fitted to the screen.
+		st.fit_pending = pane.file.is_some();
+		if let Some(g) = &mut st.graph {
+			g.history = pane.file.is_some();
+		}
+	}
+	let guid = pane.guid.clone().unwrap_or_default();
+	let status = cx.model.status_of(&guid);
+	let viewing_history = pane.file.is_some();
+	let config = cx.model.config(&guid).cloned();
+	let painter = ui.painter_at(rect);
+	painter.rect_filled(rect, 0.0, Color32::BLACK);
+	let mut body = rect;
+	if !cx.graphs_only {
+		let bar = Rect::from_min_size(rect.min, vec2(rect.width(), TOOLBAR_H));
+		body.min.y = bar.max.y;
+		toolbar(ui, bar, pane, st, cx, &config, &status, viewing_history, &mut actions);
+	}
+	if viewing_history {
+		let banner = Rect::from_min_size(body.min, vec2(body.width(), 24.0));
+		body.min.y = banner.max.y;
+		let mut child = ui.new_child(egui::UiBuilder::new().max_rect(banner).layout(Layout::left_to_right(Align::Center)));
+		child.painter().rect_filled(banner, 0.0, Color32::from_rgb(0x2a, 0x24, 0x10));
+		child.add_space(8.0);
+		let sessions = cx.env.data.sessions_of(&channel);
+		let title = sessions.first().map_or(pane.file.clone().unwrap_or_default(), |s| format!("{} — {}", s.meta.display_name, format::date_time(s.meta.start_ms)));
+		child.label(RichText::new("Viewing saved session").color(Color32::from_gray(200)));
+		child.label(RichText::new(title).strong().color(Color32::WHITE));
+		if child.button("Close").clicked() {
+			actions.push(Action::CloseHistory);
+		}
+	}
+	let graph_cfg = st.preview.clone().or(config.clone()).unwrap_or_default();
+	let sessions: Vec<(f64, bool)> = cx.env.data.sessions_of(&channel).iter().map(|s| (s.meta.interval_ms, s.meta.running)).collect();
+	if let Some(g) = &mut st.graph {
+		if !sessions.is_empty() {
+			if st.fit_pending {
+				st.fit_pending = false;
+				g.fit_all(&mut cx.env);
+			} else if !viewing_history && !st.zoom_defaulted {
+				st.zoom_defaulted = true;
+				if cx.env.prefs.ms_per_col().is_none() {
+					g.r.ms = super::graph::default_zoom_for_interval(sessions[0].0 as i64, ui.ctx().pixels_per_point());
+				}
+			}
+		}
+		if status.is_running && !st.was_running && !viewing_history {
+			g.go_live(&mut cx.env);
+		}
+		let keys = cx.active;
+		let out = g.show(ui, body, &mut cx.env, &graph_cfg, keys);
+		st.hovered_session = out.hovered_session;
+		if out.interacted {
+			actions.push(Action::Activate);
+		}
+	}
+	st.was_running = status.is_running;
+	if let Some(p) = placeholder(cx, &channel, pane, &config, viewing_history) {
+		let r = Rect::from_center_size(body.center(), vec2(body.width().min(420.0), 140.0));
+		let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(Layout::top_down(Align::Center)));
+		egui::Frame::new().fill(Color32::from_rgba_unmultiplied(20, 20, 28, 235)).corner_radius(6.0).inner_margin(16.0).show(&mut child, |ui| {
+			ui.set_width(r.width() - 32.0);
+			ui.label(RichText::new(p.title).size(16.0).color(Color32::WHITE));
+			if let Some(t) = p.text {
+				ui.label(RichText::new(t).color(Color32::from_gray(170)));
+			}
+			if let Some((label, a)) = p.action {
+				ui.add_space(6.0);
+				if ui.add(egui::Button::new(RichText::new(label).size(14.0))).clicked() {
+					match a {
+						PlaceholderAction::New => actions.push(Action::New),
+						PlaceholderAction::Start => cx.model.start(cx.env.conn, &guid),
+						PlaceholderAction::CloseHistory => actions.push(Action::CloseHistory),
+					}
+				}
+			}
+		});
+	}
+	// The pane that keys go to is outlined.
+	if cx.active && cx.multiple && !cx.graphs_only {
+		ui.painter().rect_stroke(rect.shrink(0.5), 0.0, egui::Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
+	}
+	if ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(rect) {
+		actions.push(Action::Activate);
+	}
+	actions
+}
+
+enum PlaceholderAction {
+	New,
+	Start,
+	CloseHistory,
+}
+
+struct Placeholder {
+	title: String,
+	text: Option<String>,
+	action: Option<(String, PlaceholderAction)>,
+}
+
+fn placeholder(cx: &PaneCtx, channel: &str, pane: &Pane, config: &Option<Config>, history: bool) -> Option<Placeholder> {
+	let p = |title: &str, text: Option<&str>| Placeholder { title: title.into(), text: text.map(Into::into), action: None };
+	if !cx.model.connected {
+		return Some(p("Connecting to PingTracer…", Some("Trying again…")));
+	}
+	if !channel.is_empty() && !cx.env.data.sessions_of(channel).is_empty() {
+		return None;
+	}
+	if let Some(e) = cx.model.channel_errors.get(channel) {
+		let mut x = p("Unable to show this", Some(e));
+		if history {
+			x.action = Some(("Close".into(), PlaceholderAction::CloseHistory));
+		}
+		return Some(x);
+	}
+	if history {
+		return Some(p("Opening saved session…", None));
+	}
+	if cx.model.configurations.is_empty() {
+		let mut x = p("Welcome to PingTracer", Some("Create a configuration to choose which host to monitor."));
+		x.action = Some(("New configuration".into(), PlaceholderAction::New));
+		return Some(x);
+	}
+	let Some(guid) = &pane.guid else { return Some(p("Choose a configuration", Some("Select a configuration from the list above."))) };
+	let status = cx.model.status_of(guid);
+	if status.is_running {
+		if let Some(c) = config.as_ref().filter(|c| c.is_process()) {
+			let name = &c.process_name;
+			let running = cx.model.process_flows.get(guid).and_then(|f| f.get("running")).and_then(|v| v.as_bool());
+			if running == Some(false) {
+				return Some(Placeholder { title: format!("Waiting for {name} to start"), text: Some("Its connections are monitored as soon as it runs.".into()), action: None });
+			}
+			return Some(Placeholder { title: format!("Waiting for {name} to communicate"), text: Some("Each remote host it uses is monitored as soon as it is found.".into()), action: None });
+		}
+	}
+	if status.is_running || status.starting {
+		return Some(p("Starting…", None));
+	}
+	if status.loading {
+		return Some(p("Loading saved data…", None));
+	}
+	Some(Placeholder {
+		title: config.as_ref().map_or("Ready".into(), |c| c.name()),
+		text: Some("Press Start to begin monitoring.".into()),
+		action: Some(("▶ Start".into(), PlaceholderAction::Start)),
+	})
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toolbar(ui: &mut egui::Ui, bar: Rect, pane: &Pane, st: &mut PaneState, cx: &mut PaneCtx, config: &Option<Config>, status: &super::model::Status, history: bool, actions: &mut Vec<Action>) {
+	ui.painter().rect_filled(bar, 0.0, theme::BAR_BG);
+	ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, egui::Stroke::new(1.0, theme::BORDER));
+	let w = bar.width();
+	// What fits: items give way as the pane narrows (the most useful stay).
+	let show_edit = w >= 430.0;
+	let show_status = w >= 560.0;
+	let show_counts = w >= 700.0;
+	let show_zoom = w >= 360.0;
+	let show_layout = w >= 300.0;
+	let compact_run = w < 480.0;
+	let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(4.0, 2.0))).layout(Layout::left_to_right(Align::Center)));
+	let ui = &mut child;
+	ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+	ui.spacing_mut().button_padding = vec2(6.0, 1.0);
+	let connected = cx.model.connected;
+	let guid = pane.guid.clone().unwrap_or_default();
+	// The configuration.
+	let selected = config.as_ref().map(|c| format!("{}{}", if status.is_running { "● " } else { "" }, c.name())).unwrap_or_else(|| "Select a configuration…".into());
+	let combo_w = (w * 0.35).clamp(90.0, 260.0);
+	ui.add_enabled_ui(connected, |ui| {
+		egui::ComboBox::from_id_salt(("cfg", pane.id)).selected_text(RichText::new(selected).color(Color32::WHITE)).width(combo_w).truncate().show_ui(ui, |ui| {
+			for c in &cx.model.configurations {
+				let running = cx.model.status_of(&c.guid).is_running;
+				let text = format!("{}{}", if running { "● " } else { "   " }, c.name());
+				if ui.selectable_label(pane.guid.as_deref() == Some(c.guid.as_str()), text).clicked() {
+					actions.push(Action::Select(Some(c.guid.clone())));
+				}
+			}
+		})
+	})
+	.response
+	.on_hover_text("Configuration shown in this pane");
+	if show_edit {
+		if ui.add_enabled(config.is_some(), egui::Button::new("✎")).on_hover_text("Edit configuration").clicked() {
+			actions.push(Action::Edit);
+		}
+		if ui.button("＋").on_hover_text("New configuration").clicked() {
+			actions.push(Action::New);
+		}
+	}
+	if !status.is_running {
+		let enabled = config.is_some() && connected && !history && !status.starting;
+		let text = if compact_run { "▶".to_string() } else { "▶ Start".to_string() };
+		let b = egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(theme::START);
+		if ui.add_enabled(enabled, b).on_hover_text(if history { "Close the saved session first" } else { "Start monitoring" }).clicked() {
+			cx.model.start(cx.env.conn, &guid);
+		}
+	} else {
+		let text = if compact_run { "■".to_string() } else { "■ Stop".to_string() };
+		let b = egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(theme::STOP);
+		if ui.add(b).on_hover_text("Stop monitoring").clicked() {
+			cx.model.stop(cx.env.conn, &guid);
+		}
+	}
+	if show_status && !guid.is_empty() {
+		let paused = status.is_running && status.status == "Paused";
+		let color = if paused {
+			Color32::from_rgb(0xe0, 0xb0, 0x40)
+		} else if status.is_running {
+			Color32::from_rgb(0x7c, 0xd0, 0x7c)
+		} else {
+			Color32::from_gray(150)
+		};
+		let r = ui.label(RichText::new(&status.status).color(color));
+		if paused {
+			r.on_hover_text("Running, but sending no pings: the ping rate is 0. Edit the configuration to raise it.");
+		}
+	}
+	if show_counts && status.sent > 0 {
+		ui.label(RichText::new(format!("{} sent ·", group(status.sent))).color(Color32::from_gray(170)))
+			.on_hover_text(format!("{} pings sent, {} lost", status.sent, status.lost));
+		ui.label(RichText::new(format!("{} lost", group(status.lost))).color(if status.lost > 0 { Color32::from_rgb(0xff, 0x80, 0x80) } else { Color32::from_gray(170) }));
+	}
+	let view = st.graph.as_ref().map(|g| g.view.clone()).unwrap_or_default();
+	if show_zoom && st.graph.is_some() {
+		ui.add_space(6.0);
+		let ms = view.ms_per_col;
+		let can_out = ms < super::graph::render::ZOOM_LEVELS[super::graph::render::ZOOM_LEVELS.len() - 1];
+		let can_in = ms > super::graph::render::ZOOM_LEVELS[0];
+		if ui.add_enabled(can_out, egui::Button::new("−")).on_hover_text("Zoom out (−, mouse wheel)").clicked() {
+			if let Some(g) = &mut st.graph {
+				g.zoom_out(&mut cx.env);
+			}
+		}
+		let ppp = ui.ctx().pixels_per_point();
+		ui.add(egui::Label::new(RichText::new(format::span(view.span_ms)).color(Color32::from_gray(210))).sense(Sense::hover()))
+			.on_hover_text(format!("Visible span. Each pixel is {}.", format::span(ms as f64 * ppp as f64)));
+		if ui.add_enabled(can_in, egui::Button::new("+")).on_hover_text("Zoom in (+, mouse wheel)").clicked() {
+			if let Some(g) = &mut st.graph {
+				g.zoom_in(&mut cx.env);
+			}
+		}
+		if ui.button("Fit").on_hover_text("Show everything (F)").clicked() {
+			if let Some(g) = &mut st.graph {
+				g.fit_all(&mut cx.env);
+			}
+		}
+		match view.live {
+			Some(live) if !history => {
+				let blink = !live && (super::conn::local_now_ms() as u64 / 1000) % 2 == 0;
+				let fill = if live {
+					theme::ACCENT_DARK
+				} else if blink {
+					Color32::from_rgb(0xd0, 0x7a, 0x10)
+				} else {
+					theme::BUTTON
+				};
+				let text = if live { "● Live" } else { "● Go live" };
+				if ui.add(egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(fill)).on_hover_text(if live { "Showing the latest data" } else { "Jump to the latest data (End)" }).clicked() {
+					if let Some(g) = &mut st.graph {
+						g.go_live(&mut cx.env);
+					}
+				}
+			}
+			_ => {
+				if ui.button("End ⇥").on_hover_text("Jump to the end of the data (End)").clicked() {
+					if let Some(g) = &mut st.graph {
+						g.go_live(&mut cx.env);
+					}
+				}
+			}
+		}
+	}
+	if show_layout {
+		ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+			if cx.multiple && !cx.standalone && ui.button("✕").on_hover_text("Close this pane").clicked() {
+				actions.push(Action::Close);
+			}
+			if !cx.standalone {
+				if ui.button("⊟").on_hover_text("Split: add a pane below").clicked() {
+					actions.push(Action::Split(Dir::Column));
+				}
+				if ui.button("◫").on_hover_text("Split: add a pane to the right").clicked() {
+					actions.push(Action::Split(Dir::Row));
+				}
+			}
+			if ui.button("History").on_hover_text("Open a saved session in this pane").clicked() {
+				actions.push(Action::OpenHistory);
+			}
+		});
+	}
+	let _ = Vec2::ZERO;
+}
+
+/// 12345 -> "12,345".
+pub fn group(n: u64) -> String {
+	let s = n.to_string();
+	let mut out = String::new();
+	for (i, ch) in s.chars().enumerate() {
+		if i > 0 && (s.len() - i) % 3 == 0 {
+			out.push(',');
+		}
+		out.push(ch);
+	}
+	out
+}

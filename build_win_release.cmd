@@ -3,7 +3,8 @@ rem Builds PingTracer for Windows x64: Releases\windows-x64\PingTracer.exe, one 
 rem and the zip to publish, Releases\<version>\PingTracer-<version>-windows-x64.zip.
 rem
 rem Needs Rust (https://rustup.rs, with the Visual Studio C++ build tools it asks for) and Node.js (https://nodejs.org).
-rem The finished program needs only the WebView2 runtime, which Windows 10 and 11 already have.
+rem The finished program needs only OpenGL 2 or newer, which every Windows 10 and 11 graphics driver has.
+rem (ui\dist, the web interface for browsers, is built first and embedded in the program.)
 
 setlocal
 cd /d "%~dp0"
@@ -13,10 +14,10 @@ rem The platform's part of the zip's name.  Each platform's build script names i
 rem so that one release's folder holds every platform's zip, ready to upload.
 set PLATFORM=windows-x64
 
-rem The version is the one in src-tauri\Cargo.toml (the first line that begins with "version", in [package]).
+rem The version is the one in app\Cargo.toml (the first line that begins with "version", in [package]).
 set VERSION=
-for /f tokens^=2^ delims^=^" %%v in ('findstr /b /c:"version" src-tauri\Cargo.toml') do if not defined VERSION set "VERSION=%%v"
-if not defined VERSION (echo Could not read the version from src-tauri\Cargo.toml. & goto :fail)
+for /f tokens^=2^ delims^=^" %%v in ('findstr /b /c:"version" app\Cargo.toml') do if not defined VERSION set "VERSION=%%v"
+if not defined VERSION (echo Could not read the version from app\Cargo.toml. & goto :fail)
 set ZIP=Releases\%VERSION%\PingTracer-%VERSION%-%PLATFORM%.zip
 
 rem Started by double-clicking (or from PowerShell), this script has its own window, which would close as soon as it
@@ -42,13 +43,12 @@ popd
 echo.
 echo === Building PingTracer.exe for %TARGET% ===
 rustup target list --installed | find "%TARGET%" >nul || rustup target add %TARGET% || goto :fail
-pushd src-tauri
-rem tauri/custom-protocol embeds ui\dist in the executable (without it, the program loads the UI from the Vite dev server).
-cargo build --release --target %TARGET% --features tauri/custom-protocol || (popd & goto :fail)
+pushd app
+cargo build --release --target %TARGET% || (popd & goto :fail)
 popd
 
 if not exist "%OUT%" mkdir "%OUT%"
-copy /y "src-tauri\target\%TARGET%\release\PingTracer.exe" "%OUT%\PingTracer.exe" >nul || (echo Could not replace %OUT%\PingTracer.exe; close it if it is running. & goto :fail)
+copy /y "app\target\%TARGET%\release\PingTracer.exe" "%OUT%\PingTracer.exe" >nul || (echo Could not replace %OUT%\PingTracer.exe; close it if it is running. & goto :fail)
 
 rem Windows' own tar (in Windows 10 and 11) writes zip files.  The full path, so that another tar on the PATH (such as
 rem Git's) is not used instead.

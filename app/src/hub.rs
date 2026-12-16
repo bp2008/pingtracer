@@ -36,7 +36,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
-use tauri::async_runtime::JoinHandle;
+use crate::rt::JoinHandle;
 use tokio::sync::watch;
 
 const MAX_LOG_LINES: usize = 1000;
@@ -271,7 +271,7 @@ impl Hub {
 	/// Starts the status timer and the configurations that were running when PingTracer last closed.
 	pub fn start(self: &Arc<Self>) {
 		let weak: Weak<Hub> = Arc::downgrade(self);
-		*lock(&self.status_timer) = Some(tauri::async_runtime::spawn(async move {
+		*lock(&self.status_timer) = Some(crate::rt::spawn(async move {
 			let mut iv = tokio::time::interval(Duration::from_secs(1));
 			loop {
 				iv.tick().await;
@@ -384,7 +384,7 @@ impl Hub {
 		let hub = Arc::clone(self);
 		let rt2 = Arc::clone(rt);
 		// Loading reads files, so it runs on a thread meant for blocking work.
-		tauri::async_runtime::spawn_blocking(move || {
+		crate::rt::spawn_blocking(move || {
 			let rt = rt2;
 			let started = std::time::Instant::now();
 			let empty = || ConfigDataSet::new(&root, &guid).expect("configuration ids are validated");
@@ -451,7 +451,7 @@ impl Hub {
 		}
 		let hub = Arc::downgrade(self);
 		let rtw = Arc::downgrade(rt);
-		r.unload_timer = Some(tauri::async_runtime::spawn(async move {
+		r.unload_timer = Some(crate::rt::spawn(async move {
 			tokio::time::sleep(UNLOAD_DELAY).await;
 			let (Some(hub), Some(rt)) = (hub.upgrade(), rtw.upgrade()) else { return };
 			let mut r = lock(&rt.inner);
@@ -513,7 +513,7 @@ impl Hub {
 
 	// ----- Connection lifecycle -----
 
-	/// Connects a client.  `owner` identifies what it runs in (a webview): a new connection from the same owner (the page
+	/// Connects a client.  `owner` identifies what it runs in (a window or a page): a new connection from the same owner (the page
 	/// was reloaded) replaces the previous one.  Returns the client's id.
 	pub fn connect(self: &Arc<Self>, owner: &str, sink: Box<dyn ClientSink>, local: bool) -> String {
 		let previous: Vec<_> = {
@@ -533,7 +533,7 @@ impl Hub {
 		self.send_initial_state(&client);
 		let hub = Arc::clone(self);
 		let c = Arc::clone(&client);
-		tauri::async_runtime::spawn(async move {
+		crate::rt::spawn(async move {
 			while let Some(message) = rx.recv().await {
 				let hub = Arc::clone(&hub);
 				let c = Arc::clone(&c);
@@ -691,7 +691,7 @@ impl Hub {
 				let hub = Arc::clone(self);
 				let key = key.to_string();
 				let file_name = file_name.to_string();
-				tauri::async_runtime::spawn_blocking(move || hub.load_file_channel(&key, generation, &path, &file_name));
+				crate::rt::spawn_blocking(move || hub.load_file_channel(&key, generation, &path, &file_name));
 			}
 		}
 	}
@@ -883,7 +883,7 @@ impl Hub {
 		}
 		self.broadcast_status(&rt);
 		let hub = Arc::clone(self);
-		tauri::async_runtime::spawn(async move {
+		crate::rt::spawn(async move {
 			hub.start_async(&rt, cfg).await;
 			lock(&rt.inner).starting = false;
 			hub.broadcast_status(&rt);
@@ -974,7 +974,7 @@ impl Hub {
 		let Some(rt) = self.find_runtime(guid) else { return };
 		let run = lock(&rt.inner).run.clone();
 		if let Some(run) = run.filter(|r| r.is_running()) {
-			tauri::async_runtime::spawn(async move { run.stop().await });
+			crate::rt::spawn(async move { run.stop().await });
 		}
 	}
 
@@ -989,8 +989,8 @@ impl Hub {
 		if runs.is_empty() {
 			return;
 		}
-		let tasks: Vec<_> = runs.into_iter().map(|r| tauri::async_runtime::spawn(async move { r.stop().await })).collect();
-		tauri::async_runtime::block_on(async move {
+		let tasks: Vec<_> = runs.into_iter().map(|r| crate::rt::spawn(async move { r.stop().await })).collect();
+		crate::rt::block_on(async move {
 			let _ = tokio::time::timeout(Duration::from_secs(10), async move {
 				for t in tasks {
 					let _ = t.await;
@@ -1187,7 +1187,7 @@ impl Hub {
 		if new_log_limit != old_log_limit {
 			logger::set_size_limit_mb(new_log_limit);
 			// Culls now if the limit is exceeded.
-			tauri::async_runtime::spawn_blocking(logger::cull);
+			crate::rt::spawn_blocking(logger::cull);
 		}
 		// Runs in progress take the new ping timeout, maximum hops and saving setting now.  In the background: starting or
 		// stopping saving writes files.
@@ -1195,7 +1195,7 @@ impl Hub {
 		for rt in &runtimes {
 			let run = lock(&rt.inner).run.clone();
 			if let Some(run) = run.filter(|r| r.is_running()) {
-				tauri::async_runtime::spawn_blocking(move || run.apply_settings());
+				crate::rt::spawn_blocking(move || run.apply_settings());
 			}
 		}
 		// Saved data that is loaded but not running was loaded with the old settings: reload it for the configurations whose

@@ -2,6 +2,7 @@
 name = "pingtracer"
 version = "3.0.0-a1"
 description = "PingTracer: continuous traceroute monitoring"
+build = "build.rs"
 authors = ["Brian Pearce"]
 edition = "2024"
 rust-version = "1.92"
@@ -12,16 +13,23 @@ name = "PingTracer"
 path = "src/main.rs"
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+# Compresses the web interface's files (ui/dist) into the executable, as Tauri did.
+brotli = { version = "9", default-features = false, features = ["std"] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+# The window: egui, an immediate-mode user interface library, drawn with OpenGL (glow) through eframe, its application
+# framework (winit windows, glutin contexts).  Chosen over GPUI, Slint and egui's wgpu renderer by measurement (see
+# docs/native-ui.md): small, light on memory, runs anywhere OpenGL 2 does (including Linux machines without a GPU), and
+# compiles to WebAssembly for browsers.  system_fonts: symbols that egui's own fonts lack come from the system's fonts.
+eframe = { version = "0.38", default-features = false, features = ["glow", "accesskit", "clipboard", "default_fonts", "system_fonts", "wayland", "x11"] }
+# The window's native handle, to place it exactly (window_frame.rs).  Already compiled in for eframe.
+raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Tauri runs on tokio already.  net: the web server, the service's local pipe or socket, and (on Linux) waiting for
+# The background work: pinging, saving, the web server.  rt-multi-thread: a small pool of worker threads (see rt.rs).  net: the web server, the service's local pipe or socket, and (on Linux) waiting for
 # ping sockets.  signal: stopping gracefully on Ctrl+C, and on SIGTERM and SIGINT on Linux.
-tokio = { version = "1", features = ["sync", "time", "rt", "macros", "net", "io-util", "signal"] }
-# Brotli for the .ptrc data files (the same format the .NET build writes).  Tauri already contains the decompressor.
+tokio = { version = "1", features = ["sync", "time", "rt", "rt-multi-thread", "macros", "net", "io-util", "signal"] }
+# Brotli for the .ptrc data files (the same format the .NET build writes) and the embedded web interface.
 brotli = { version = "9", default-features = false, features = ["std"] }
 # Reads and writes settings.cfg and hosts.cfg, which the .NET build writes with XmlSerializer.
 quick-xml = "0.42"
@@ -32,7 +40,7 @@ dns-lookup = "4"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 # Parses HTTP request heads.  Already compiled in for the WebSocket handshake.
 httparse = "1"
-# Splitting a WebSocket into a reader and a writer.  Already compiled in for Tauri.
+# Splitting a WebSocket into a reader and a writer.  Already compiled in for tokio-tungstenite.
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # Listening sockets with the options the standard library does not set: IPv6-only (so that [::] and 0.0.0.0 can both
 # be bound) and no address reuse on Windows.  Already compiled in for tokio.
@@ -40,7 +48,7 @@ socket2 = "0.6"
 
 [target.'cfg(unix)'.dependencies]
 # ICMP sockets (socket options and error queues that the standard library does not cover) and local time.  Already
-# compiled in for Tauri and tokio.
+# compiled in for tokio.
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
@@ -50,6 +58,7 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = [
 	"Win32_Foundation",
 	"Win32_Graphics_Dwm",
+	"Win32_Graphics_Gdi",
 	"Win32_System_Diagnostics_Etw",
 	"Win32_System_Diagnostics_ToolHelp",
 	"Win32_System_Services",
@@ -67,8 +76,7 @@ windows-sys = { version = "0.61", features = [
 	"Win32_System_Time",
 	"Win32_UI_WindowsAndMessaging",
 ] }
-# COM interfaces, for the shortcuts in the Startup folder (IShellLinkW).  Already compiled in for Tauri (tao), which
-# enables every feature listed here except Win32_Storage_FileSystem (needed for IShellLinkW::GetPath).
+# COM interfaces, for the shortcuts in the Startup folder (IShellLinkW).
 windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_Storage_FileSystem"] }
 
 [profile.release]

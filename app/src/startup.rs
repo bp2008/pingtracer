@@ -210,7 +210,7 @@ mod platform {
 	/// Opens the shortcut, as signing in will.
 	pub fn launch(file: &str) -> Result<(), String> {
 		let path = existing(&super::folder()?, file, EXT)?;
-		crate::shell_open(&path.to_string_lossy())
+		crate::host::shell_open(&path.to_string_lossy())
 	}
 }
 

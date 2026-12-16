@@ -1,0 +1,888 @@
+//! PingTracer's window, drawn with egui (immediate mode: every frame, the code below describes the whole window again
+//! from the current state; egui works out what changed).  Frames are drawn only when something happens: input, a
+//! message from the hub, an animation, or a timer the code asked for, so an idle window uses almost no CPU.
+//!
+//! - conn.rs: the connection to the hub (in this process, or another PingTracer's), and the clock offset.
+//! - model.rs: configurations, statuses, settings, the log: what the hub's JSON messages say.
+//! - data.rs: the ping data cache (the browser interface's DataStore.js).
+//! - graph/: a configuration's graph.  pane.rs: a graph with its toolbar.  layout.rs: the tree of panes.
+//! - overview.rs: every configuration at a glance.  dialogs.rs: the configuration editor, settings, log, history, help.
+
+pub mod conn;
+pub mod data;
+pub mod desktop;
+pub mod dialogs;
+pub mod format;
+pub mod graph;
+pub mod layout;
+pub mod model;
+pub mod overview;
+pub mod pane;
+pub mod prefs;
+pub mod theme;
+pub mod waterfall;
+
+use crate::host::{Host, PageState, lock};
+use crate::settings::{WindowParams, WindowState};
+use conn::{Connection, Event};
+use data::DataStore;
+use eframe::egui::{self, Align, Color32, Layout, Pos2, Rect, RichText, Sense, pos2, vec2};
+use layout::{Dir, Node, Pane};
+use model::Model;
+use pane::PaneState;
+use prefs::Prefs;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How the window was when it closed, for the next one.
+#[derive(Default, Clone, Copy)]
+pub struct Outcome {
+	/// Position and inner size in logical pixels, while it was last in its normal state.
+	pub params: Option<WindowParams>,
+	pub maximized: bool,
+}
+
+/// Opens the window and returns when it has closed.
+pub fn run(host: Arc<Host>, saved: Option<WindowParams>) -> Outcome {
+	let outcome = Arc::new(Mutex::new(Outcome { params: saved, maximized: false }));
+	let title = {
+		let name = format!("PingTracer {}", env!("CARGO_PKG_VERSION"));
+		match host.options.hosts.len() {
+			0 => name,
+			_ => format!("{name} - {}", host.options.hosts.iter().map(|h| h.name.as_str()).collect::<Vec<_>>().join(", ")),
+		}
+	};
+	let graphs_only = host.options.graphs_only || host.restore.as_ref().is_some_and(|r| r.graphs_only);
+	let mut viewport = egui::ViewportBuilder::default()
+		.with_title(&title)
+		.with_app_id("pingtracer")
+		.with_min_inner_size([160.0, 60.0])
+		.with_inner_size([1280.0, 800.0])
+		.with_decorations(!graphs_only)
+		.with_icon(icon());
+	let mut placed = false;
+	if host.options.location.is_none() {
+		let monitors = crate::window_frame::monitors();
+		let on_screen = |p: &WindowParams| crate::window_frame::is_on_a_monitor(&monitors, crate::window_args::Rect { x: p.x, y: p.y, w: p.w, h: 0 });
+		if let Some(p) = saved.filter(on_screen) {
+			viewport = viewport.with_position([p.x as f32, p.y as f32]).with_inner_size([p.w.max(480) as f32, p.h.max(320) as f32]);
+			placed = true;
+		}
+		if host.restore.as_ref().is_some_and(|r| r.maximized) {
+			viewport = viewport.with_maximized(true);
+		}
+	}
+	let options = eframe::NativeOptions {
+		viewport,
+		renderer: eframe::Renderer::Glow,
+		centered: !placed,
+		// No multisampling or depth buffer: everything is 2D and drawn pixel-exact.
+		multisampling: 0,
+		depth_buffer: 0,
+		..Default::default()
+	};
+	let out = Arc::clone(&outcome);
+	let result = eframe::run_native(
+		&title,
+		options,
+		Box::new(move |cc| {
+			#[cfg(unix)]
+			{
+				let ctx = cc.egui_ctx.clone();
+				crate::rt::spawn(async move {
+					crate::wait_for_stop_signal().await;
+					crate::logger::info("Received a stop signal: stopping.");
+					ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+					crate::wait_for_stop_signal().await;
+					crate::logger::info("Received a stop signal again: exiting without waiting.");
+					std::process::exit(1);
+				});
+			}
+			Ok(Box::new(App::new(cc, host, out, graphs_only)))
+		}),
+	);
+	if let Err(e) = result {
+		crate::show_error(&format!("PingTracer could not open its window: {e}"));
+	}
+	*lock(&outcome)
+}
+
+/// The window's icon: icons/icon.png as raw RGBA pixels (icons/icon-64.rgba), so that no image decoder is needed.
+fn icon() -> egui::IconData {
+	egui::IconData { rgba: include_bytes!("../../icons/icon-64.rgba").to_vec(), width: 64, height: 64 }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum View {
+	Overview,
+	Panes,
+	/// One configuration's graph, opened from the overview.
+	Config(String),
+}
+
+/// A window option (`-h`) being applied: each host's configuration, found or being created.
+enum Wanted {
+	Guid(Option<String>),
+	/// A request id of a configuration being created (see Model::save_config).
+	Saving(String),
+}
+
+type Border = (u64, usize, Rect, Dir, f32, Vec<f32>);
+
+pub struct App {
+	host: Arc<Host>,
+	conn: Connection,
+	model: Model,
+	data: DataStore,
+	prefs: Prefs,
+	gl: graph::Gl,
+	outcome: Arc<Mutex<Outcome>>,
+	view: View,
+	root: Node,
+	/// False while the layout is one the window's command line gave, which is not saved.
+	persist_layout: bool,
+	/// There was no saved layout: the first pane still needs a configuration.
+	layout_is_new: bool,
+	panes: HashMap<u64, PaneState>,
+	single: (Pane, PaneState),
+	active_pane: Option<u64>,
+	graphs_only: bool,
+	go_bar_until: Option<Instant>,
+	dialogs: dialogs::Dialogs,
+	overview: overview::Overview,
+	server: Option<desktop::ServerDialog>,
+	startup: Option<desktop::StartupDialog>,
+	/// The window's handle (see window_frame::handle_number).
+	hwnd: isize,
+	pending_options: bool,
+	wanted: Vec<Wanted>,
+	last_state: Option<(WindowState, bool)>,
+	state_check: Instant,
+	location_applied: u32,
+	/// A pane border being dragged: (split id, index of the border, start sizes, total length, start position).
+	border_drag: Option<(u64, usize, Vec<f32>, f32, Pos2)>,
+}
+
+impl App {
+	fn new(cc: &eframe::CreationContext<'_>, host: Arc<Host>, outcome: Arc<Mutex<Outcome>>, graphs_only: bool) -> App {
+		theme::apply(&cc.egui_ctx);
+		let conn = Connection::new(Arc::clone(&host), cc.egui_ctx.clone());
+		let prefs = Prefs::load(host.folder());
+		let saved_layout = prefs.get("layout").and_then(Node::from_json);
+		let layout_is_new = saved_layout.is_none();
+		let mut app = App {
+			conn,
+			model: Model::default(),
+			data: DataStore::default(),
+			prefs,
+			gl: Arc::new(Mutex::new(graph::GlShared::default())),
+			outcome,
+			view: View::Overview,
+			root: saved_layout.unwrap_or_else(|| Node::pane(None)),
+			persist_layout: true,
+			layout_is_new,
+			panes: HashMap::new(),
+			single: (Pane { id: layout::new_id(), guid: None, file: None }, PaneState::default()),
+			active_pane: None,
+			graphs_only,
+			go_bar_until: None,
+			dialogs: dialogs::Dialogs::default(),
+			overview: overview::Overview::default(),
+			server: None,
+			startup: None,
+			hwnd: 0,
+			pending_options: !host.options.hosts.is_empty(),
+			wanted: Vec::new(),
+			last_state: None,
+			state_check: Instant::now(),
+			location_applied: 0,
+			border_drag: None,
+			host,
+		};
+		if app.pending_options {
+			// Panes, not the overview, until the configurations are known.
+			app.root = Node::pane(None);
+			app.persist_layout = false;
+			app.view = View::Panes;
+		} else if let Some(r) = app.host.restore.clone() {
+			if let Some(n) = r.layout.as_deref().and_then(|l| serde_json::from_str::<Value>(l).ok()).and_then(|v| Node::from_json(&v)) {
+				app.root = n;
+				app.layout_is_new = false;
+			}
+			app.view = match (r.view.as_str(), r.guid) {
+				("panes", _) => View::Panes,
+				("config", Some(g)) => View::Config(g),
+				_ => View::Overview,
+			};
+		} else if let Some(v) = app.prefs.get("view").and_then(Value::as_str) {
+			app.view = if v == "panes" { View::Panes } else { View::Overview };
+		}
+		app
+	}
+
+	fn handle_events(&mut self, ctx: &egui::Context) {
+		for e in self.conn.begin_frame(ctx) {
+			match e {
+				Event::Connected => self.model.on_connected(),
+				Event::Disconnected => {
+					self.model.on_disconnected();
+					self.data.clear();
+				}
+				Event::Json(v) => {
+					if !self.data.on_json(&v) {
+						let was_loaded = self.model.configurations_loaded;
+						let configs = v.get("type").and_then(Value::as_str) == Some("configurations");
+						self.model.on_json(&v);
+						if configs {
+							self.on_configurations();
+						}
+						if configs && !was_loaded {
+							self.apply_options();
+						}
+					}
+				}
+				Event::Binary(b) => self.data.on_binary(&b, &self.conn),
+			}
+		}
+		self.resolve_wanted();
+	}
+
+	/// The list of configurations changed: panes showing one that was deleted show none.
+	fn on_configurations(&mut self) {
+		let known: std::collections::HashSet<String> = self.model.configurations.iter().map(|c| c.guid.clone()).collect();
+		if let View::Config(g) = &self.view {
+			if !known.contains(g) {
+				self.view = View::Overview;
+			}
+		}
+		self.root.forget_missing(&|g| known.contains(g));
+		// No saved layout: the first pane shows the configuration the server suggests (the last one started).
+		if self.layout_is_new && self.model.configurations_loaded {
+			self.layout_is_new = false;
+			if let Node::Pane(p) = &mut self.root {
+				if p.guid.is_none() {
+					let m = &self.model;
+					p.guid = m
+						.default_guid
+						.clone()
+						.filter(|g| known.contains(g))
+						.or_else(|| m.configurations.iter().find(|c| m.status_of(&c.guid).is_running).or(m.configurations.first()).map(|c| c.guid.clone()));
+				}
+			}
+		}
+	}
+
+	/// Shows what the window's command line asked for: each `-h` is found by display name or host (preferring one whose
+	/// IPv4 / trace route settings match), or created, as PingTracer 2 did.
+	fn apply_options(&mut self) {
+		if !self.pending_options {
+			return;
+		}
+		self.pending_options = false;
+		let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+		let hosts = self.host.options.hosts.clone();
+		for h in hosts {
+			let list = &self.model.configurations;
+			let fits = |c: &model::Config| h.prefer_ipv4.is_none_or(|p| c.prefer_ipv4 == p) && h.trace_route.is_none_or(|t| c.do_trace_route == t);
+			let by_name = |c: &model::Config| same(&c.display_name, &h.name);
+			let by_host = |c: &model::Config| same(&c.hosts.join(", "), &h.name) || same(&c.hosts.join(" "), &h.name);
+			let found = list
+				.iter()
+				.find(|c| by_name(c) && fits(c))
+				.or_else(|| list.iter().find(|c| by_host(c) && fits(c)))
+				.or_else(|| list.iter().find(|c| by_name(c)))
+				.or_else(|| list.iter().find(|c| by_host(c)))
+				.map(|c| c.guid.clone());
+			if found.is_some() || h.name.trim().is_empty() {
+				self.wanted.push(Wanted::Guid(found));
+				continue;
+			}
+			let mut c = model::Config { display_name: h.name.trim().into(), hosts: vec![h.name.trim().into()], ..Default::default() };
+			if let Some(p) = h.prefer_ipv4 {
+				c.prefer_ipv4 = p;
+			}
+			if let Some(t) = h.trace_route {
+				c.do_trace_route = t;
+			}
+			match self.model.save_config(&self.conn, &c) {
+				Some(rid) => self.wanted.push(Wanted::Saving(rid)),
+				None => self.wanted.push(Wanted::Guid(None)),
+			}
+		}
+		self.resolve_wanted();
+	}
+
+	fn resolve_wanted(&mut self) {
+		if self.wanted.is_empty() {
+			return;
+		}
+		for w in &mut self.wanted {
+			if let Wanted::Saving(rid) = w {
+				if let Some(g) = self.model.saved.get(rid.as_str()) {
+					*w = Wanted::Guid(Some(g.clone()));
+				}
+			}
+		}
+		if self.wanted.iter().any(|w| matches!(w, Wanted::Saving(_))) {
+			return;
+		}
+		let guids: Vec<Option<String>> = self.wanted.drain(..).map(|w| if let Wanted::Guid(g) = w { g } else { None }).collect();
+		let layout = self.host.options.to_json()["layout"].clone();
+		self.root = Node::from_options(&layout, &guids);
+		self.persist_layout = false;
+		self.view = View::Panes;
+		if self.host.options.start {
+			let mut started = std::collections::HashSet::new();
+			for g in guids.into_iter().flatten() {
+				if started.insert(g.clone()) && !self.model.status_of(&g).is_running {
+					self.model.start(&self.conn, &g);
+				}
+			}
+		}
+	}
+
+	/// Remembers the window's position and size while it is in its normal state.
+	fn track_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+		let (outer, inner, maximized, minimized) = ctx.input(|i| {
+			let v = i.viewport();
+			(v.outer_rect, v.inner_rect, v.maximized.unwrap_or(false), v.minimized.unwrap_or(false))
+		});
+		let mut o = lock(&self.outcome);
+		if !minimized {
+			o.maximized = maximized;
+		}
+		if let (Some(outer), Some(inner), false, false) = (outer, inner, maximized, minimized) {
+			o.params = Some(WindowParams { x: outer.min.x.round() as i32, y: outer.min.y.round() as i32, w: inner.width().round() as i32, h: inner.height().round() as i32 });
+		}
+		drop(o);
+		self.hwnd = crate::window_frame::handle_number(frame);
+		// `-l`: the window's visible bounds, from the command line (on the first frames, once the window exists).
+		if let Some(r) = self.host.options.location {
+			if self.location_applied < 3 {
+				self.location_applied += 1;
+				crate::window_frame::set_visible_rect(frame, r);
+			}
+		}
+		// The window's visible bounds, for shortcuts that open a window in the same place (physical pixels).
+		if self.state_check.elapsed() > Duration::from_millis(250) {
+			if let Some(r) = crate::window_frame::visible_rect(frame) {
+				*lock(&self.host.visible_rect) = Some(r);
+			}
+		}
+	}
+
+	/// What the window shows, for the next window to show the same (see Host::exit).
+	fn report_state(&mut self) {
+		if self.state_check.elapsed() < Duration::from_millis(300) {
+			return;
+		}
+		self.state_check = Instant::now();
+		let state = WindowState {
+			view: match &self.view {
+				View::Overview => "overview",
+				View::Panes => "panes",
+				View::Config(_) => "config",
+			}
+			.into(),
+			guid: if let View::Config(g) = &self.view { Some(g.clone()) } else { None },
+			layout: Some(self.root.to_json().to_string()),
+			graphs_only: self.graphs_only,
+			maximized: false,
+		};
+		let key = (state.clone(), self.model.headless);
+		if self.last_state.as_ref() != Some(&key) {
+			self.last_state = Some(key);
+			if self.persist_layout {
+				self.prefs.set("layout", self.root.to_json());
+			}
+			self.prefs.set(
+				"view",
+				Value::String(match &self.view {
+					View::Panes => "panes".into(),
+					_ => "overview".into(),
+				}),
+			);
+			*lock(&self.host.page_state) = Some(PageState { state, host_is_service: self.model.headless });
+		}
+	}
+
+	/// What the window shows, for the startup dialog's command line.
+	fn shown(&self) -> desktop::Shown {
+		let (layout, guids, overview) = match &self.view {
+			View::Overview => (None, Vec::new(), true),
+			View::Config(g) => (Some(serde_json::json!({ "pane": 1 })), vec![g.clone()], false),
+			View::Panes => {
+				let (l, g) = self.root.describe();
+				(Some(l), g, false)
+			}
+		};
+		desktop::Shown { layout, guids, overview, graphs_only: self.graphs_only }
+	}
+
+	fn toggle_graphs_only(&mut self, ctx: &egui::Context) {
+		self.graphs_only = !self.graphs_only;
+		ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!self.graphs_only));
+	}
+
+	fn global_keys(&mut self, ctx: &egui::Context) {
+		if ctx.egui_wants_keyboard_input() || self.dialogs.modal_open() || self.server.is_some() || self.startup.is_some() {
+			return;
+		}
+		let (l, g, q, esc) = ctx.input(|i| {
+			let plain = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
+			(plain && i.key_pressed(egui::Key::L), plain && i.key_pressed(egui::Key::G), plain && i.key_pressed(egui::Key::Questionmark), i.key_pressed(egui::Key::Escape))
+		});
+		if l {
+			self.dialogs.toggle_log(&mut self.model);
+		}
+		if g {
+			self.toggle_graphs_only(ctx);
+		}
+		if q {
+			self.dialogs.help = !self.dialogs.help;
+		}
+		if esc && self.dialogs.help {
+			self.dialogs.help = false;
+		} else if esc && self.graphs_only && self.active_graph_focus().is_none() {
+			self.toggle_graphs_only(ctx);
+		}
+	}
+
+	/// The focus marker's time in the graph keys go to (Esc removes it before it ends graphs only).
+	fn active_graph_focus(&self) -> Option<f64> {
+		let st = match &self.view {
+			View::Config(_) => Some(&self.single.1),
+			View::Panes => self.active_pane.and_then(|id| self.panes.get(&id)),
+			View::Overview => None,
+		}?;
+		st.graph.as_ref().and_then(|g| g.r.focus_ms)
+	}
+
+	fn header(&mut self, ui: &mut egui::Ui) {
+		let ctx = ui.ctx().clone();
+		let rect = ui.max_rect();
+		ui.painter().rect_filled(rect, 0.0, theme::HEADER_BG);
+		ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0, theme::BORDER));
+		let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 2.0))).layout(Layout::left_to_right(Align::Center)));
+		let ui = &mut child;
+		ui.spacing_mut().item_spacing.x = 10.0;
+		let w = rect.width();
+		if w > 640.0 {
+			ui.label(RichText::new("PingTracer").strong().color(Color32::from_gray(200)));
+		}
+		let tab = |ui: &mut egui::Ui, on: bool, text: &str| {
+			let t = RichText::new(text).color(if on { Color32::WHITE } else { Color32::from_gray(160) });
+			let r = ui.add(egui::Button::new(t).frame(on).fill(if on { theme::BUTTON } else { Color32::TRANSPARENT }));
+			r.clicked()
+		};
+		let overview_label = if matches!(self.view, View::Config(_)) { "‹ Overview" } else { "Overview" };
+		if tab(ui, self.view == View::Overview, overview_label) {
+			self.view = View::Overview;
+		}
+		if tab(ui, self.view == View::Panes, "Panes") {
+			self.view = View::Panes;
+		}
+		let n = self.model.running_count();
+		if w > 520.0 {
+			let text = match n {
+				0 => "Nothing running".to_string(),
+				1 => "1 configuration running".to_string(),
+				n => format!("{n} configurations running"),
+			};
+			let names: Vec<String> = self.model.configurations.iter().filter(|c| self.model.status_of(&c.guid).is_running).map(|c| c.name()).collect();
+			ui.label(RichText::new(text).color(if n == 0 { theme::DIM } else { Color32::from_rgb(0x7c, 0xd0, 0x7c) }))
+				.on_hover_text(if names.is_empty() { "No configuration is running".to_string() } else { format!("Running: {}", names.join(", ")) });
+		}
+		ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+			// The connection dot.
+			let (r, resp) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+			ui.painter().circle_filled(r.center(), 4.5, if self.model.connected { Color32::from_rgb(0x4c, 0xc0, 0x4c) } else { Color32::from_rgb(0xc0, 0x40, 0x40) });
+			resp.on_hover_text(self.connection_text());
+			if ui.button("?").on_hover_text("Graph controls and legend (?)").clicked() {
+				self.dialogs.help = true;
+			}
+			let settings = if w > 420.0 { "⚙ Settings" } else { "⚙" };
+			if ui.button(settings).on_hover_text("Settings, the web interface and service, and opening PingTracer when you sign in").clicked() {
+				self.dialogs.open_settings(&self.model);
+			}
+			let unread = self.model.log_unread.min(99);
+			let log = if unread > 0 && !self.dialogs.log { format!("Log ({unread})") } else { "Log".into() };
+			let log_color = if self.model.log_has_problem && unread > 0 { theme::ERROR } else { theme::TEXT };
+			if ui.button(RichText::new(log).color(log_color)).on_hover_text("Show or hide the event log (L)").clicked() {
+				self.dialogs.toggle_log(&mut self.model);
+			}
+			if expand_button(ui).on_hover_text("Show only the graphs: no title bar, menus or toolbars (G)").clicked() {
+				self.toggle_graphs_only(&ctx);
+			}
+		});
+	}
+
+	fn connection_text(&self) -> &'static str {
+		if !self.model.connected {
+			return "Not connected to PingTracer. Trying again…";
+		}
+		if !self.host.is_client() {
+			return "Connected. This window does the monitoring: it sends the pings and saves the graphs. Any other PingTracer windows show its graphs, and one of them takes over when this one closes.";
+		}
+		if self.model.headless {
+			return "Connected. The PingTracer background service does the monitoring; this window shows its graphs.";
+		}
+		"Connected. Another PingTracer window does the monitoring; this window shows its graphs. If that window closes, this one takes over."
+	}
+
+	/// Graphs only: a bar at the top edge of the window, to move the window or bring the controls back.
+	fn go_bar(&mut self, ui: &mut egui::Ui) {
+		let ctx = ui.ctx().clone();
+		let screen = ui.max_rect();
+		let pointer = ctx.input(|i| i.pointer.hover_pos());
+		let bar = Rect::from_min_size(screen.min, vec2(screen.width(), 28.0));
+		match pointer {
+			Some(p) if p.y <= screen.top() + 10.0 => self.go_bar_until = Some(Instant::now() + Duration::from_secs(3600)),
+			Some(p) if self.go_bar_until.is_some() && p.y > bar.bottom() + 90.0 => self.go_bar_until = None,
+			None if self.go_bar_until.is_some_and(|t| t > Instant::now() + Duration::from_secs(60)) => self.go_bar_until = Some(Instant::now() + Duration::from_millis(1500)),
+			_ => {}
+		}
+		let Some(until) = self.go_bar_until else { return };
+		if Instant::now() >= until {
+			self.go_bar_until = None;
+			return;
+		}
+		ctx.request_repaint_after(until - Instant::now());
+		egui::Area::new(egui::Id::unique("go-bar")).order(egui::Order::Foreground).fixed_pos(bar.min).show(&ctx, |ui| {
+			let (r, resp) = ui.allocate_exact_size(bar.size(), Sense::click_and_drag());
+			ui.painter().rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(17, 17, 24, 235));
+			ui.painter().text(r.left_center() + vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, "PingTracer", egui::FontId::proportional(13.0), Color32::from_gray(200));
+			if resp.drag_started() {
+				ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+			}
+			let b = Rect::from_min_size(pos2(r.right() - 130.0, r.top() + 3.0), vec2(122.0, 22.0));
+			if ui.put(b, egui::Button::new("Show controls")).on_hover_text("Show the title bar, menus and toolbars again (G or Esc)").clicked() {
+				self.toggle_graphs_only(&ctx);
+				self.go_bar_until = None;
+			}
+		});
+	}
+
+	fn env(&mut self) -> (graph::Env<'_>, &mut Model) {
+		(graph::Env { data: &mut self.data, conn: &mut self.conn, prefs: &mut self.prefs, gl: &self.gl }, &mut self.model)
+	}
+
+	fn show_single(&mut self, ui: &mut egui::Ui, rect: Rect, guid: String) {
+		if self.single.0.guid.as_deref() != Some(guid.as_str()) {
+			self.single.0.guid = Some(guid);
+			self.single.0.file = None;
+		}
+		let pane = self.single.0.clone();
+		let graphs_only = self.graphs_only;
+		let mut st = std::mem::take(&mut self.single.1);
+		let actions = {
+			let (env, model) = self.env();
+			let mut cx = pane::PaneCtx { model, env, graphs_only, multiple: false, active: true, standalone: true };
+			pane::show(ui, rect, &pane, &mut st, &mut cx)
+		};
+		self.single.1 = st;
+		for a in actions {
+			match a {
+				pane::Action::Select(g) => match g {
+					Some(g) => self.view = View::Config(g),
+					None => self.view = View::Overview,
+				},
+				pane::Action::CloseHistory => self.single.0.file = None,
+				pane::Action::OpenHistory => self.dialogs.open_history(None, &self.conn),
+				pane::Action::Edit => self.dialogs.edit(self.model.config(pane.guid.as_deref().unwrap_or("")).cloned(), None),
+				pane::Action::New => self.dialogs.edit(None, None),
+				_ => {}
+			}
+		}
+	}
+
+	fn show_panes(&mut self, ui: &mut egui::Ui, rect: Rect) {
+		let mut panes: Vec<(Pane, Rect)> = Vec::new();
+		let mut borders: Vec<Border> = Vec::new();
+		collect(&self.root, rect, &mut panes, &mut borders);
+		let multiple = panes.len() > 1;
+		if self.active_pane.is_none_or(|a| !panes.iter().any(|(p, _)| p.id == a)) {
+			self.active_pane = panes.first().map(|(p, _)| p.id);
+		}
+		self.panes.retain(|id, _| panes.iter().any(|(p, _)| p.id == *id));
+		let mut all_actions: Vec<(u64, pane::Action)> = Vec::new();
+		let graphs_only = self.graphs_only;
+		for (p, r) in &panes {
+			let mut st = self.panes.remove(&p.id).unwrap_or_default();
+			let active = self.active_pane == Some(p.id);
+			let actions = {
+				let (env, model) = self.env();
+				let mut cx = pane::PaneCtx { model, env, graphs_only, multiple, active, standalone: false };
+				pane::show(ui, *r, p, &mut st, &mut cx)
+			};
+			self.panes.insert(p.id, st);
+			all_actions.extend(actions.into_iter().map(|a| (p.id, a)));
+		}
+		// Borders between panes: drag to resize.
+		for (split_id, i, r, dir, total, sizes) in borders {
+			let id = egui::Id::unique(("border", split_id, i));
+			let resp = ui.interact(r.expand(2.0), id, Sense::drag());
+			let hot = resp.hovered() || resp.dragged();
+			ui.painter().rect_filled(r, 0.0, if hot { theme::ACCENT_DARK } else { theme::BORDER });
+			if hot {
+				ui.ctx().set_cursor_icon(if dir == Dir::Row { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
+			}
+			if resp.drag_started() {
+				if let Some(p) = resp.interact_pointer_pos() {
+					self.border_drag = Some((split_id, i, sizes.clone(), total, p));
+				}
+			}
+			if resp.dragged() {
+				if let (Some((sid, bi, start, total, p0)), Some(p)) = (&self.border_drag, resp.interact_pointer_pos()) {
+					if *sid == split_id && *bi == i {
+						let d = if dir == Dir::Row { p.x - p0.x } else { p.y - p0.y } / total.max(1.0);
+						let min = (60.0 / total.max(1.0)).min((start[i] + start[i + 1]) / 2.0);
+						let a = (start[i] + d).clamp(min, start[i] + start[i + 1] - min);
+						let mut new = start.clone();
+						new[i + 1] = start[i] + start[i + 1] - a;
+						new[i] = a;
+						set_sizes(&mut self.root, split_id, &new);
+					}
+				}
+			}
+			if resp.drag_stopped() {
+				self.border_drag = None;
+			}
+		}
+		for (pid, a) in all_actions {
+			match a {
+				pane::Action::Activate => self.active_pane = Some(pid),
+				pane::Action::Select(g) => {
+					if let Some(p) = self.root.pane_mut(pid) {
+						p.guid = g;
+						p.file = None;
+					}
+				}
+				pane::Action::CloseHistory => {
+					if let Some(p) = self.root.pane_mut(pid) {
+						p.file = None;
+					}
+				}
+				pane::Action::OpenHistory => self.dialogs.open_history(Some(pid), &self.conn),
+				pane::Action::Split(dir) => {
+					// A new pane shows the first configuration no other pane shows, preferring running ones.
+					let shown: Vec<Option<String>> = self.root.panes().iter().map(|p| p.guid.clone()).collect();
+					let m = &self.model;
+					let free = |c: &&model::Config| !shown.contains(&Some(c.guid.clone()));
+					let pick = m.configurations.iter().filter(free).find(|c| m.status_of(&c.guid).is_running).or_else(|| m.configurations.iter().find(free)).map(|c| c.guid.clone());
+					if let Some(id) = self.root.split(pid, dir, pick) {
+						self.active_pane = Some(id);
+					}
+				}
+				pane::Action::Close => self.root.close(pid),
+				pane::Action::Edit => {
+					let guid = self.root.pane_mut(pid).and_then(|p| p.guid.clone()).unwrap_or_default();
+					self.dialogs.edit(self.model.config(&guid).cloned(), Some(pid));
+				}
+				pane::Action::New => self.dialogs.edit(None, Some(pid)),
+			}
+		}
+	}
+
+	fn toasts(&mut self, ctx: &egui::Context) {
+		let now = Instant::now();
+		self.model.toasts.retain(|t| t.until > now);
+		if self.model.toasts.is_empty() {
+			return;
+		}
+		if let Some(t) = self.model.toasts.iter().map(|t| t.until).min() {
+			ctx.request_repaint_after(t - now);
+		}
+		let screen = ctx.content_rect();
+		let mut dismiss = None;
+		egui::Area::new(egui::Id::unique("toasts")).order(egui::Order::Tooltip).anchor(egui::Align2::RIGHT_BOTTOM, vec2(-12.0, -12.0)).show(ctx, |ui| {
+			ui.set_max_width((screen.width() - 24.0).min(420.0));
+			for t in &self.model.toasts {
+				let r = egui::Frame::new()
+					.fill(Color32::from_rgb(0x4a, 0x18, 0x18))
+					.stroke(egui::Stroke::new(1.0, Color32::from_rgb(0xa0, 0x40, 0x40)))
+					.corner_radius(4.0)
+					.inner_margin(8.0)
+					.show(ui, |ui| ui.label(RichText::new(&t.message).color(Color32::WHITE)))
+					.response
+					.interact(Sense::click())
+					.on_hover_text("Click to dismiss");
+				if r.clicked() {
+					dismiss = Some(t.id);
+				}
+				ui.add_space(6.0);
+			}
+		});
+		if let Some(id) = dismiss {
+			self.model.toasts.retain(|t| t.id != id);
+		}
+	}
+}
+
+/// A button showing four corners (the "graphs only" icon, drawn: fonts rarely have a glyph for it).
+fn expand_button(ui: &mut egui::Ui) -> egui::Response {
+	let r = ui.add(egui::Button::new("   "));
+	let c = r.rect.center();
+	let (h, k) = (5.0, 3.0);
+	let stroke = egui::Stroke::new(1.3, if r.hovered() { Color32::WHITE } else { theme::TEXT });
+	let p = ui.painter();
+	for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+		let corner = c + vec2(sx * h, sy * h);
+		p.line_segment([corner, corner - vec2(sx * k, 0.0)], stroke);
+		p.line_segment([corner, corner - vec2(0.0, sy * k)], stroke);
+	}
+	r
+}
+
+/// The rectangles of the panes, and of the borders between them, in `rect`.
+fn collect(node: &Node, rect: Rect, panes: &mut Vec<(Pane, Rect)>, borders: &mut Vec<Border>) {
+	const GAP: f32 = 4.0;
+	match node {
+		Node::Pane(p) => panes.push((p.clone(), rect)),
+		Node::Split { id, dir, sizes, children } => {
+			let row = *dir == Dir::Row;
+			let total = if row { rect.width() } else { rect.height() } - GAP * (children.len() - 1) as f32;
+			let mut pos = if row { rect.left() } else { rect.top() };
+			for (i, c) in children.iter().enumerate() {
+				let last = i + 1 == children.len();
+				let end = if last {
+					if row { rect.right() } else { rect.bottom() }
+				} else {
+					pos + (sizes[i] * total).round()
+				};
+				let r = if row { Rect::from_min_max(pos2(pos, rect.top()), pos2(end, rect.bottom())) } else { Rect::from_min_max(pos2(rect.left(), pos), pos2(rect.right(), end)) };
+				collect(c, r, panes, borders);
+				if !last {
+					let b = if row { Rect::from_min_max(pos2(end, rect.top()), pos2(end + GAP, rect.bottom())) } else { Rect::from_min_max(pos2(rect.left(), end), pos2(rect.right(), end + GAP)) };
+					borders.push((*id, i, b, *dir, total, sizes.clone()));
+				}
+				pos = end + GAP;
+			}
+		}
+	}
+}
+
+fn set_sizes(node: &mut Node, split_id: u64, new: &[f32]) {
+	if let Node::Split { id, sizes, children, .. } = node {
+		if *id == split_id {
+			*sizes = new.to_vec();
+			return;
+		}
+		for c in children {
+			set_sizes(c, split_id, new);
+		}
+	}
+}
+
+impl eframe::App for App {
+	fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+		let ctx = ui.ctx().clone();
+		self.handle_events(&ctx);
+		self.track_window(&ctx, frame);
+		self.global_keys(&ctx);
+		let full = ui.max_rect();
+		ui.painter().rect_filled(full, 0.0, theme::BG);
+		let mut body = full;
+		if !self.graphs_only {
+			let h = Rect::from_min_size(full.min, vec2(full.width(), 28.0));
+			body.min.y = h.max.y;
+			let mut child = ui.new_child(egui::UiBuilder::new().max_rect(h));
+			self.header(&mut child);
+		}
+		if self.dialogs.log && !self.graphs_only {
+			let h = self.dialogs.log_height.min(body.height() - 60.0).max(40.0);
+			let log = Rect::from_min_max(pos2(body.left(), body.bottom() - h), body.max);
+			body.max.y = log.min.y;
+			let mut c = ui.new_child(egui::UiBuilder::new().max_rect(log));
+			self.dialogs.log_panel(&mut c, log, &mut self.model);
+		}
+		let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::Min)));
+		child.set_clip_rect(body);
+		match self.view.clone() {
+			View::Overview => {
+				let cx = overview::Ctx { model: &mut self.model, data: &mut self.data, conn: &mut self.conn, prefs: &mut self.prefs };
+				for a in self.overview.show(&mut child, cx) {
+					match a {
+						overview::Action::Open(g) => self.view = View::Config(g),
+						overview::Action::Edit(g) => self.dialogs.edit(self.model.config(&g).cloned(), None),
+						overview::Action::New => self.dialogs.edit(None, None),
+					}
+				}
+			}
+			View::Panes => {
+				self.overview.hide(&mut self.data);
+				self.show_panes(&mut child, body)
+			}
+			View::Config(g) => {
+				self.overview.hide(&mut self.data);
+				self.show_single(&mut child, body, g)
+			}
+		}
+		if self.graphs_only {
+			self.go_bar(ui);
+		}
+		let created = self.dialogs.show(&ctx, &mut self.model, &mut self.conn);
+		match self.dialogs.desktop.take() {
+			Some(dialogs::Desktop::Server) => self.server = Some(desktop::ServerDialog::new(&self.host)),
+			Some(dialogs::Desktop::Startup) => self.startup = Some(desktop::StartupDialog::new(&ctx, &self.shown(), &self.model)),
+			None => {}
+		}
+		if let Some(d) = &mut self.server {
+			if !d.show(&ctx, &mut self.model, &self.conn, &self.host, self.hwnd) {
+				self.server = None;
+			}
+		}
+		if self.startup.is_some() {
+			let shown = self.shown();
+			if !self.startup.as_mut().unwrap().show(&ctx, &self.model, &self.host, &shown) {
+				self.startup = None;
+			}
+		}
+		if let Some((guid, pane)) = created {
+			// A new configuration is shown in the pane it was made in.
+			match pane {
+				Some(pid) => {
+					if let Some(p) = self.root.pane_mut(pid) {
+						p.guid = Some(guid);
+						p.file = None;
+					}
+				}
+				None => self.view = View::Config(guid),
+			}
+		}
+		if let Some((pane, file)) = self.dialogs.take_opened_history() {
+			match pane {
+				Some(pid) => {
+					if let Some(p) = self.root.pane_mut(pid) {
+						p.file = Some(file);
+					}
+				}
+				None => self.single.0.file = Some(file),
+			}
+		}
+		// The configuration editor previews its changes in the graph of the pane it was opened from.
+		let preview = self.dialogs.preview();
+		for (id, st) in self.panes.iter_mut() {
+			st.preview = preview.as_ref().filter(|(p, _)| *p == Some(*id)).map(|(_, c)| c.clone());
+		}
+		self.single.1.preview = preview.filter(|(p, _)| p.is_none()).map(|(_, c)| c);
+		self.toasts(&ctx);
+		self.conn.end_frame(&ctx);
+		self.report_state();
+		if let Some(d) = self.prefs.tick() {
+			ctx.request_repaint_after(d);
+		}
+	}
+
+	fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+		self.state_check = Instant::now() - Duration::from_secs(1);
+		self.report_state();
+		self.prefs.flush();
+	}
+
+	fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+		[0.055, 0.055, 0.078, 1.0]
+	}
+}
