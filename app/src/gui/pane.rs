@@ -333,7 +333,7 @@ fn pane_menu(ui: &mut egui::Ui, pane: &Pane, st: &mut PaneState, cx: &mut PaneCt
 	let view = st.graph.as_ref().map(|g| g.view.clone()).unwrap_or_default();
 	let ppp = ui.ctx().pixels_per_point();
 	let guid = pane.guid.clone().unwrap_or_default();
-	theme::menu_button(ui, egui::Id::unique(("pane-menu", pane.id)), btn, "Zoom, counts, new configuration, saved sessions and layout", |ui| {
+	theme::menu_button(ui, egui::Id::unique(("pane-menu", pane.id)), btn, |ui| {
 		// `.m-info`: the status and the counts.
 		if !guid.is_empty() && (!status.status.is_empty() || status.sent > 0) {
 			ui.add_space(4.0);

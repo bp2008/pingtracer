@@ -77,7 +77,7 @@ impl Overview {
 				if !egui::Popup::is_id_open(ui.ctx(), theme::menu_popup_id(menu)) {
 					self.scale_list = false;
 				}
-				theme::menu_button(ui, menu, btn, "Time scale, reorder, new configuration", |ui| {
+				theme::menu_button(ui, menu, btn, |ui| {
 					use theme::{MenuIcon, menu_choice, menu_entry, menu_item, menu_separator};
 					ui.add_space(4.0);
 					// The time scales open below their item (a list box would close the menu: one popup at a time).

@@ -635,13 +635,11 @@ pub fn menu_popup_id(id: egui::Id) -> egui::Id {
 
 /// A button that opens a menu below it, right-aligned with it.  The menu stays open while it is clicked in (its items
 /// close it with `ui.close()`) and closes on a click elsewhere or Escape.
-pub fn menu_button(ui: &mut egui::Ui, id: egui::Id, btn: Btn, hover: &str, contents: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+pub fn menu_button(ui: &mut egui::Ui, id: egui::Id, btn: Btn, contents: impl FnOnce(&mut egui::Ui)) -> egui::Response {
 	let popup_id = menu_popup_id(id);
 	let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
-	let mut resp = ui.add(btn.open(open));
-	if !open {
-		resp = resp.on_hover_text(hover);
-	}
+	// No tooltip: what the button does is plain, and a tooltip would cover the menu's first items.
+	let resp = ui.add(btn.open(open));
 	egui::Popup::menu(&resp)
 		.id(popup_id)
 		.align(egui::RectAlign::BOTTOM_END)

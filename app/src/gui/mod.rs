@@ -535,7 +535,7 @@ impl App {
 				btn = btn.badge(unread.to_string());
 			}
 			let mut command = None;
-			theme::menu_button(ui, main_menu, btn, "Show only the graphs, the event log, settings, the web interface, startup and help", |ui| {
+			theme::menu_button(ui, main_menu, btn, |ui| {
 				use theme::{MenuIcon, menu_entry, menu_separator};
 				let icon = Color32::from_rgb(0xb8, 0xbc, 0xd8);
 				ui.add_space(4.0);
