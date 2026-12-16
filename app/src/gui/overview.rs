@@ -23,6 +23,8 @@ pub enum Action {
 pub struct Overview {
 	waterfalls: HashMap<String, Waterfall>,
 	reordering: bool,
+	/// The time scales are listed in the menu.
+	scale_list: bool,
 }
 
 const CARD_MIN_W: f32 = 300.0;
@@ -64,43 +66,68 @@ impl Overview {
 				}
 			});
 		} else {
-			b.label(RichText::new("Time scale").size(12.0).color(Color32::from_rgb(0xa8, 0xac, 0xc0)));
-			// As tall as the bar's buttons (its border adds 2 pixels to this).
-			b.spacing_mut().interact_size.y = 20.0;
-			b.spacing_mut().button_padding.y = 1.0;
-			theme::combo(&mut b, egui::ComboBox::from_id_salt("wf-scale").selected_text(RichText::new(scale_label(scale.levels)).size(12.0)), |ui| {
-				ui.label(RichText::new("Each column").small().color(theme::DIM));
-				for s in SCALES.iter().filter(|s| s.levels.len() == 1) {
-					if ui.selectable_label(s.id == scale.id, scale_label(s.levels)).clicked() {
-						cx.prefs.set("overviewScale", s.id.into());
-					}
-				}
-				ui.label(RichText::new("Stepped: older columns cover more time").small().color(theme::DIM));
-				for s in SCALES.iter().filter(|s| s.levels.len() > 1) {
-					if ui.selectable_label(s.id == scale.id, scale_label(s.levels)).clicked() {
-						cx.prefs.set("overviewScale", s.id.into());
-					}
-				}
-			});
-			if columns > 0 && full.width() > 560.0 {
-				let lv = scale.levels;
-				let span = format::span(waterfall::scale_span_ms(lv, columns));
-				let text = if lv.len() == 1 {
-					format!("Waterfalls show the last {span}; newest at the right")
-				} else {
-					format!("Waterfalls show about the last {span}: columns of {} at the right, up to {} at the left", format::span(lv[0] as f64), format::span(lv[lv.len() - 1] as f64))
-				};
-				b.label(RichText::new(text).size(12.0).color(Color32::from_rgb(0x80, 0x84, 0x9a)));
-			}
+			// The status, and the menu: the time scale, reordering and a new configuration (they are at the bottom of
+			// the page too, where they are easier to find).
+			let description = (columns > 0).then(|| scale_description(scale.levels, columns));
+			let mut new = false;
+			let mut reorder = false;
 			b.with_layout(Layout::right_to_left(Align::Center), |ui| {
-				ui.spacing_mut().item_spacing.x = 8.0;
-				if ui.add(Btn::new("New configuration").with_icon(Icon::Plus).tone(Tone::Header).size(12.0).height(22.0)).on_hover_text("Create a configuration").clicked() {
-					actions.push(Action::New);
+				let btn = Btn::icon(Icon::Menu).named("Overview menu").tone(Tone::Header).height(24.0).min_width(30.0);
+				let menu = egui::Id::unique("overview-menu");
+				if !egui::Popup::is_id_open(ui.ctx(), theme::menu_popup_id(menu)) {
+					self.scale_list = false;
 				}
-				if ui.add_enabled(cx.model.configurations.len() >= 2, Btn::new("⇅ Reorder").tone(Tone::Header).size(12.0).height(22.0)).on_hover_text("Change the order of the configurations").clicked() {
-					self.reordering = true;
+				theme::menu_button(ui, menu, btn, "Time scale, reorder, new configuration", |ui| {
+					use theme::{MenuIcon, menu_choice, menu_entry, menu_item, menu_separator};
+					ui.add_space(4.0);
+					// The time scales open below their item (a list box would close the menu: one popup at a time).
+					let label = format!("Time scale: {}", scale_label(scale.levels));
+					if menu_entry(ui, true, MenuIcon::Glyph("↔"), &label, None, Some(if self.scale_list { "▴" } else { "▾" })).clicked() {
+						self.scale_list = !self.scale_list;
+					}
+					if self.scale_list {
+						let mut chosen = None;
+						for (title, stepped) in [("Each column", false), ("Stepped: older columns cover more time", true)] {
+							ui.horizontal(|ui| {
+								ui.add_space(38.0);
+								ui.label(RichText::new(title).size(11.0).color(theme::HELP));
+							});
+							for s in SCALES.iter().filter(|s| (s.levels.len() > 1) == stepped) {
+								if menu_choice(ui, s.id == scale.id, &scale_label(s.levels)).clicked() {
+									chosen = Some(s.id);
+								}
+							}
+						}
+						if let Some(id) = chosen {
+							cx.prefs.set("overviewScale", id.into());
+							self.scale_list = false;
+						}
+					}
+					menu_separator(ui);
+					let icon = Color32::from_rgb(0xb8, 0xbc, 0xd8);
+					if menu_item(ui, cx.model.configurations.len() >= 2, MenuIcon::Glyph("⇅"), "Reorder configurations…").clicked() {
+						reorder = true;
+						ui.close();
+					}
+					if menu_item(ui, true, MenuIcon::Shape(Icon::Plus, icon), "New configuration…").clicked() {
+						new = true;
+						ui.close();
+					}
+					ui.add_space(4.0);
+				});
+				ui.add_space(4.0);
+				if let Some(d) = &description {
+					ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+						ui.add(egui::Label::new(RichText::new(d).size(12.0).color(Color32::from_rgb(0x80, 0x84, 0x9a))).truncate());
+					});
 				}
 			});
+			if new {
+				actions.push(Action::New);
+			}
+			if reorder {
+				self.reordering = true;
+			}
 		}
 		let body = Rect::from_min_max(pos2(full.left(), bar.bottom()), full.max);
 		let mut c = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::Min)));
@@ -122,6 +149,23 @@ impl Overview {
 					return;
 				}
 				self.cards(ui, cx.model, cx.data, cx.conn, scale.levels, card_cols, card_w, &mut actions);
+				// The menu's controls again, where they are easier to find.
+				ui.add_space(10.0);
+				let y = ui.cursor().top();
+				ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, Color32::from_rgb(0x26, 0x26, 0x34)));
+				ui.add_space(12.0);
+				let description = (columns > 0).then(|| scale_description(scale.levels, columns));
+				theme::field(ui, "Time scale", description.as_deref(), |ui| {
+					ui.spacing_mut().interact_size.y = 24.0;
+					scale_combo(ui, "wf-scale", scale, cx.prefs);
+				});
+				ui.spacing_mut().item_spacing.y = 8.0;
+				if ui.add(Btn::new("New configuration…").with_icon(Icon::Plus).tone(Tone::Header).size(12.0).height(26.0).pad(12.0)).on_hover_text("Create a configuration").clicked() {
+					actions.push(Action::New);
+				}
+				if ui.add_enabled(cx.model.configurations.len() >= 2, Btn::new("⇅ Reorder configurations…").tone(Tone::Header).size(12.0).height(26.0).pad(12.0)).on_hover_text("Change the order of the configurations").clicked() {
+					self.reordering = true;
+				}
 			});
 		});
 		actions
@@ -302,6 +346,7 @@ impl Overview {
 
 fn config_menu(ui: &mut egui::Ui, c: &super::model::Config, m: &Model, conn: &Connection, actions: &mut Vec<Action>, reordering: &mut bool) {
 	use theme::{MenuIcon, menu_item, menu_separator};
+	theme::menu_width(ui);
 	ui.spacing_mut().item_spacing.y = 0.0;
 	// `.m-head`.
 	ui.add_space(2.0);
@@ -381,6 +426,34 @@ fn empty(ui: &mut egui::Ui, title: &str, text: &str, button: Option<&str>) -> bo
 		}
 	});
 	clicked
+}
+
+/// What the waterfalls show at a time scale, `columns` wide.
+fn scale_description(lv: &[i64], columns: usize) -> String {
+	let span = format::span(waterfall::scale_span_ms(lv, columns));
+	if lv.len() == 1 {
+		format!("Waterfalls show the last {span}; newest at the right")
+	} else {
+		format!("Waterfalls show about the last {span}: columns of {} at the right, up to {} at the left", format::span(lv[0] as f64), format::span(lv[lv.len() - 1] as f64))
+	}
+}
+
+/// The list of time scales.
+fn scale_combo(ui: &mut egui::Ui, id: &str, scale: &waterfall::Scale, prefs: &mut Prefs) {
+	theme::combo(ui, egui::ComboBox::from_id_salt(id).selected_text(RichText::new(scale_label(scale.levels)).size(12.0)), |ui| {
+		ui.label(RichText::new("Each column").small().color(theme::DIM));
+		for s in SCALES.iter().filter(|s| s.levels.len() == 1) {
+			if ui.selectable_label(s.id == scale.id, scale_label(s.levels)).clicked() {
+				prefs.set("overviewScale", s.id.into());
+			}
+		}
+		ui.label(RichText::new("Stepped: older columns cover more time").small().color(theme::DIM));
+		for s in SCALES.iter().filter(|s| s.levels.len() > 1) {
+			if ui.selectable_label(s.id == scale.id, scale_label(s.levels)).clicked() {
+				prefs.set("overviewScale", s.id.into());
+			}
+		}
+	});
 }
 
 fn scale_label(levels: &[i64]) -> String {

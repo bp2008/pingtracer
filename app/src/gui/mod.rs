@@ -371,7 +371,7 @@ impl App {
 		}
 		drop(o);
 		self.hwnd = crate::window_frame::handle_number(frame);
-		// The dark title bar from the first frame on screen (a few times: the window shows after the first frame).
+		// The dark title bar, from before the window is first shown until a few frames after.
 		if self.title_bar_frames < 3 && crate::window_frame::dark_title_bar(frame) {
 			self.title_bar_frames += 1;
 		}
@@ -514,9 +514,14 @@ impl App {
 		}
 		ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
 			// The connection dot.
-			let (r, resp) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+			// It opens the main menu too: the top right corner is where many look for it.
+			let (r, resp) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::click());
 			ui.painter().circle_filled(r.center(), 4.5, if self.model.connected { Color32::from_rgb(0x4c, 0xc0, 0x4c) } else { Color32::from_rgb(0xc0, 0x40, 0x40) });
-			resp.on_hover_text(self.connection_text());
+			let main_menu = egui::Id::unique("main-menu");
+			resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Connection status"));
+			if resp.on_hover_text(self.connection_text()).clicked() {
+				egui::Popup::toggle_id(&ctx, theme::menu_popup_id(main_menu));
+			}
 			ui.spacing_mut().item_spacing.x = 6.0;
 			// The main menu: its badge is the sum of its items' (the log's unseen events).
 			let unread = if self.dialogs.log { 0 } else { self.model.log_unread.min(99) };
@@ -525,7 +530,7 @@ impl App {
 				btn = btn.badge(unread.to_string());
 			}
 			let mut command = None;
-			theme::menu_button(ui, egui::Id::unique("main-menu"), btn, "Show only the graphs, the event log, settings and help", |ui| {
+			theme::menu_button(ui, main_menu, btn, "Show only the graphs, the event log, settings and help", |ui| {
 				use theme::{MenuIcon, menu_entry, menu_separator};
 				let icon = Color32::from_rgb(0xb8, 0xbc, 0xd8);
 				ui.add_space(4.0);

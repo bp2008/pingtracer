@@ -549,13 +549,24 @@ pub fn menu_item(ui: &mut egui::Ui, enabled: bool, icon: MenuIcon, text: &str) -
 
 /// A menu item with, on its right, a count (`badge`, red like the button's) and a keyboard shortcut (`key`, dim).
 pub fn menu_entry(ui: &mut egui::Ui, enabled: bool, icon: MenuIcon, text: &str, badge: Option<String>, key: Option<&str>) -> egui::Response {
+	menu_row(ui, enabled, icon, text, badge, key, 30.0)
+}
+
+/// One of a menu's choices (a shorter row), with a check beside the chosen one.
+pub fn menu_choice(ui: &mut egui::Ui, chosen: bool, text: &str) -> egui::Response {
+	let r = menu_row(ui, true, MenuIcon::Glyph(if chosen { "✓" } else { "" }), text, None, None, 24.0);
+	r.widget_info(|| egui::WidgetInfo::selected(egui::Role::MenuItemRadio, true, chosen, text));
+	r
+}
+
+fn menu_row(ui: &mut egui::Ui, enabled: bool, icon: MenuIcon, text: &str, badge: Option<String>, key: Option<&str>, h: f32) -> egui::Response {
 	let font = FontId::proportional(13.0);
 	let galley = ui.painter().layout_no_wrap(text.to_string(), font.clone(), rgb(0xe0e0e0));
 	let badge = badge.map(|b| ui.painter().layout_no_wrap(b, FontId::proportional(10.0), Color32::WHITE));
 	let key = key.map(|k| ui.painter().layout_no_wrap(k.to_string(), FontId::proportional(12.0), rgb(0x7c7c8c)));
 	let extra = badge.as_ref().map_or(0.0, |b| b.size().x + 10.0 + 8.0) + key.as_ref().map_or(0.0, |k| k.size().x + 18.0);
 	let w = (10.0 + 22.0 + 6.0 + galley.size().x + extra + 14.0).max(ui.available_width()).max(220.0f32.min(ui.available_width()));
-	let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+	let (rect, resp) = ui.allocate_exact_size(vec2(w, h), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
 	resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::MenuItem, enabled, text));
 	let resp = if enabled { hand(resp) } else { resp };
 	if ui.is_rect_visible(rect) {
@@ -592,10 +603,24 @@ pub fn menu_separator(ui: &mut egui::Ui) {
 	ui.painter().hline(r.x_range(), r.center().y, egui::Stroke::new(1.0, rgb(0x2e2e3e)));
 }
 
+/// Makes a menu as wide as its widest item (at least 220 pixels, like `.tb-menu` and `.cfg-menu`, and never wider than
+/// the window).  Items fill the menu's width: on the menu's first frame that is all the room there is, so they start at
+/// the minimum there and the menu takes the widest one's width; from then on its width is the menu's own.
+pub fn menu_width(ui: &mut egui::Ui) {
+	let window = (ui.ctx().content_rect().width() - 8.0).max(100.0);
+	let avail = ui.available_width();
+	ui.set_max_width(if avail > 400.0 { 220.0f32.min(window) } else { avail.min(window) });
+}
+
+/// The popup of `menu_button(id, …)`, to open it from elsewhere (`egui::Popup::toggle_id`).
+pub fn menu_popup_id(id: egui::Id) -> egui::Id {
+	id.with("menu")
+}
+
 /// A button that opens a menu below it, right-aligned with it.  The menu stays open while it is clicked in (its items
 /// close it with `ui.close()`) and closes on a click elsewhere or Escape.
 pub fn menu_button(ui: &mut egui::Ui, id: egui::Id, btn: Btn, hover: &str, contents: impl FnOnce(&mut egui::Ui)) -> egui::Response {
-	let popup_id = id.with("menu");
+	let popup_id = menu_popup_id(id);
 	let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
 	let mut resp = ui.add(btn.open(open));
 	if !open {
@@ -608,9 +633,7 @@ pub fn menu_button(ui: &mut egui::Ui, id: egui::Id, btn: Btn, hover: &str, conte
 		.gap(2.0)
 		.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
 		.show(|ui| {
-			// Items fill the menu's width, which on its first frame is all the room there is: as wide as the widest
-			// item needs instead (`.tb-menu`'s 220-pixel minimum, up to 300), and never wider than the window.
-			ui.set_max_width(300.0f32.min(ui.ctx().content_rect().width() - 8.0));
+			menu_width(ui);
 			ui.spacing_mut().item_spacing.y = 0.0;
 			contents(ui);
 		});

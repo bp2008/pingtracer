@@ -56,27 +56,21 @@ mod platform {
 		true
 	}
 
-	/// Makes the title bar dark once the window is on screen, and repaints it.  eframe creates the window hidden and
-	/// gives it egui's dark theme before showing it, and Windows then draws the title bar of the active window light
-	/// until it is next deactivated.  False until the window is visible.
+	/// Makes the title bar dark.  winit creates the window in the system's theme (light, on a light Windows) and egui
+	/// switches it to dark only after the first frame, by which time Windows has drawn the active window's title bar
+	/// light; it stays light until the window is next deactivated.  eframe shows the window after the first frame, so
+	/// this, called from the first frame, sets dark mode before the title bar is ever drawn.  True once the window is
+	/// visible (and so the setting was in place when it appeared).
 	pub fn dark_title_bar(w: &dyn raw_window_handle::HasWindowHandle) -> bool {
 		use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-		use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindowVisible, SendMessageW, WM_NCACTIVATE};
+		use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 		let Some(h) = hwnd(w) else { return true };
+		let on: i32 = 1;
 		// SAFETY: a window handle; DWMWA_USE_IMMERSIVE_DARK_MODE takes a BOOL.
 		unsafe {
-			if IsWindowVisible(h) == 0 {
-				return false;
-			}
-			let on: i32 = 1;
 			DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &on as *const i32 as *const _, size_of::<i32>() as u32);
-			// Inactive, then active again if it is: Windows repaints the title bar in its new colors.
-			SendMessageW(h, WM_NCACTIVATE, 0, 0);
-			if GetForegroundWindow() == h {
-				SendMessageW(h, WM_NCACTIVATE, 1, 0);
-			}
+			IsWindowVisible(h) != 0
 		}
-		true
 	}
 }
 
