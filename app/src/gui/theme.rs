@@ -11,6 +11,10 @@ pub const ACCENT: Color32 = Color32::from_rgb(0x5a, 0x9c, 0xff);
 pub const ACCENT_DARK: Color32 = Color32::from_rgb(0x2a, 0x62, 0xb8);
 pub const TEXT: Color32 = Color32::from_rgb(0xdc, 0xdc, 0xe4);
 pub const DIM: Color32 = Color32::from_gray(150);
+/// Help text under a field (`.dlg .field .help`).
+pub const HELP: Color32 = rgb(0x7c7c8c);
+/// A field's label (`.dlg .field label`).
+pub const LABEL: Color32 = rgb(0xa8a8b8);
 pub const ERROR: Color32 = Color32::from_rgb(0xff, 0x80, 0x80);
 pub const OK: Color32 = Color32::from_rgb(0x6c, 0xd0, 0x6c);
 pub const WARN: Color32 = Color32::from_rgb(0xe8, 0xc0, 0x50);
@@ -70,22 +74,24 @@ pub fn apply(ctx: &egui::Context) {
 		v.extreme_bg_color = Color32::from_rgb(0x0a, 0x0a, 0x10);
 		v.override_text_color = None;
 		v.widgets.noninteractive.fg_stroke.color = TEXT;
-		// egui's own buttons, combo boxes and fields in the dialog buttons' colors (`.dlg .btn`): a 1-pixel border
-		// that stays put on hover (egui's default grows the widget and brightens the border), a lighter fill.
-		let dialog = look(Tone::Dialog);
-		for (w, fill) in [
-			(&mut v.widgets.inactive, dialog.fill),
-			(&mut v.widgets.hovered, dialog.hover_fill),
-			(&mut v.widgets.active, dialog.hover_fill.gamma_multiply(1.15)),
-			(&mut v.widgets.open, dialog.hover_fill),
+		// egui's own widgets (text fields, combo boxes, number fields, sliders) look like the browser interface's form
+		// fields (`.dlg input`, `.dlg select`): a dark fill and a 1-pixel border that stays put on hover (egui's default
+		// grows the widget and brightens the border). The buttons are drawn by [`Btn`].
+		for (w, fill, border) in [
+			(&mut v.widgets.inactive, rgb(0x252533), rgb(0x44445a)),
+			(&mut v.widgets.hovered, rgb(0x2c2c40), rgb(0x5a5a74)),
+			(&mut v.widgets.active, rgb(0x2c2c40), rgb(0x3a6eb4)),
+			(&mut v.widgets.open, rgb(0x252533), rgb(0x3a6eb4)),
 		] {
 			w.weak_bg_fill = fill;
 			w.bg_fill = fill;
-			w.bg_stroke = egui::Stroke::new(1.0, dialog.border);
+			w.bg_stroke = egui::Stroke::new(1.0, border);
 			w.corner_radius = 3.into();
 			w.expansion = 0.0;
-			w.fg_stroke.color = TEXT;
+			w.fg_stroke.color = rgb(0xe6e6e6);
 		}
+		v.text_edit_bg_color = Some(rgb(0x252533));
+		v.slider_trailing_fill = true;
 		v.widgets.hovered.fg_stroke.color = Color32::WHITE;
 		// Strong text (headings) is drawn in the pressed widget's text color.
 		v.widgets.active.fg_stroke.color = Color32::WHITE;
@@ -95,8 +101,9 @@ pub fn apply(ctx: &egui::Context) {
 		v.selection.bg_fill = rgb(0x2f5fa8);
 		v.selection.stroke = egui::Stroke::new(1.0, Color32::WHITE);
 		v.hyperlink_color = ACCENT;
-		style.spacing.button_padding = egui::vec2(8.0, 3.0);
-		style.spacing.interact_size.y = 22.0;
+		// Fields 26 pixels tall, as in the browser (13-pixel text, 5 pixels of padding above and below, the border).
+		style.spacing.button_padding = egui::vec2(8.0, 5.0);
+		style.spacing.interact_size.y = 26.0;
 		// Fast, short animations: panels and popups should feel immediate.
 		style.animation_time = 0.12;
 	});
@@ -354,9 +361,114 @@ pub fn hand(resp: egui::Response) -> egui::Response {
 	resp
 }
 
-/// A checkbox with the pointing hand over it, like the browser interface's.
-pub fn check(ui: &mut egui::Ui, checked: &mut bool, text: impl Into<egui::WidgetText>) -> egui::Response {
-	hand(ui.checkbox(checked, text.into()))
+/// A checkbox like the browser's (`.dlg .check`): a box that turns blue with a white check, the text beside it, and the
+/// pointing hand over both.
+pub fn check(ui: &mut egui::Ui, checked: &mut bool, text: &str) -> egui::Response {
+	const BOX: f32 = 14.0;
+	let enabled = ui.is_enabled();
+	let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(13.0), rgb(0xe0e0e0));
+	let size = vec2(BOX + if text.is_empty() { 0.0 } else { 6.0 + galley.size().x }, 22.0f32.max(galley.size().y));
+	let (rect, mut resp) = ui.allocate_exact_size(size, egui::Sense::click());
+	if resp.clicked() {
+		*checked = !*checked;
+		resp.mark_changed();
+	}
+	resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, *checked, text));
+	let resp = if enabled { hand(resp) } else { resp };
+	if ui.is_rect_visible(rect) {
+		let p = ui.painter();
+		let fade = if enabled { 1.0 } else { 0.45 };
+		let hot = enabled && (resp.hovered() || resp.has_focus());
+		let b = Rect::from_center_size(egui::pos2(rect.left() + BOX / 2.0, rect.center().y), vec2(BOX, BOX));
+		if *checked {
+			p.rect_filled(b, 3.0, rgb(if hot { 0x4a80cc } else { 0x3a6eb4 }).gamma_multiply(fade));
+			let c = b.center();
+			let tick = vec![c + vec2(-3.5, 0.2), c + vec2(-1.0, 2.8), c + vec2(3.8, -2.6)];
+			p.add(egui::Shape::line(tick, egui::Stroke::new(1.8, Color32::WHITE.gamma_multiply(fade))));
+		} else {
+			p.rect(b, 3.0, rgb(0x252533), egui::Stroke::new(1.0, rgb(if hot { 0x9a9ab0 } else { 0x6a6a80 }).gamma_multiply(fade)), egui::StrokeKind::Inside);
+		}
+		if !text.is_empty() {
+			let pos = egui::pos2(b.right() + 6.0, rect.center().y - galley.size().y / 2.0);
+			p.galley(pos, galley, rgb(0xe0e0e0).gamma_multiply(fade));
+		}
+	}
+	resp
+}
+
+/// A field's label (`.dlg .field label`).
+pub fn field_label(ui: &mut egui::Ui, text: &str) {
+	ui.label(egui::RichText::new(text).size(12.0).color(LABEL));
+}
+
+/// Help text under or beside a field (`.dlg .field .help`), wrapped to the room there is.
+pub fn help(ui: &mut egui::Ui, text: &str) -> egui::Response {
+	ui.add(egui::Label::new(egui::RichText::new(text).size(11.0).color(HELP)).wrap())
+}
+
+/// A field (`.dlg .field`): its label, what `add` puts below it, then help if there is any, and the room before the
+/// next field.
+pub fn field<R>(ui: &mut egui::Ui, label: &str, help_text: Option<&str>, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+	ui.scope(|ui| {
+		ui.spacing_mut().item_spacing.y = 4.0;
+		field_label(ui, label);
+		let r = add(ui);
+		if let Some(t) = help_text {
+			ui.add_space(-1.0);
+			help(ui, t);
+		}
+		ui.add_space(8.0);
+		r
+	})
+	.inner
+}
+
+/// A heading for a group of fields, with a line under it (the configuration editor's `h4`).
+pub fn section(ui: &mut egui::Ui, text: &str) {
+	ui.add_space(4.0);
+	let r = ui.label(egui::RichText::new(text).size(13.0).color(rgb(0xaaaaaa)));
+	let y = r.rect.bottom() + 3.0;
+	ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, rgb(0x333333)));
+	ui.add_space(8.0);
+}
+
+/// Buttons side by side of which one is chosen (`.segmented`).  True when the choice changed.
+pub fn segmented(ui: &mut egui::Ui, chosen: &mut usize, options: &[&str]) -> bool {
+	let font = FontId::proportional(13.0);
+	let galleys: Vec<_> = options.iter().map(|o| ui.painter().layout_no_wrap(o.to_string(), font.clone(), Color32::WHITE)).collect();
+	let w: f32 = galleys.iter().map(|g| g.size().x + 28.0).sum::<f32>() + (options.len() as f32 - 1.0);
+	let (rect, _) = ui.allocate_exact_size(vec2(w, 26.0), egui::Sense::hover());
+	let mut changed = false;
+	let mut x = rect.left();
+	let border = rgb(0x444444);
+	for (i, g) in galleys.into_iter().enumerate() {
+		let seg = Rect::from_min_size(egui::pos2(x, rect.top()), vec2(g.size().x + 28.0, rect.height()));
+		let resp = ui.interact(seg, ui.scope_id().with(("segmented", i)), egui::Sense::click());
+		resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), *chosen == i, options[i]));
+		let resp = hand(resp);
+		if resp.clicked() && *chosen != i {
+			*chosen = i;
+			changed = true;
+		}
+		let on = *chosen == i;
+		let corner = egui::CornerRadius {
+			nw: if i == 0 { 4 } else { 0 },
+			sw: if i == 0 { 4 } else { 0 },
+			ne: if i + 1 == options.len() { 4 } else { 0 },
+			se: if i + 1 == options.len() { 4 } else { 0 },
+		};
+		let fill = if on { rgb(0x2a5a9a) } else if resp.hovered() { rgb(0x34344a) } else { rgb(0x2a2a3a) };
+		ui.painter().rect_filled(seg, corner, fill);
+		let color = if on { Color32::WHITE } else { rgb(0xb8b8c8) };
+		ui.painter().galley(seg.center() - g.size() / 2.0, g, color);
+		x = seg.right();
+		if i + 1 < options.len() {
+			ui.painter().vline(x + 0.5, rect.y_range(), egui::Stroke::new(1.0, border));
+			x += 1.0;
+		}
+	}
+	ui.painter().rect_stroke(rect, 4.0, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+	changed
 }
 
 /// A combo box with the pointing hand over its button.

@@ -65,6 +65,9 @@ impl Overview {
 			});
 		} else {
 			b.label(RichText::new("Time scale").size(12.0).color(Color32::from_rgb(0xa8, 0xac, 0xc0)));
+			// As tall as the bar's buttons (its border adds 2 pixels to this).
+			b.spacing_mut().interact_size.y = 20.0;
+			b.spacing_mut().button_padding.y = 1.0;
 			theme::combo(&mut b, egui::ComboBox::from_id_salt("wf-scale").selected_text(RichText::new(scale_label(scale.levels)).size(12.0)), |ui| {
 				ui.label(RichText::new("Each column").small().color(theme::DIM));
 				for s in SCALES.iter().filter(|s| s.levels.len() == 1) {

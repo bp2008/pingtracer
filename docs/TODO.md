@@ -7,7 +7,8 @@ Features planned for later. Each entry says what is wanted and what is known so 
 Found by the user in the first egui build (December 2026). Fixed since: the dark title bar, button alignment, buttons
 and menus drawn like the web interface's (symbols as shapes, never from the emoji font), the hand pointer on
 clickable things, hover contrast, the selection color, and dialogs (sized to their content, scrolling beyond 88% of the
-window, with an always-visible close button). Still open:
+window, with an always-visible close button), and the dialogs' fields (labels, help text, inputs, checkboxes, the
+configuration editor's Hosts / program choice and program list). Still open:
 
 - **The LIVE strip's color bars** sometimes render gray where green was expected. Gray means a hop's replies are
   overdue (none for 2.5 ping intervals although it was answering). The native code matches the web interface's line
@@ -16,9 +17,6 @@ window, with an always-visible close button). Still open:
   a row, which the web interface shows too. Needs a case where the two differ: note the configuration and the hop
   when it happens again, and compare with a browser on the same data at the same time.
 - The selection color and the configuration context menu have not been checked on screen yet.
-- Dialog contents still use egui's own look in places: field labels (12 px #a8a8b8 in the web), text inputs
-  (#252533 with a #44445a border), the editor's Hosts / program choice (a segmented control in the web) and the
-  process picker's rows. Compare each dialog with the web interface's.
 - Go through every screen side by side with the web interface for other differences in spacing, colors, fonts and
   states (disabled, hovered, pressed, focused).
 

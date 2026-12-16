@@ -280,6 +280,8 @@ fn toolbar(ui: &mut egui::Ui, bar: Rect, pane: &Pane, st: &mut PaneState, cx: &m
 	let ui = &mut child;
 	ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
 	ui.spacing_mut().button_padding = vec2(6.0, 1.0);
+	// The combo box as tall as the buttons beside it (its border adds 2 pixels to this).
+	ui.spacing_mut().interact_size.y = BTN_H - 2.0;
 	let connected = cx.model.connected;
 	let guid = pane.guid.clone().unwrap_or_default();
 	// The configuration.

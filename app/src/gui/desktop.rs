@@ -142,7 +142,7 @@ impl ServerDialog {
 			ui.label(RichText::new(format!("● {text}")).color(color));
 			ui.add_space(6.0);
 			egui::Grid::new("server-grid").num_columns(2).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
-				ui.label("Port");
+				ui.label(RichText::new("Port").color(theme::LABEL));
 				ui.horizontal(|ui| {
 					let r = ui.add_enabled(web.is_some(), egui::TextEdit::singleline(&mut self.port_input).desired_width(70.0));
 					let p = self.port_input.trim().parse::<u64>().ok().filter(|p| *p <= 65535);
@@ -154,10 +154,10 @@ impl ServerDialog {
 							self.shown_port = 0;
 						}
 					}
-					ui.label(RichText::new("0 picks a free port.").small().color(theme::DIM));
+					ui.label(RichText::new("0 picks a free port.").size(11.0).color(theme::HELP));
 				});
 				ui.end_row();
-				ui.label("Network access");
+				ui.label(RichText::new("Network access").color(theme::LABEL));
 				ui.horizontal(|ui| {
 					ui.label(web.as_ref().and_then(|w| w["access"].as_str()).unwrap_or("—"));
 					if ui.add_enabled(web.is_some(), dialog_btn("Change…")).clicked() {
@@ -177,7 +177,7 @@ impl ServerDialog {
 			let running = matches!(state, "running" | "starting");
 			let mut command: Option<(&str, &str)> = None;
 			ui.horizontal(|ui| {
-				ui.label("State");
+				ui.label(RichText::new("State").color(theme::LABEL));
 				let text = if let Some((t, _)) = &self.busy {
 					t.clone()
 				} else if !supported {
@@ -228,7 +228,7 @@ impl ServerDialog {
 				None
 			};
 			if let Some(h) = help {
-				ui.add(egui::Label::new(RichText::new(h).small().color(theme::DIM)).wrap());
+				ui.add(egui::Label::new(RichText::new(h).size(11.0).color(theme::HELP)).wrap());
 			}
 			if ours && svc["exeMatches"] == false && svc["exe"].is_string() {
 				egui::Frame::new().fill(Color32::from_rgb(0x2a, 0x24, 0x10)).inner_margin(8).corner_radius(4).show(ui, |ui| {
@@ -470,9 +470,9 @@ impl StartupDialog {
 					n => format!("This window shows {n} configurations in panes."),
 				}
 			};
-			ui.label(RichText::new(shown_text).small().color(theme::DIM));
+			ui.label(RichText::new(shown_text).size(11.0).color(theme::HELP));
 			ui.horizontal(|ui| {
-				ui.label("Shortcut name");
+				ui.label(RichText::new("Shortcut name").color(theme::LABEL));
 				ui.add(egui::TextEdit::singleline(&mut self.name).hint_text(&default_name).desired_width(300.0));
 				if ui.add_enabled(self.busy.is_none(), dialog_btn("Add to startup").tone(Tone::Primary)).clicked() {
 					let name = if self.name.trim().is_empty() { default_name.clone() } else { self.name.trim().to_string() };
@@ -515,7 +515,7 @@ impl StartupDialog {
 									});
 								});
 								let a = e["args"].as_str().unwrap_or("");
-								ui.label(RichText::new(if a.is_empty() { "(no arguments)" } else { a }).monospace().small().color(theme::DIM));
+								ui.label(RichText::new(if a.is_empty() { "(no arguments)" } else { a }).monospace().size(11.0).color(theme::HELP));
 								if e["thisExe"] == false {
 									ui.horizontal_wrapped(|ui| {
 										ui.label(RichText::new("Opens another copy of PingTracer:").color(theme::WARN));
@@ -538,7 +538,7 @@ impl StartupDialog {
 						self.error = e;
 					}
 				}
-				ui.label(RichText::new("To monitor from the moment the computer starts, even before anyone signs in, install the background service (Settings, Web interface & service).").small().color(theme::DIM));
+				ui.label(RichText::new("To monitor from the moment the computer starts, even before anyone signs in, install the background service (Settings, Web interface & service).").size(11.0).color(theme::HELP));
 			});
 			if !self.error.is_empty() {
 				ui.colored_label(theme::ERROR, &self.error);
@@ -551,7 +551,7 @@ impl StartupDialog {
 						ui.end_row();
 					}
 				});
-				ui.add(egui::Label::new(RichText::new("Shortcuts made for PingTracer 2 work too. Every PingTracer window uses the same configurations and data: the first one open monitors, and the others show its graphs. When it closes, another takes over.").small().color(theme::DIM)).wrap());
+				ui.add(egui::Label::new(RichText::new("Shortcuts made for PingTracer 2 work too. Every PingTracer window uses the same configurations and data: the first one open monitors, and the others show its graphs. When it closes, another takes over.").size(11.0).color(theme::HELP)).wrap());
 			});
 		});
 		if let Some((file, name, old)) = self.confirm_replace.clone() {
