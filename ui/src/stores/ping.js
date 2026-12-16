@@ -2,7 +2,6 @@ import { defineStore } from 'pinia';
 import { ref, computed, shallowRef } from 'vue';
 import socket from '@/library/WebSocketService';
 import dataStore from '@/library/DataStore';
-import { isDesktop, desktopStatus } from '@/library/desktop';
 
 /** How long an error notice stays on screen. */
 const ERROR_TOAST_MS = 8000;
@@ -90,8 +89,6 @@ export const usePingStore = defineStore('ping', () =>
 	const webServer = ref(null);
 	/** The choices for where the web interface listens: [{ entry, text, chosen }]. */
 	const netInterfaces = ref(null);
-	/** The window's situation and the background service's (see desktop.js), refreshed every few seconds. */
-	const desktop = ref(null);
 
 	const runningCount = computed(() => Object.values(statuses.value).filter(s => s.isRunning).length);
 
@@ -188,19 +185,8 @@ export const usePingStore = defineStore('ping', () =>
 			socket.on('error', (m) => showError(m.message));
 			// Make sure the data store is instantiated so it hears session messages.
 			void dataStore;
-			if (isDesktop)
-			{
-				refreshDesktop();
-				setInterval(refreshDesktop, 3000);
-			}
 		}
 		socket.connect();
-	}
-
-	async function refreshDesktop()
-	{
-		try { desktop.value = await desktopStatus(); }
-		catch (err) { console.error('desktop_status', err); }
 	}
 
 	/** Changes where the web interface listens: a port (0 picks a free one) and/or interface entries. */
@@ -281,7 +267,7 @@ export const usePingStore = defineStore('ping', () =>
 	return {
 		connected, configurations, configurationsLoaded, defaultGuid, statuses, logMessages, errors, settings, history,
 		sessionsByChannel, channelErrors, runningCount, features, processFlows, processes, local, headless, webServer, netInterfaces,
-		desktop, refreshDesktop, setWebServer, listNetInterfaces,
+		setWebServer, listNetInterfaces,
 		connect, disconnect, subscribe, statusOf, configOf, sessionsOf, start, stop, saveConfig, deleteConfig, setConfigurationOrder, setPingInterval,
 		saveSettings, listHistory, listProcesses, dismissError, showError,
 	};

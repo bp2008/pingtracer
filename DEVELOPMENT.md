@@ -4,15 +4,15 @@ This file is for people working on PingTracer's code.  If you just want to use P
 
 ## Branches
 
-- `master`: PingTracer 3 on [Tauri](https://tauri.app/) 2.  New work goes here.
-- `egui`: PingTracer 3 with a native window drawn by [egui](https://github.com/emilk/egui) instead of Tauri's webview (see [docs/native-ui.md](docs/native-ui.md)).  This file describes that branch.
+- `master`: PingTracer 3, with a native window drawn by [egui](https://github.com/emilk/egui) (see [docs/native-ui.md](docs/native-ui.md)).  New work goes here.
+- `tauri`: PingTracer 3 up to 3.0.0-a1, whose window was the web interface in a [Tauri](https://tauri.app/) 2 webview.  Kept for reference; no longer developed.
 - `net462`: PingTracer 2.x, which must keep targeting .NET Framework 4.6.2 for older Windows installations.  Contributions based on 2.x go there.
 
 ## PingTracer 3
 
 PingTracer 3 is a Rust program with two user interfaces that show the same thing: its own window, drawn with egui and OpenGL (`app/src/gui/`), and a Vue web interface (`ui/`) that its web server gives to browsers.  Both are clients of the same hub and use the same messages.  The program is a single executable with no runtime to install.
 
-PingTracer 3 began as a C# (.NET 10) program, which is in `master`'s history; a Tauri port replaced it and kept its data folder format (`settings.cfg`, `hosts.cfg`, `.ptrc` graph data, `Logs/`, and the lock files), and this branch replaces Tauri's webview with the native window.
+PingTracer 3 began as a C# (.NET 10) program, which is in `master`'s history.  A Tauri port replaced it and kept its data folder format (`settings.cfg`, `hosts.cfg`, `.ptrc` graph data, `Logs/`, and the lock files), and after 3.0.0-a1 the native egui window replaced Tauri's webview (the `tauri` branch keeps that version).
 
 Not ported yet: https for the web interface, installing the background service on Linux (a systemd unit), and pinging on macOS (pings there are reported as lost until it is written).
 
@@ -24,9 +24,9 @@ In portable mode (when the current directory has a `pt3` folder, or holds an old
 
 ### Web interface and background service
 
-PingTracer also serves its user interface to browsers, at `http://localhost:8010/` by default.  The **Web interface & service** button in PingTracer's settings shows the address and sets the port and the network access: only this computer by default, or all network interfaces, or particular network adapters.  The web interface has no password, so the dialog warns to only allow access from networks you trust.  Only PingTracer's own window can change these settings, never a browser.
+PingTracer also serves its user interface to browsers, at `http://localhost:8010/` by default.  **Web interface & service** in PingTracer's main menu shows the address and sets the port and the network access: only this computer by default, or all network interfaces, or particular network adapters.  The web interface has no password, so the dialog warns to only allow access from networks you trust.  Only PingTracer's own window can change these settings, never a browser.
 
-The same button installs PingTracer as a **Windows service**, which monitors from the moment the computer starts, whether or not anyone is signed in, and restarts by itself if it fails.  While a PingTracer window is monitoring, the service waits, and it takes over when that window closes; windows opened while the service monitors are its clients and work as before.  The service runs the executable from where it was when installed, with the data folder of the person who installed it.  Installing, uninstalling and moving the service need administrator rights (a UAC prompt); that person may start and stop it without one, for example to replace `PingTracer.exe` with a new version.  A window started from a different copy of PingTracer than the one the service runs offers to move the service to that copy.
+The same dialog installs PingTracer as a **Windows service**, which monitors from the moment the computer starts, whether or not anyone is signed in, and restarts by itself if it fails.  While a PingTracer window is monitoring, the service waits, and it takes over when that window closes; windows opened while the service monitors are its clients and work as before.  The service runs the executable from where it was when installed, with the data folder of the person who installed it.  Installing, uninstalling and moving the service need administrator rights (a UAC prompt); that person may start and stop it without one, for example to replace `PingTracer.exe` with a new version.  When the service runs a different copy of PingTracer than the window's, the dialog offers to move the service to the window's copy.
 
 The service is the same executable started with `--service`.  Run that way from a terminal (on any platform), PingTracer runs without a window until Ctrl+C, and windows for the same data folder connect to it.
 
@@ -34,7 +34,7 @@ The service is the same executable started with `--service`.  Run that way from 
 
 Any number of PingTracer windows (and the service) can run at once with the same data folder.  The first one holds the data folder's lock (`PingTracer.lock`) and monitors: it pings, saves the data and runs the web interface.  The others show its graphs through a named pipe (a Unix socket on Linux).  When the one that monitors closes or crashes, one of the others takes the lock within a moment and monitors in its place; configurations that were running keep running.
 
-Each window can show its own configurations in its own panes, at its own place on the screen, and can show only the graphs (the ⛶ button or the G key; point at the top edge of the window to move it or bring the controls back, or press G or Esc).  When the window of the PingTracer that monitors closes, it saves its position and what it shows (the overview, the panes and their layout, or one graph, and graphs only), and the next window opened without arguments shows the same; the background service saves those of the window that closes.  The **Startup** button in the settings shows the command line that opens a window like the current one, and adds it to the Startup folder (`~/.config/autostart` on Linux) so it opens when you sign in.  For a layout of several windows, add a shortcut from each.  It also lists the startup shortcuts that open PingTracer, including those made for PingTracer 2, to try, update, point at this copy, or remove.
+Each window can show its own configurations in its own panes, at its own place on the screen, and can show only the graphs (the ⛶ button or the G key; point at the top edge of the window to move it or bring the controls back, or press G or Esc).  When the window of the PingTracer that monitors closes, it saves its position and what it shows (the overview, the panes and their layout, or one graph, and graphs only), and the next window opened without arguments shows the same; the background service saves those of the window that closes.  **Startup options** in the main menu shows the command line that opens a window like the current one, and adds it to the Startup folder (`~/.config/autostart` on Linux) so it opens when you sign in.  For a layout of several windows, add a shortcut from each.  It also lists the startup shortcuts that open PingTracer, including those made for PingTracer 2, to try, update, point at this copy, or remove.
 
 ### Pinging on Linux
 
@@ -72,7 +72,7 @@ The web interface: run `npm run dev` in `ui/` (the Vite development server, whic
 Environment variables for development:
 
 - `PINGTRACER_WWW` (such as `ui\dist`) makes the web server serve the files from that folder instead of those embedded in the executable.
-- `PINGTRACER_STARTUP_FOLDER` makes the Startup dialog use that folder instead of the real Startup folder, for testing startup shortcuts.
+- `PINGTRACER_STARTUP_FOLDER` makes the Startup options dialog use that folder instead of the real Startup folder, for testing startup shortcuts.
 - `PINGTRACER_WEB_PORT` does the same as `--port`, so that a second copy with its own data folder can run beside the usual one.
 - `PINGTRACER_FPS` makes the window log how many frames it draws a second, and how long its own code takes for each, every 10 seconds.
 

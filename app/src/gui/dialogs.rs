@@ -23,6 +23,8 @@ pub struct Dialogs {
 	pub log: bool,
 	pub log_height: f32,
 	log_stick: bool,
+	/// Why the log file could not be opened, shown for a few seconds.
+	log_error: Option<(String, Instant)>,
 	pub help: bool,
 	settings: Option<SettingsForm>,
 	editor: Option<Editor>,
@@ -34,7 +36,7 @@ pub struct Dialogs {
 
 impl Default for Dialogs {
 	fn default() -> Self {
-		Dialogs { desktop: None, log: false, log_height: 190.0, log_stick: true, help: false, settings: None, editor: None, history: None, opened_history: None, saving: None }
+		Dialogs { desktop: None, log: false, log_height: 190.0, log_stick: true, log_error: None, help: false, settings: None, editor: None, history: None, opened_history: None, saving: None }
 	}
 }
 
@@ -188,14 +190,31 @@ impl Dialogs {
 		ui.painter().rect_filled(header, 0.0, Color32::from_rgb(0x17, 0x17, 0x1f));
 		ui.painter().hline(header.x_range(), header.bottom() - 0.5, egui::Stroke::new(1.0, Color32::from_rgb(0x23, 0x23, 0x2f)));
 		let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(header.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+		// Narrow windows: shorter labels, and no count.
+		let w = header.width();
+		let log_dir = model.settings.as_ref().map(|s| s.log_directory.clone()).filter(|d| !d.is_empty()).map(std::path::PathBuf::from).or_else(crate::logger::directory);
+		if self.log_error.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(6)) {
+			self.log_error = None;
+		}
 		bar.horizontal_centered(|ui| {
 			ui.spacing_mut().item_spacing.x = 10.0;
 			ui.label(RichText::new("Event log").size(12.0).strong().color(Color32::from_rgb(0xd0, 0xd0, 0xdc)));
-			ui.label(RichText::new(format!("{} entries", model.log.len())).size(12.0).color(Color32::from_rgb(0x6c, 0x6c, 0x7c)));
+			if let Some((e, _)) = &self.log_error {
+				ui.add(egui::Label::new(RichText::new(e).size(12.0).color(theme::ERROR)).truncate()).on_hover_text(e);
+			} else if w >= 330.0 {
+				ui.label(RichText::new(format!("{} entries", model.log.len())).size(12.0).color(Color32::from_rgb(0x6c, 0x6c, 0x7c)));
+			}
 			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 				ui.spacing_mut().item_spacing.x = 4.0;
 				if ui.add(Btn::icon(theme::Icon::Cross).named("Close the event log").tone(Tone::Bare).size(14.0).height(20.0).min_width(22.0)).on_hover_text("Close (L)").clicked() {
 					self.log = false;
+				}
+				let label = if w >= 420.0 { "Open log file" } else { "Log file" };
+				let hover = "Open this month's log file (all of PingTracer's messages, kept for months) in the text editor";
+				if ui.add_enabled(log_dir.is_some(), Btn::new(label).named("Open log file").tone(Tone::Bare).size(12.0).height(20.0)).on_hover_text(hover).clicked() {
+					if let Err(e) = log_dir.as_deref().ok_or_else(|| "No log folder.".to_string()).and_then(open_newest_log) {
+						self.log_error = Some((e, Instant::now()));
+					}
 				}
 				if ui.add(Btn::new("Copy").tone(Tone::Bare).size(12.0).height(20.0)).on_hover_text("Copy the whole log").clicked() {
 					let text: Vec<&str> = model.log.iter().map(String::as_str).collect();
@@ -212,8 +231,22 @@ impl Dialogs {
 		egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
 			ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
 			ui.set_width(ui.available_width() - 8.0);
+			// Narrow: the text follows the time and wraps to the left edge (a column for the time would leave it no room).
+			let narrow = ui.available_width() < stamp_w * 2.4;
 			for line in &model.log {
 				let (stamp, text) = split_stamp(line);
+				if narrow {
+					// One text in two colors, so that its lines are evenly spaced.
+					let mut job = egui::text::LayoutJob::default();
+					let fmt = |color| egui::TextFormat { font_id: font.clone(), color, ..Default::default() };
+					if !stamp.is_empty() {
+						job.append(stamp, 0.0, fmt(Color32::from_rgb(0x6c, 0x6c, 0x7c)));
+						job.append(" ", 0.0, fmt(Color32::from_rgb(0x6c, 0x6c, 0x7c)));
+					}
+					job.append(text, 0.0, fmt(log_color(text)));
+					ui.add(egui::Label::new(job).wrap());
+					continue;
+				}
 				ui.horizontal_top(|ui| {
 					if !stamp.is_empty() {
 						ui.allocate_ui_with_layout(vec2(stamp_w, 0.0), egui::Layout::left_to_right(egui::Align::Min), |ui| {
@@ -861,6 +894,22 @@ pub(super) fn confirm(ctx: &egui::Context, question: &str, yes: &str) -> Option<
 		});
 	});
 	answer
+}
+
+/// Opens the newest log file (`PingTracer_yyyy_MM.txt`) in the folder with the program that opens text files.
+fn open_newest_log(folder: &std::path::Path) -> Result<(), String> {
+	let newest = std::fs::read_dir(folder)
+		.map_err(|e| format!("Unable to read {}: {e}", folder.display()))?
+		.flatten()
+		.filter(|f| {
+			let n = f.file_name().to_string_lossy().to_lowercase();
+			n.starts_with("pingtracer_") && n.ends_with(".txt")
+		})
+		.filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f.path())))
+		.max_by_key(|(t, _)| *t)
+		.map(|(_, p)| p)
+		.ok_or_else(|| format!("No log file in {}.", folder.display()))?;
+	crate::host::shell_open(&newest.to_string_lossy())
 }
 
 /// Splits a log line into its timestamp ("2026-11-22 14:03:05" or a time alone) and text.

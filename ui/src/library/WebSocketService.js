@@ -1,6 +1,5 @@
 /**
- * Connection to the PingTracer server: a WebSocket, or Tauri IPC inside the PingTracer application (which passes the
- * messages on to the background service when that monitors).
+ * Connection to the PingTracer server: a WebSocket.
  *
  * Control plane: JSON text frames, dispatched to listeners by their `type` field.
  * Data plane: binary frames.  Live ping batches are handed to the `live` listeners as a DataView (parsed by the
@@ -24,9 +23,6 @@ const QUERY_TIMEOUT_MS = 30000;
 /** How long the last subscription to a channel lingers after it ends (see subscribe). */
 const UNSUBSCRIBE_DELAY_MS = 1000;
 
-/** True inside the PingTracer application (Tauri), which talks to the page over IPC instead of a WebSocket. */
-const isTauri = typeof window !== 'undefined' && !!window.__TAURI_INTERNALS__;
-
 function clientClock()
 {
 	return performance.timeOrigin + performance.now();
@@ -37,9 +33,6 @@ class PingTracerSocket
 	constructor()
 	{
 		this.ws = null;
-		/** The Tauri IPC connection: { invoke, client, outbox, sending }, while connected that way. */
-		this.tauri = null;
-		this.tauriConnecting = false;
 		this.listeners = new Map();
 		this.reconnectTimer = null;
 		this.reconnectDelay = 500;
@@ -61,11 +54,6 @@ class PingTracerSocket
 	connect()
 	{
 		this.shouldConnect = true;
-		if (isTauri)
-		{
-			this._connectTauri();
-			return;
-		}
 		if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING))
 			return;
 		const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -84,71 +72,6 @@ class PingTracerSocket
 		ws.onerror = () => { /* onclose follows */ };
 	}
 
-	/**
-	 * Connects through Tauri's IPC when the page runs inside the PingTracer application: the same messages as over the
-	 * WebSocket, received through an IPC channel (JSON arrives as an object, binary frames as an ArrayBuffer) and sent with
-	 * the `send` command.
-	 */
-	async _connectTauri()
-	{
-		if (this.tauri || this.tauriConnecting) return;
-		this.tauriConnecting = true;
-		const early = [];
-		let ready = false;
-		let conn = null;
-		try
-		{
-			const { invoke, Channel } = await import('@tauri-apps/api/core');
-			const channel = new Channel();
-			// Messages sent before `connect` returns are handled after onopen, as over a WebSocket.  Those of an earlier
-			// connection (that ended) are ignored.
-			channel.onmessage = (data) =>
-			{
-				if (!ready) early.push(data);
-				else if (this.tauri === conn) this._onFrame(data);
-			};
-			const client = await invoke('connect', { onMessage: channel });
-			conn = { invoke, client, outbox: [], sending: false };
-			this.tauri = conn;
-		}
-		catch (err)
-		{
-			console.error('Unable to connect to PingTracer', err);
-			this.tauriConnecting = false;
-			if (this.shouldConnect) this._scheduleReconnect();
-			return;
-		}
-		this.tauriConnecting = false;
-		this._onOpen();
-		ready = true;
-		for (const data of early) this._onFrame(data);
-	}
-
-	/** Sends the queued messages in one call, after the previous call has finished, so they arrive in order. */
-	async _flushTauri()
-	{
-		const t = this.tauri;
-		if (!t || t.sending || t.outbox.length === 0) return;
-		t.sending = true;
-		const messages = t.outbox;
-		t.outbox = [];
-		let alive = true;
-		try { alive = await t.invoke('send', { client: t.client, messages }); }
-		catch (err) { console.error('Failed to send to PingTracer', err); }
-		t.sending = false;
-		// The connection is gone (PingTracer switched to or from the background service, which restarted): connect again.
-		if (!alive && this.tauri === t) { this._tauriLost(); return; }
-		if (t.outbox.length > 0) this._flushTauri();
-	}
-
-	/** The Tauri connection ended: the background service stopped or restarted, or PingTracer switched to or from it. */
-	_tauriLost()
-	{
-		if (!this.tauri) return;
-		this.tauri = null;
-		this._onClose();
-	}
-
 	_onOpen()
 	{
 		this.connected = true;
@@ -159,28 +82,18 @@ class PingTracerSocket
 		this._startClockSync();
 	}
 
-	/** A message from the server: an ArrayBuffer (binary frame), JSON text, or (over Tauri IPC) an object. */
+	/** A message from the server: an ArrayBuffer (binary frame) or JSON text. */
 	_onFrame(data)
 	{
-		if (Array.isArray(data)) data = new Uint8Array(data).buffer;
-		else if (ArrayBuffer.isView(data)) data = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
 		if (data instanceof ArrayBuffer)
 		{
 			try { this._handleBinary(data); }
 			catch (err) { console.error('Failed to decode binary frame', err); }
 			return;
 		}
-		let msg = data;
-		if (typeof data === 'string')
-		{
-			try { msg = JSON.parse(data); }
-			catch (err) { console.error('Bad JSON frame', err); return; }
-		}
-		if (msg.type === 'connectionLost')
-		{
-			this._tauriLost();
-			return;
-		}
+		let msg;
+		try { msg = JSON.parse(data); }
+		catch (err) { console.error('Bad JSON frame', err); return; }
 		if (msg.type === 'time')
 			this._handleTime(msg);
 		else if (msg.type === 'hello' || msg.type === 'status')
@@ -210,13 +123,6 @@ class PingTracerSocket
 		clearTimeout(this.reconnectTimer);
 		this.reconnectTimer = null;
 		if (this.ws) this.ws.close();
-		if (this.tauri)
-		{
-			const t = this.tauri;
-			this.tauri = null;
-			t.invoke('disconnect', { client: t.client }).catch(() => { });
-			this._onClose();
-		}
 	}
 
 	_scheduleReconnect()
@@ -225,21 +131,13 @@ class PingTracerSocket
 		this.reconnectTimer = setTimeout(() =>
 		{
 			this.reconnectTimer = null;
-			// Inside the application, connecting is cheap (no network), and the background service restarts within seconds.
-			this.reconnectDelay = Math.min(this.reconnectDelay * 1.6, isTauri ? 2000 : 10000);
+			this.reconnectDelay = Math.min(this.reconnectDelay * 1.6, 10000);
 			this.connect();
 		}, this.reconnectDelay);
 	}
 
 	send(obj)
 	{
-		if (this.tauri)
-		{
-			this.tauri.outbox.push(JSON.stringify(obj));
-			// Messages sent in the same task go together in one call.
-			if (this.tauri.outbox.length === 1) queueMicrotask(() => this._flushTauri());
-			return true;
-		}
 		if (this.ws && this.ws.readyState === WebSocket.OPEN)
 		{
 			this.ws.send(JSON.stringify(obj));

@@ -235,6 +235,8 @@ impl App {
 		} else if let Some(v) = app.prefs.get("view").and_then(Value::as_str) {
 			app.view = if v == "panes" { View::Panes } else { View::Overview };
 		}
+		// Opened on another view: back goes to the overview.
+		app.history.start(&app.view);
 		app
 	}
 
@@ -886,6 +888,14 @@ struct ViewHistory {
 impl ViewHistory {
 	const MAX: usize = 50;
 
+	/// The first view: anything but the overview has the overview to go back to.
+	fn start(&mut self, first: &View) {
+		if *first != View::Overview {
+			self.back = vec![View::Overview];
+		}
+		self.last = Some(first.clone());
+	}
+
 	/// Notes the view shown now: a new one (not gone to by `go`) ends the way forward.
 	fn record(&mut self, now: &View) {
 		if self.last.as_ref() == Some(now) {
@@ -1177,6 +1187,17 @@ mod tests {
 		h.record(&View::Overview);
 		h.record(&View::Panes);
 		assert_eq!(h.go(&View::Panes, false, &all), None);
+		// A window opened on its panes goes back to the overview.
+		let mut h = ViewHistory::default();
+		h.start(&View::Panes);
+		h.record(&View::Panes);
+		assert_eq!(h.go(&View::Panes, true, &all), Some(View::Overview));
+		let mut h = ViewHistory::default();
+		h.start(&View::Overview);
+		assert_eq!(h.go(&View::Overview, true, &all), None);
+		let mut h = ViewHistory::default();
+		h.record(&View::Overview);
+		h.record(&View::Panes);
 		// A deleted configuration's graph is skipped.
 		assert_eq!(h.go(&View::Panes, true, &|v: &View| *v != View::Overview), None);
 	}

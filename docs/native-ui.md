@@ -1,6 +1,6 @@
 # The native window (egui)
 
-On the `egui` branch, PingTracer's window is drawn by [egui](https://github.com/emilk/egui) through OpenGL instead of
+Since 3.0.0-a2, PingTracer's window is drawn by [egui](https://github.com/emilk/egui) through OpenGL instead of
 being a web page in Tauri's webview. Everything else is unchanged: the hub, the ping sessions, storage, the web server
 (which still gives browsers the Vue interface in `ui/`), the local link between PingTracer instances, and the
 Windows service.
@@ -12,7 +12,7 @@ them on this PC (Windows 11, release builds):
 
 | | Executable | Working set | CPU, idle window | Threads | Runs in a browser |
 |---|---|---|---|---|---|
-| Tauri (PingTracer 3 today) | 6.5 MB | 230–300 MB (7 processes) | — | 200+ | yes (it is a web page) |
+| Tauri (3.0.0-a1) | 6.5 MB | 230–300 MB (7 processes) | — | 200+ | yes (it is a web page) |
 | GPUI | 7.5 MB | — | 2.7% of a core | 32–42 | experimental |
 | egui, wgpu renderer | — | 265 MB | — | — | yes (WebGL/WebGPU) |
 | **egui, OpenGL renderer** | **4.8 MB** | **84 MB** | **0.6% of a core** | **~16** | **yes (WebGL)** |
@@ -38,7 +38,7 @@ over three runs of each.
 
 | | Executable | Window shown after | Processes | Working set | Private | Threads | CPU (one core = 100%) |
 |---|---|---|---|---|---|---|---|
-| Tauri (master) | 6.5 MB | 182–253 ms | 7 | 403–417 MB | 297–317 MB | 211–239 | 14.8–16.9% |
+| Tauri (3.0.0-a1) | 6.5 MB | 182–253 ms | 7 | 403–417 MB | 297–317 MB | 211–239 | 14.8–16.9% |
 | egui | 9.3 MB | 53–194 ms | 1 | 91 MB | 101–102 MB | 18–19 | 0.4–1.0% |
 
 Measured once at 152 MB working set (all other runs 91–93 MB); I could not reproduce that. Over 2.5 minutes the
@@ -49,7 +49,7 @@ egui build used 1.1–2.3% of a core.
 
 | | Executable | Processes | Resident memory | Threads | CPU |
 |---|---|---|---|---|---|
-| Tauri (master) | 7.0 MB | 3 | 651 MB (302 MB anonymous) | 69 | 230% |
+| Tauri (3.0.0-a1) | 7.0 MB | 3 | 651 MB (302 MB anonymous) | 69 | 230% |
 | egui | 14.0 MB | 1 | 129 MB (43 MB anonymous) | 21 | 16% |
 
 Frames drawn while a live graph scrolls: 5 a second (measured with `PINGTRACER_FPS`). Earlier, a pulsing LIVE dot
