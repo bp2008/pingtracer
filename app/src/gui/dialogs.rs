@@ -6,7 +6,7 @@ use super::format::{self, MAX_INTERVAL_MS, MIN_INTERVAL_MS, SLIDER_MAX, SLIDER_M
 use super::model::{Config, Model, ServerSettings};
 use super::prefs::Prefs;
 use super::theme::{self, Btn, Tone};
-use eframe::egui::{self, Color32, RichText, Sense, vec2};
+use eframe::egui::{self, Color32, RichText, Sense, pos2, vec2};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -183,35 +183,48 @@ impl Dialogs {
 		}
 		model.log_unread = 0;
 		model.log_has_problem = false;
-		let inner = egui::Rect::from_min_max(rect.min + vec2(6.0, 7.0), rect.max - vec2(6.0, 2.0));
-		let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
-		let ui = &mut child;
-		ui.horizontal(|ui| {
-			ui.label(RichText::new("Event log").strong());
-			ui.label(RichText::new(format!("{} lines", model.log.len())).size(11.0).color(theme::HELP));
+		// `.log-header`: a slim bar.
+		let header = egui::Rect::from_min_max(rect.min + vec2(0.0, 5.0), pos2(rect.right(), rect.top() + 27.0));
+		ui.painter().rect_filled(header, 0.0, Color32::from_rgb(0x17, 0x17, 0x1f));
+		ui.painter().hline(header.x_range(), header.bottom() - 0.5, egui::Stroke::new(1.0, Color32::from_rgb(0x23, 0x23, 0x2f)));
+		let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(header.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+		bar.horizontal_centered(|ui| {
+			ui.spacing_mut().item_spacing.x = 10.0;
+			ui.label(RichText::new("Event log").size(12.0).strong().color(Color32::from_rgb(0xd0, 0xd0, 0xdc)));
+			ui.label(RichText::new(format!("{} entries", model.log.len())).size(12.0).color(Color32::from_rgb(0x6c, 0x6c, 0x7c)));
 			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-				if ui.add(Btn::icon(theme::Icon::Cross).named("Close the event log").tone(Tone::Bare).size(16.0).min_width(24.0)).on_hover_text("Close (L)").clicked() {
+				ui.spacing_mut().item_spacing.x = 4.0;
+				if ui.add(Btn::icon(theme::Icon::Cross).named("Close the event log").tone(Tone::Bare).size(14.0).height(20.0).min_width(22.0)).on_hover_text("Close (L)").clicked() {
 					self.log = false;
 				}
-				if ui.add(Btn::new("Copy all").tone(Tone::Header).size(12.0).height(22.0)).clicked() {
+				if ui.add(Btn::new("Copy").tone(Tone::Bare).size(12.0).height(20.0)).on_hover_text("Copy the whole log").clicked() {
 					let text: Vec<&str> = model.log.iter().map(String::as_str).collect();
 					ui.ctx().copy_text(text.join("\n"));
 				}
 			});
 		});
-		let out = egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+		// `.log-body`: Consolas 12 px, a pixel between lines, wrapped lines indented past the time (`.log-line`).
+		let body = egui::Rect::from_min_max(pos2(rect.left() + 12.0, header.bottom() + 4.0), rect.max - vec2(4.0, 2.0));
+		let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
+		let ui = &mut child;
+		let font = egui::FontId::monospace(12.0);
+		let stamp_w = ui.fonts_mut(|f| f.glyph_width(&font, '0')) * 21.0;
+		egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+			ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+			ui.set_width(ui.available_width() - 8.0);
 			for line in &model.log {
 				let (stamp, text) = split_stamp(line);
-				ui.horizontal_wrapped(|ui| {
-					ui.spacing_mut().item_spacing.x = 8.0;
+				ui.horizontal_top(|ui| {
 					if !stamp.is_empty() {
-						ui.label(RichText::new(stamp).monospace().color(Color32::from_gray(110)));
+						ui.allocate_ui_with_layout(vec2(stamp_w, 0.0), egui::Layout::left_to_right(egui::Align::Min), |ui| {
+							ui.set_min_width(stamp_w);
+							ui.label(RichText::new(stamp).font(font.clone()).color(Color32::from_rgb(0x6c, 0x6c, 0x7c)));
+						});
 					}
-					ui.label(RichText::new(text).monospace().color(log_color(text)));
+					ui.add(egui::Label::new(RichText::new(text).font(font.clone()).color(log_color(text))).wrap());
 				});
 			}
 		});
-		let _ = out;
 	}
 
 	fn show_help(&mut self, ctx: &egui::Context) {

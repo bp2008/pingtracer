@@ -29,6 +29,8 @@ configuration list in a narrow pane's bar shrinking first, and the mouse's back 
 - **The web interface has none of the second round** (its toolbars move items into a menu only when they do not fit,
   it has no "Main Menu", its stacked panes do not zoom, scroll and select together, and the mouse's back and forward
   buttons do nothing in it). Left as it is for 3.0.0-a2: the browser interface is to be ported to egui later.
+- **A short pane's "Press Start" card** spills over the pane's own toolbar (seen with three panes stacked in a window
+  700 pixels tall): it should shrink, or drop its line of text, to fit.
 - **Not yet tried by hand** (background testing cannot reach them): the mouse's back and forward buttons, the questions
   before closing a dialog with unsaved changes, and a time scale chosen from the Overview menu.
 - **Popup menus and screen readers**: the accessibility rectangles of a popup menu's items are about 16 pixels off

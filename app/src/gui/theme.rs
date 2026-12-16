@@ -45,6 +45,22 @@ pub fn install_fonts(ctx: &egui::Context) {
 			list.insert(0, "system-ui".into());
 		}
 	}
+	// The log's font, as the browser interface's (`Consolas, monospace`): narrower and shorter than egui's own.
+	let mono: &[&str] = if cfg!(windows) {
+		&["C:\\Windows\\Fonts\\consola.ttf"]
+	} else {
+		&[
+			"/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+			"/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+			"/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+		]
+	};
+	if let Some(bytes) = mono.iter().find_map(|p| std::fs::read(p).ok()) {
+		fonts.font_data.insert("system-mono".into(), Arc::new(FontData::from_owned(bytes)));
+		if let Some(list) = fonts.families.get_mut(&FontFamily::Monospace) {
+			list.insert(0, "system-mono".into());
+		}
+	}
 	ctx.set_fonts(fonts);
 }
 
