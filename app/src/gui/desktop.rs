@@ -44,6 +44,8 @@ pub struct ServerDialog {
 	shown_port: u64,
 	choosing_access: Option<Vec<String>>,
 	access_error: String,
+	/// Asking whether to close with a port typed but not applied, or network access chosen but not saved.
+	confirm_discard: bool,
 	busy: Option<(String, Job<Result<String, String>>)>,
 	error: String,
 	copied: Option<Instant>,
@@ -58,6 +60,7 @@ impl ServerDialog {
 			shown_port: 0,
 			choosing_access: None,
 			access_error: String::new(),
+			confirm_discard: false,
 			busy: None,
 			error: String::new(),
 			copied: None,
@@ -257,7 +260,16 @@ impl ServerDialog {
 				}
 			});
 		});
-		keep && !close
+		// A port typed but not applied.
+		let typed = self.port_input.trim().parse::<u64>().ok();
+		let unsaved = web.is_some() && !self.port_input.trim().is_empty() && typed != web.as_ref().and_then(|w| w["port"].as_u64());
+		if close && !unsaved {
+			return false;
+		}
+		if super::dialogs::ask_discard(ctx, close, &mut self.confirm_discard, "Close without applying the port you typed?") {
+			return false;
+		}
+		keep
 	}
 
 	fn show_access(&mut self, ctx: &egui::Context, model: &mut Model, conn: &Connection) -> bool {
@@ -307,8 +319,16 @@ impl ServerDialog {
 				self.choosing_access = None;
 			}
 			Some(false) => self.choosing_access = None,
-			None if close => self.choosing_access = None,
-			None => {}
+			None => {
+				let mut saved: Vec<String> = items.iter().filter(|i| i["chosen"] == true).filter_map(|i| i["entry"].as_str().map(String::from)).collect();
+				let mut now = choice.clone();
+				saved.sort();
+				now.sort();
+				let unsaved = !items.is_empty() && now != saved;
+				if (close && !unsaved) || super::dialogs::ask_discard(ctx, close, &mut self.confirm_discard, "Discard your changes to the network access?") {
+					self.choosing_access = None;
+				}
+			}
 		}
 		true
 	}
@@ -372,6 +392,9 @@ pub struct StartupDialog {
 	error: String,
 	copied: Option<Instant>,
 	confirm_replace: Option<(String, String, String)>,
+	/// The shortcut name last added, and whether closing with a different one typed is being asked about.
+	added_name: String,
+	confirm_discard: bool,
 }
 
 impl StartupDialog {
@@ -389,6 +412,8 @@ impl StartupDialog {
 			error: String::new(),
 			copied: None,
 			confirm_replace: None,
+			added_name: String::new(),
+			confirm_discard: false,
 		};
 		d.refresh(ctx);
 		d
@@ -476,6 +501,7 @@ impl StartupDialog {
 				ui.add(egui::TextEdit::singleline(&mut self.name).hint_text(&default_name).desired_width(300.0));
 				if ui.add_enabled(self.busy.is_none(), dialog_btn("Add to startup").tone(Tone::Primary)).clicked() {
 					let name = if self.name.trim().is_empty() { default_name.clone() } else { self.name.trim().to_string() };
+					self.added_name = self.name.clone();
 					let a = args.clone();
 					act = Some(Box::new(move || host::startup_add(&name, &a).map(Some)));
 				}
@@ -538,7 +564,7 @@ impl StartupDialog {
 						self.error = e;
 					}
 				}
-				ui.label(RichText::new("To monitor from the moment the computer starts, even before anyone signs in, install the background service (Settings, Web interface & service).").size(11.0).color(theme::HELP));
+				ui.label(RichText::new("To monitor from the moment the computer starts, even before anyone signs in, install the background service (Main Menu, Web interface & service).").size(11.0).color(theme::HELP));
 			});
 			if !self.error.is_empty() {
 				ui.colored_label(theme::ERROR, &self.error);
@@ -570,7 +596,16 @@ impl StartupDialog {
 			self.error.clear();
 			self.busy = Some(Job::spawn(ctx, work));
 		}
-		keep && !(close && self.confirm_replace.is_none())
+		// A shortcut name typed, but not added.
+		let unsaved = !self.name.trim().is_empty() && self.name != self.added_name;
+		let close = close && self.confirm_replace.is_none();
+		if close && !unsaved {
+			return false;
+		}
+		if super::dialogs::ask_discard(ctx, close, &mut self.confirm_discard, "Close without adding the shortcut you named?") {
+			return false;
+		}
+		keep
 	}
 }
 

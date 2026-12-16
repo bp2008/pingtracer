@@ -245,13 +245,14 @@ struct Slide {
 }
 
 /// The view that graphs stacked in one column share (`Renderer::view_sync`): the zoom and the position, including a
-/// slide in progress (copied with its start time, so that the graphs slide in step).
+/// slide in progress (copied with its start time, so that the graphs slide in step), and the focus marker.
 #[derive(Clone, Copy, PartialEq)]
 pub struct ViewSync {
 	ms: i64,
 	live: bool,
 	right_col: i64,
 	slide: Option<Slide>,
+	focus_ms: Option<f64>,
 }
 
 /// The view on screen: its left edge in ms and ms per device column (fractional during a zoom animation).
@@ -679,11 +680,11 @@ impl Renderer {
 
 	/// What graphs that zoom and scroll together share (see `follow`).
 	pub fn view_sync(&self) -> ViewSync {
-		ViewSync { ms: self.ms, live: self.live, right_col: self.right_col, slide: self.slide }
+		ViewSync { ms: self.ms, live: self.live, right_col: self.right_col, slide: self.slide, focus_ms: self.focus_ms }
 	}
 
-	/// Shows what another graph of the same width shows: its zoom (animated from this graph's own view) and position.
-	/// The focus marker stays this graph's own.
+	/// Shows what another graph of the same width shows: its zoom (animated from this graph's own view), position and
+	/// focus marker.
 	pub fn follow(&mut self, v: &ViewSync, now: f64) {
 		if v.ms != self.ms {
 			let from = self.shown_view(now);
@@ -695,6 +696,7 @@ impl Renderer {
 		self.live = v.live;
 		self.right_col = v.right_col;
 		self.slide = v.slide;
+		self.focus_ms = v.focus_ms;
 		self.view_changed();
 	}
 
@@ -1957,6 +1959,15 @@ mod tests {
 		a.live = true;
 		b.follow(&a.view_sync(), now);
 		assert_eq!(b.visible_range(now + 5000.0), a.visible_range(now + 5000.0));
+		// A column selected in one is selected in the other, and unselected with it.
+		a.set_focus(Some(1_699_999_990_000.0), now);
+		assert!(b.view_sync() != a.view_sync());
+		b.follow(&a.view_sync(), now);
+		assert_eq!(b.focus_ms, Some(1_699_999_990_000.0));
+		assert!(!b.live);
+		a.set_focus(None, now);
+		b.follow(&a.view_sync(), now);
+		assert_eq!(b.focus_ms, None);
 	}
 
 	#[test]

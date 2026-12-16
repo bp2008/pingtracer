@@ -147,6 +147,8 @@ pub struct App {
 	gl: graph::Gl,
 	outcome: Arc<Mutex<Outcome>>,
 	view: View,
+	/// The views to go back and forward to (the mouse's back and forward buttons), and the view of the last frame.
+	history: ViewHistory,
 	root: Node,
 	/// False while the layout is one the window's command line gave, which is not saved.
 	persist_layout: bool,
@@ -191,6 +193,7 @@ impl App {
 			gl: Arc::new(Mutex::new(graph::GlShared::default())),
 			outcome,
 			view: View::Overview,
+			history: ViewHistory::default(),
 			root: saved_layout.unwrap_or_else(|| Node::pane(None)),
 			persist_layout: true,
 			layout_is_new,
@@ -530,7 +533,7 @@ impl App {
 				btn = btn.badge(unread.to_string());
 			}
 			let mut command = None;
-			theme::menu_button(ui, main_menu, btn, "Show only the graphs, the event log, settings and help", |ui| {
+			theme::menu_button(ui, main_menu, btn, "Show only the graphs, the event log, settings, the web interface, startup and help", |ui| {
 				use theme::{MenuIcon, menu_entry, menu_separator};
 				let icon = Color32::from_rgb(0xb8, 0xbc, 0xd8);
 				ui.add_space(4.0);
@@ -546,6 +549,12 @@ impl App {
 				if menu_entry(ui, true, MenuIcon::Glyph("⚙"), "Settings…", None, None).clicked() {
 					command = Some('s');
 				}
+				if menu_entry(ui, true, MenuIcon::Glyph("🌐"), "Web interface & service…", None, None).clicked() {
+					command = Some('w');
+				}
+				if menu_entry(ui, true, MenuIcon::Glyph("→"), "Startup options…", None, None).clicked() {
+					command = Some('u');
+				}
 				if menu_entry(ui, true, MenuIcon::Glyph("?"), "Graph controls and legend", None, Some("?")).clicked() {
 					command = Some('?');
 				}
@@ -557,7 +566,9 @@ impl App {
 			match command {
 				Some('g') => self.toggle_graphs_only(&ctx),
 				Some('l') => self.dialogs.toggle_log(&mut self.model),
-				Some('s') => self.dialogs.open_settings(&self.model),
+				Some('s') => self.dialogs.open_settings(&self.model, &self.prefs),
+				Some('w') => self.dialogs.desktop = Some(dialogs::Desktop::Server),
+				Some('u') => self.dialogs.desktop = Some(dialogs::Desktop::Startup),
 				Some('?') => self.dialogs.help = true,
 				_ => {}
 			}
@@ -687,7 +698,7 @@ impl App {
 		let mut all_actions: Vec<(u64, pane::Action)> = Vec::new();
 		let graphs_only = self.graphs_only;
 		// Panes stacked in one column zoom and scroll together; they all leave room for the LIVE strip if one has it.
-		let sync = self.model.settings.as_ref().is_none_or(|s| s.sync_stacked_panes);
+		let sync = sync_stacked_panes(&self.prefs);
 		let groups = if sync { stacked_groups(&panes) } else { Vec::new() };
 		let strip_ids: Vec<u64> = groups
 			.iter()
@@ -864,6 +875,51 @@ fn stacked_groups(panes: &[(Pane, Rect)]) -> Vec<Vec<u64>> {
 /// Which graph of a group of stacked panes the others follow, from each one's view now and when the group last matched:
 /// the first that changed since, else the first that was in the group then (a new one takes the group's view), else the
 /// first.
+/// The views gone back and forward between, like a browser's history.
+#[derive(Default)]
+struct ViewHistory {
+	back: Vec<View>,
+	forward: Vec<View>,
+	last: Option<View>,
+}
+
+impl ViewHistory {
+	const MAX: usize = 50;
+
+	/// Notes the view shown now: a new one (not gone to by `go`) ends the way forward.
+	fn record(&mut self, now: &View) {
+		if self.last.as_ref() == Some(now) {
+			return;
+		}
+		if let Some(prev) = self.last.replace(now.clone()) {
+			self.back.push(prev);
+			if self.back.len() > Self::MAX {
+				self.back.remove(0);
+			}
+			self.forward.clear();
+		}
+	}
+
+	/// The view to go to, back or forward, skipping views that are gone (a deleted configuration's graph).
+	fn go(&mut self, now: &View, back: bool, exists: &dyn Fn(&View) -> bool) -> Option<View> {
+		let (from, to) = if back { (&mut self.back, &mut self.forward) } else { (&mut self.forward, &mut self.back) };
+		while let Some(v) = from.pop() {
+			if &v != now && exists(&v) {
+				to.push(now.clone());
+				self.last = Some(v.clone());
+				return Some(v);
+			}
+		}
+		None
+	}
+}
+
+/// Panes one above the other zoom and scroll together (a setting of this computer's windows: the server keeps no
+/// such setting, so that a window gets it whatever the version of the PingTracer it connects to).
+pub(crate) fn sync_stacked_panes(prefs: &Prefs) -> bool {
+	prefs.get("syncStackedPanes").and_then(Value::as_bool).unwrap_or(true)
+}
+
 fn leader_of<T: PartialEq + Copy>(views: &[(T, Option<T>)]) -> usize {
 	views
 		.iter()
@@ -940,11 +996,36 @@ impl eframe::App for App {
 }
 
 impl App {
+	/// The mouse's back and forward buttons (and a keyboard's) go between the views shown: from a graph opened from the
+	/// overview back to the overview, and forward to the graph again.  Not while a dialog is open.
+	fn back_and_forward(&mut self, ctx: &egui::Context) {
+		self.history.record(&self.view);
+		let (back, forward) = ctx.input(|i| {
+			(
+				i.pointer.button_pressed(egui::PointerButton::Extra1) || i.key_pressed(egui::Key::BrowserBack),
+				i.pointer.button_pressed(egui::PointerButton::Extra2) || i.key_pressed(egui::Key::BrowserForward),
+			)
+		});
+		if !(back || forward) || self.dialogs.modal_open() || self.server.is_some() || self.startup.is_some() {
+			return;
+		}
+		let model = &self.model;
+		let exists = |v: &View| match v {
+			View::Config(g) => model.config(g).is_some(),
+			_ => true,
+		};
+		if let Some(v) = self.history.go(&self.view, back, &exists) {
+			self.view = v;
+			ctx.request_repaint();
+		}
+	}
+
 	fn frame(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
 		let ctx = ui.ctx().clone();
 		self.handle_events(&ctx);
 		self.track_window(&ctx, frame);
 		self.global_keys(&ctx);
+		self.back_and_forward(&ctx);
 		let full = ui.max_rect();
 		ui.painter().rect_filled(full, 0.0, theme::BG);
 		let mut body = full;
@@ -986,7 +1067,7 @@ impl App {
 		if self.graphs_only {
 			self.go_bar(ui);
 		}
-		let created = self.dialogs.show(&ctx, &mut self.model, &mut self.conn);
+		let created = self.dialogs.show(&ctx, &mut self.model, &mut self.conn, &mut self.prefs);
 		match self.dialogs.desktop.take() {
 			Some(dialogs::Desktop::Server) => self.server = Some(desktop::ServerDialog::new(&self.host)),
 			Some(dialogs::Desktop::Startup) => self.startup = Some(desktop::StartupDialog::new(&ctx, &self.shown(), &self.model)),
@@ -1077,6 +1158,27 @@ mod tests {
 			(pane(4, false), r(402.0, 450.0, 800.0, 900.0)),
 		];
 		assert_eq!(stacked_groups(&panes), vec![vec![1, 2], vec![3, 4]]);
+	}
+
+	#[test]
+	fn back_and_forward() {
+		let mut h = ViewHistory::default();
+		let all = |_: &View| true;
+		let graph = View::Config("a".into());
+		h.record(&View::Overview);
+		h.record(&graph);
+		// Back to the overview, forward to the graph, back again.
+		assert_eq!(h.go(&graph, true, &all), Some(View::Overview));
+		h.record(&View::Overview);
+		assert_eq!(h.go(&View::Overview, false, &all), Some(graph.clone()));
+		assert_eq!(h.go(&graph, false, &all), None);
+		assert_eq!(h.go(&graph, true, &all), Some(View::Overview));
+		// A new view ends the way forward.
+		h.record(&View::Overview);
+		h.record(&View::Panes);
+		assert_eq!(h.go(&View::Panes, false, &all), None);
+		// A deleted configuration's graph is skipped.
+		assert_eq!(h.go(&View::Panes, true, &|v: &View| *v != View::Overview), None);
 	}
 
 	#[test]

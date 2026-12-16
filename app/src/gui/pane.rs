@@ -270,6 +270,8 @@ fn toolbar(ui: &mut egui::Ui, bar: Rect, pane: &Pane, st: &mut PaneState, cx: &m
 	let combo_w = (w * 0.45).clamp(90.0, 260.0).min(room - 26.0).max(40.0);
 	let selected = config.as_ref().map(|c| format!("{}{}", if status.is_running { "● " } else { "" }, c.name())).unwrap_or_else(|| "Select a configuration…".into());
 	ui.add_enabled_ui(connected, |ui| {
+		// The width given is the list's least: its text is cut only where the room in the row ends, so limit the room.
+		ui.set_max_width(combo_w + 26.0);
 		theme::combo(ui, egui::ComboBox::from_id_salt(("cfg", pane.id)).selected_text(RichText::new(selected).color(Color32::WHITE)).width(combo_w).truncate(), |ui| {
 			for c in &cx.model.configurations {
 				let running = cx.model.status_of(&c.guid).is_running;

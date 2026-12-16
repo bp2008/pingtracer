@@ -4,6 +4,7 @@
 use super::conn::Connection;
 use super::format::{self, MAX_INTERVAL_MS, MIN_INTERVAL_MS, SLIDER_MAX, SLIDER_MIN};
 use super::model::{Config, Model, ServerSettings};
+use super::prefs::Prefs;
 use super::theme::{self, Btn, Tone};
 use eframe::egui::{self, Color32, RichText, Sense, vec2};
 use serde_json::{Value, json};
@@ -39,6 +40,11 @@ impl Default for Dialogs {
 
 struct SettingsForm {
 	s: ServerSettings,
+	/// This computer's windows: panes one above the other zoom and scroll together.
+	sync: bool,
+	/// As opened, to ask before closing with changes unsaved.
+	initial: (ServerSettings, bool),
+	confirm_discard: bool,
 	error: String,
 }
 
@@ -111,9 +117,10 @@ impl Dialogs {
 		self.log_stick = true;
 	}
 
-	pub fn open_settings(&mut self, model: &Model) {
+	pub fn open_settings(&mut self, model: &Model, prefs: &Prefs) {
 		if let Some(s) = &model.settings {
-			self.settings = Some(SettingsForm { s: s.clone(), error: String::new() });
+			let sync = super::sync_stacked_panes(prefs);
+			self.settings = Some(SettingsForm { s: s.clone(), sync, initial: (s.clone(), sync), confirm_discard: false, error: String::new() });
 		}
 	}
 
@@ -138,12 +145,12 @@ impl Dialogs {
 	}
 
 	/// Shows the open dialogs.  Returns a new configuration's guid once the server saved it, with the pane to show it in.
-	pub fn show(&mut self, ctx: &egui::Context, model: &mut Model, conn: &mut Connection) -> Option<(String, Option<u64>)> {
+	pub fn show(&mut self, ctx: &egui::Context, model: &mut Model, conn: &mut Connection, prefs: &mut Prefs) -> Option<(String, Option<u64>)> {
 		if self.help {
 			self.show_help(ctx);
 		}
 		if self.settings.is_some() {
-			self.show_settings(ctx, model, conn);
+			self.show_settings(ctx, model, conn, prefs);
 		}
 		if self.history.is_some() {
 			self.show_history(ctx, model);
@@ -238,11 +245,11 @@ impl Dialogs {
 		}
 	}
 
-	fn show_settings(&mut self, ctx: &egui::Context, model: &mut Model, conn: &Connection) {
+	fn show_settings(&mut self, ctx: &egui::Context, model: &mut Model, conn: &Connection, prefs: &mut Prefs) {
 		let Some(f) = &mut self.settings else { return };
 		let mut cancel = false;
 		let mut save = false;
-		let mut close = modal(ctx, "Settings", 480.0, |ui, part| {
+		let close_request = modal(ctx, "Settings", 480.0, |ui, part| {
 			if part == Part::Footer {
 				if !f.error.is_empty() {
 					ui.colored_label(theme::ERROR, &f.error);
@@ -257,24 +264,6 @@ impl Dialogs {
 				});
 				return;
 			}
-			// `.more`: the other dialogs.
-			ui.spacing_mut().interact_size.x = 100.0;
-			for (label, text, which) in [
-				("Web interface & service…", "The web interface's address and network access, the background service, and the data folder.", Desktop::Server),
-				("Startup…", "Open PingTracer windows like this one when you sign in, and this window's command line.", Desktop::Startup),
-			] {
-				ui.horizontal(|ui| {
-					ui.spacing_mut().item_spacing.x = 10.0;
-					if ui.add(dialog_btn(label).min_width(170.0)).clicked() {
-						self.desktop = Some(which);
-					}
-					ui.add(egui::Label::new(RichText::new(text).size(11.5).color(Color32::from_rgb(0x8c, 0x8c, 0x9c))).wrap());
-				});
-			}
-			ui.add_space(6.0);
-			let y = ui.cursor().top();
-			ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, Color32::from_rgb(0x2c, 0x2c, 0x3a)));
-			ui.add_space(12.0);
 			theme::field(ui, "Ping timeout", Some("A ping with no reply after this long is counted as lost."), |ui| {
 				ui.horizontal(|ui| {
 					ui.add(egui::DragValue::new(&mut f.s.ping_timeout_ms).range(200..=30000).speed(10));
@@ -313,20 +302,28 @@ impl Dialogs {
 					ui.label("MB");
 				});
 			});
-			theme::check(ui, &mut f.s.sync_stacked_panes, "Zoom and scroll stacked panes together");
+			theme::check(ui, &mut f.sync, "Zoom and scroll stacked panes together");
 			ui.add_space(-2.0);
-			theme::help(ui, "Panes one above the other, of the same width, zoom and scroll as if they were one. A pane split side by side, or showing a saved session, is on its own.");
+			theme::help(ui, "Panes one above the other, of the same width, zoom, scroll and select a time as if they were one. A pane split side by side, or showing a saved session, is on its own. For the windows on this computer.");
 			ui.add_space(8.0);
 			ui.label(RichText::new("Changes apply as soon as you save them, also to configurations that are running.").color(Color32::from_rgb(0x7c, 0x7c, 0x8c)));
 			if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
 				save = true;
 			}
 		});
+		let mut close = false;
 		if save {
-			model.save_settings(conn, &f.s);
+			if f.s != f.initial.0 {
+				model.save_settings(conn, &f.s);
+			}
+			prefs.set("syncStackedPanes", f.sync.into());
 			close = true;
 		}
-		close |= cancel || self.desktop.is_some();
+		let changed = (&f.s, f.sync) != (&f.initial.0, f.initial.1);
+		close |= cancel || ask_discard(ctx, close_request && changed, &mut f.confirm_discard, "Discard your changes to the settings?");
+		if close_request && !changed {
+			close = true;
+		}
 		if close {
 			self.settings = None;
 		}
@@ -546,19 +543,12 @@ impl Dialogs {
 				model.set_ping_interval(conn, &o.guid, e.form.ping_interval_ms);
 			}
 		}
-		if close_request {
-			if e.snapshot() == e.initial {
-				cancel = true;
-			} else {
-				e.confirm_discard = true;
-			}
+		let changed = e.snapshot() != e.initial;
+		if close_request && !changed {
+			cancel = true;
 		}
-		if e.confirm_discard {
-			match confirm(ctx, "Discard your changes to this configuration?", "Discard") {
-				Some(true) => cancel = true,
-				Some(false) => e.confirm_discard = false,
-				None => {}
-			}
+		if ask_discard(ctx, close_request && changed, &mut e.confirm_discard, "Discard your changes to this configuration?") {
+			cancel = true;
 		}
 		if e.confirm_delete {
 			match confirm(ctx, &format!("Delete configuration \"{}\" and its saved graph data?", e.form.display_name), "Delete") {
@@ -816,6 +806,30 @@ pub(super) fn modal(ctx: &egui::Context, title: &str, width: f32, mut add: impl 
 		ctx.request_repaint();
 	}
 	close || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+}
+
+/// Asks before a dialog with unsaved changes closes: `asked` (Esc, the close button or a click outside) starts the
+/// question, which stays until answered.  True once the changes are to be discarded.
+pub(super) fn ask_discard(ctx: &egui::Context, asked: bool, asking: &mut bool, question: &str) -> bool {
+	if *asking {
+		// Esc takes the question back.
+		if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+			*asking = false;
+			return false;
+		}
+	} else if asked {
+		*asking = true;
+	} else {
+		return false;
+	}
+	match confirm(ctx, question, "Discard") {
+		Some(true) => true,
+		Some(false) => {
+			*asking = false;
+			false
+		}
+		None => false,
+	}
 }
 
 /// A question over everything: Some(true) yes, Some(false) no, None not answered yet.

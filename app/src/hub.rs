@@ -1177,7 +1177,6 @@ impl Hub {
 			s.ping_payload_size_bytes = int_or_none(t, "payloadBytes").unwrap_or(s.ping_payload_size_bytes).clamp(0, 65500);
 			s.save_session_data = t.get("saveSessionData").and_then(Value::as_bool).unwrap_or(s.save_session_data);
 			saving_turned_on = s.save_session_data && !was_saving;
-			s.sync_stacked_panes = t.get("syncStackedPanes").and_then(Value::as_bool).unwrap_or(s.sync_stacked_panes);
 			old_retention = s.global_data_retention_seconds;
 			s.global_data_retention_seconds =
 				long_or_none(t, "dataRetentionSeconds").unwrap_or(s.global_data_retention_seconds).clamp(MIN_RETENTION_SECONDS, MAX_RETENTION_SECONDS);
@@ -1288,7 +1287,6 @@ impl Hub {
 			"maxHops": s.max_hops_default,
 			"payloadBytes": s.ping_payload_size_bytes,
 			"saveSessionData": s.save_session_data,
-			"syncStackedPanes": s.sync_stacked_panes,
 			"dataRetentionSeconds": s.global_data_retention_seconds,
 			"dataDirectory": full_path(&s.data_root()),
 			"logSizeLimitMB": s.log_size_limit_mb,

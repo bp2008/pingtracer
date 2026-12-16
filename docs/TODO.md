@@ -14,7 +14,10 @@ Panes as icons in narrow windows, the Go live button removed (the LIVE strip doe
 hovered value's label kept inside the graph, the hand pointer on the LIVE strip, the title bar dark from the start, and
 stacked panes that zoom and scroll together (a setting). Then: menus only as wide as their items, the title bar dark
 before the window first shows (winit creates it in the system's theme), the Overview's own menu (time scale, reorder,
-new configuration; also at the bottom of the page), and the status dot opening the main menu. Still open:
+new configuration; also at the bottom of the page), and the status dot opening the main menu. Then: Web interface &
+service and Startup options in the main menu, stacked panes sharing the selected time, the stacking setting kept by
+each computer's windows (an older server dropped it), a question before closing a dialog with unsaved changes, the
+configuration list in a narrow pane's bar shrinking first, and the mouse's back and forward buttons. Still open:
 
 - **The LIVE strip's color bars** sometimes render gray where green was expected. Gray means a hop's replies are
   overdue (none for 2.5 ping intervals although it was answering). The native code matches the web interface's line
@@ -24,8 +27,10 @@ new configuration; also at the bottom of the page), and the status dot opening t
   when it happens again, and compare with a browser on the same data at the same time.
 - The selection color and the configuration context menu have not been checked on screen yet.
 - **The web interface has none of the second round** (its toolbars move items into a menu only when they do not fit,
-  it has no "Main Menu", and its stacked panes do not zoom and scroll together; the server keeps the setting,
-  `syncStackedPanes`, already). Left as it is for 3.0.0-a2: the browser interface is to be ported to egui later.
+  it has no "Main Menu", its stacked panes do not zoom, scroll and select together, and the mouse's back and forward
+  buttons do nothing in it). Left as it is for 3.0.0-a2: the browser interface is to be ported to egui later.
+- **Not yet tried by hand** (background testing cannot reach them): the mouse's back and forward buttons, the questions
+  before closing a dialog with unsaved changes, and a time scale chosen from the Overview menu.
 - **Popup menus and screen readers**: the accessibility rectangles of a popup menu's items are about 16 pixels off
   their drawn place, so assistive technology (and background clicks in testing) cannot reach them. egui keeps one popup
   open at a time, so a menu cannot hold a list box (the Overview menu lists its time scales inline instead). Probably egui's

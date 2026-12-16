@@ -74,8 +74,6 @@ pub struct Settings {
 	pub ping_timeout_ms: i32,
 	/// `saveSessionData`: whether graph data is saved to disk.
 	pub save_session_data: bool,
-	/// `syncStackedPanes`: panes one above the other, of the same width, zoom and scroll together.
-	pub sync_stacked_panes: bool,
 	/// `dataFlushIntervalSeconds`: how often graph data is written to disk.
 	pub data_flush_interval_seconds: i32,
 	/// `dataDirectory`: where data files are written; None means `data` in the data folder.
@@ -112,7 +110,6 @@ impl Default for Settings {
 			max_hops_default: 30,
 			ping_timeout_ms: 4000,
 			save_session_data: true,
-			sync_stacked_panes: true,
 			data_flush_interval_seconds: 60,
 			data_directory: None,
 			host_history: Vec::new(),
@@ -156,7 +153,6 @@ impl Settings {
 			max_hops_default: doc.get_i32("maxHopsDefault", d.max_hops_default),
 			ping_timeout_ms: doc.get_i32("pingTimeoutMs", d.ping_timeout_ms),
 			save_session_data: doc.get_bool("saveSessionData", d.save_session_data),
-			sync_stacked_panes: doc.get_bool("syncStackedPanes", d.sync_stacked_panes),
 			data_flush_interval_seconds: doc.get_i32("dataFlushIntervalSeconds", d.data_flush_interval_seconds),
 			data_directory: doc.get_string("dataDirectory").filter(|s| !s.trim().is_empty()),
 			host_history: doc.child("hostHistory").map(|h| h.children_named("HostSettings").map(HostSettings::from_element).collect()).unwrap_or_default(),
@@ -189,7 +185,6 @@ impl Settings {
 		doc.set("maxHopsDefault", self.max_hops_default);
 		doc.set("pingTimeoutMs", self.ping_timeout_ms);
 		doc.set("saveSessionData", self.save_session_data);
-		doc.set("syncStackedPanes", self.sync_stacked_panes);
 		doc.set("dataFlushIntervalSeconds", self.data_flush_interval_seconds);
 		doc.set_opt_string("dataDirectory", &self.data_directory);
 		let mut history = Element::new("hostHistory");
