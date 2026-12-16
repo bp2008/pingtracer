@@ -123,8 +123,8 @@ unchanged. Not tested yet.
 
 | | Live CPU (frames/s) | Pan CPU (frames/s) | Working set | Private |
 |---|---|---|---|---|
-| egui, OpenGL | 3.8% (10) | 9.9% (106) | 95 MB | 113 MB |
-| egui, software backend (threads) | 28.3% (10) | 67.5% (104) | 59 MB | 45 MB |
+| egui, OpenGL | 3.8% (10) | 9.9% (106)\* | 95 MB | 113 MB |
+| egui, software backend (threads) | 28.3% (10) | 67.5% (104)\* | 59 MB | 45 MB |
 | Slint, OpenGL (FemtoVG) | 5.9% (10) | 23.6% (41) | 109 MB | 150 MB |
 | **Slint, software renderer** | **4.3% (10)** | **17–20% (40)** | **33 MB** | **16 MB** |
 
@@ -132,17 +132,49 @@ unchanged. Not tested yet.
 
 | | Live CPU (frames/s) | Pan CPU (frames/s) | Working set | Private |
 |---|---|---|---|---|
-| **egui, OpenGL** | **22% (10)** | **27% (105)** | **138–141 MB** | **266–269 MB** |
-| egui, software backend (threads) | 145% (7) | 151% (7) | 275–308 MB | 295 MB |
+| egui, OpenGL | 22% (10) | 27% (105)\* | 138–141 MB | 266–269 MB |
+| egui, software backend (threads) | 145% (7) | 151% (7)\* | 275–308 MB | 295 MB |
 | Slint, OpenGL (FemtoVG) | 36–38% (10) | 108–111% (21) | 145–192 MB | 383–428 MB |
 | Slint, software renderer | 29–34% (10) | 96–97% (15) | 102–143 MB | 85–126 MB |
 
-The pan sends 62 moves a second, so egui's frames above 62 include frames where nothing moved (egui repaints a
-little after input). Per change, egui with OpenGL took about 4 ms of CPU maximized; Slint took about 50 ms with
-FemtoVG and 65 ms with its software renderer.
+These programs do much more CPU work than PingTracer itself, so these egui OpenGL numbers are far higher than
+PingTracer's (2.1% live maximized). PingTracer's bars are worked out pixel by pixel on the GPU by its shader. The
+test paints the whole graph image on the CPU instead, because Slint cannot run that shader. After every change it:
 
-Zoom is left out of these tables because the programs differ there: egui animates each wheel step smoothly (up to
-the monitor's 165 frames a second), while Slint applies it at once.
+1. fills all 10.5 million pixels;
+2. converts the image to egui's format (a second full copy);
+3. uploads the whole 42 MB as a texture.
+
+The image and its copies also explain the higher memory.
+
+**The live column is the fair comparison.** In it both programs redraw the image 10 times a second, so CPU per
+redraw is the live CPU divided by 10:
+
+| Per redraw | Normal | Maximized |
+|---|---|---|
+| egui, OpenGL | 3.8 ms | 22 ms |
+| Slint, software renderer | 4.3 ms | 29–34 ms |
+| Slint, OpenGL (FemtoVG) | 5.9 ms | 36–38 ms |
+| egui, software backend (threads) | 28 ms | about 210 ms |
+
+These costs grow with the window's pixel count, as they should.
+
+\* **The egui pan numbers don't measure redraws.** The pan sends 62 moves a second. If each had redrawn the image
+at 22 ms, egui with OpenGL would have needed well over a core and dropped below 50 frames a second. It used 27% at
+105 frames a second instead. At both sizes, panning added only 5–6% over live, a cost that did not grow with the
+pixel count. So the egui test redrew its image rarely, if at all, while panning. Its extra frames were egui
+repainting after each mouse move, with the cached image.
+
+Why the drag didn't move the egui test's view is not known: it was not investigated. Most likely egui did not treat
+the posted mouse messages as a drag. Slint's pan cost did grow with the pixel count (+18% normal, +74% maximized), so
+its pan numbers are real redraws.
+
+PingTracer's own pan rows, in the section above, are not affected. PingTracer draws its graphs every frame whether
+or not the view moved, so its frames there are real redraws.
+
+Zoom is left out of these tables. Each wheel step redrew the image once in both programs. egui then keeps repainting
+for its smooth scrolling (up to the monitor's 165 frames a second), so its frame counts there don't measure redraws
+either.
 
 Sizes of the test programs, each with a GPU renderer, a software renderer and accessibility:
 
@@ -153,18 +185,22 @@ Sizes of the test programs, each with a GPU renderer, a software renderer and ac
 
 What this shows:
 
-- **Slint's software renderer is very good.** For a mostly static interface it would use far less memory than any
-  OpenGL window: 33 MB at the normal size. It redraws only what changed, and it was 5 to 7 times as efficient as
-  egui_software_backend.
-  - Even so, a PingTracer graph changes every frame. Maximized, panning ran at 15 frames a second with a core fully
-    busy, against egui OpenGL's 105 frames a second at a quarter of a core.
-- **Slint handles large, changing images poorly on the GPU.** Each frame's image is uploaded again. Panning
-  maximized ran at 21 frames a second and needed more than a core; egui did 105 frames a second at a quarter of a
-  core.
-  - To match egui, PingTracer's graphs would need raw OpenGL drawing under or over the Slint scene, through its
-    "rendering notifier". That works only with the FemtoVG renderer, and only as a layer under or over the whole
-    window, not between Slint's elements. egui runs PingTracer's bar shader as an ordinary part of the window, and
-    on the web through WebGL too.
+- **Slint's software renderer is very good.**
+  - For a mostly static interface it would use far less memory than any OpenGL window: 33 MB at the normal size.
+    It redraws only what changed.
+  - On the same CPU-painted image it came close to egui with OpenGL: 29–34 ms a redraw maximized, against 22 ms.
+  - It was about 6 to 7 times as efficient as egui_software_backend.
+  - It is still a CPU renderer, and a PingTracer graph changes every frame while panning. Maximized, panning ran at
+    15 frames a second with a core fully busy. PingTracer itself, drawing with its shader under egui, pans at 118
+    frames a second on 12.5% of a core.
+- **Slint's OpenGL renderer was the slowest of the three with this image.** It took 36–38 ms a redraw maximized,
+  against egui's 22 ms. Panning maximized ran at 21 frames a second and needed more than a core.
+- **The real difference is PingTracer's GPU drawing, not the frameworks' speed with images.**
+  - egui runs PingTracer's bar shader as an ordinary part of the window, and on the web through WebGL too.
+  - In Slint the graphs would need raw OpenGL drawing through its "rendering notifier". That works only with the
+    FemtoVG renderer, and only as a layer under or over the whole window, not between Slint's elements.
+  - Without that, Slint's graphs would be CPU-painted images like the test's: 14 to 18 times the CPU of PingTracer
+    today when live, maximized.
 - **Platforms.**
   - Slint supports Windows, macOS, Linux (X11 and Wayland), Android, iOS and embedded systems, and accessibility
     through AccessKit on desktops.
@@ -193,9 +229,12 @@ What this shows:
   - About 4 MB more in the executable, the license, and a web story that Slint itself does not recommend.
 
 **Verdict:** Slint is a solid framework, and its software renderer is the lightest option measured. It doesn't fit
-PingTracer better than egui, though. PingTracer's main work is large graphs that change every frame, and there egui
-with OpenGL was several times more efficient. egui is also smaller, and both put the same kind of canvas in the
-browser. The polish problems in TODO.md are fixable in egui (styling, cursor icons, dialog sizes) and are not a
+PingTracer better than egui, though.
+- With the same CPU-painted image, egui with OpenGL was only modestly faster (22 ms a redraw maximized, against
+  29–38 ms).
+- egui's decisive advantage is that PingTracer's graphs are drawn by a shader inside the egui window, at 2.1% of a
+  core live. Slint can host that only awkwardly.
+- egui is also smaller, and both put the same kind of canvas in the browser. The polish problems in TODO.md are fixable in egui (styling, cursor icons, dialog sizes) and are not a
 reason to switch.
 
 ## Compared with PingTracer 2.x (Windows Forms)
