@@ -4,7 +4,7 @@
 use super::conn::Connection;
 use super::format::{self, MAX_INTERVAL_MS, MIN_INTERVAL_MS, SLIDER_MAX, SLIDER_MIN};
 use super::model::{Config, Model, ServerSettings};
-use super::theme;
+use super::theme::{self, Btn, Tone};
 use eframe::egui::{self, Color32, RichText, Sense, vec2};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -183,10 +183,10 @@ impl Dialogs {
 			ui.label(RichText::new("Event log").strong());
 			ui.label(RichText::new(format!("{} lines", model.log.len())).small().color(theme::DIM));
 			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-				if ui.button("✕").on_hover_text("Close (L)").clicked() {
+				if ui.add(Btn::icon(theme::Icon::Cross).named("Close the event log").tone(Tone::Bare).size(16.0).min_width(24.0)).on_hover_text("Close (L)").clicked() {
 					self.log = false;
 				}
-				if ui.button("Copy all").clicked() {
+				if ui.add(Btn::new("Copy all").tone(Tone::Header).size(12.0).height(22.0)).clicked() {
 					let text: Vec<&str> = model.log.iter().map(String::as_str).collect();
 					ui.ctx().copy_text(text.join("\n"));
 				}
@@ -208,9 +208,11 @@ impl Dialogs {
 	}
 
 	fn show_help(&mut self, ctx: &egui::Context) {
-		let mut open = true;
-		egui::Window::new("Graph controls").open(&mut open).collapsible(false).resizable(true).default_width(620.0).default_height(520.0).show(ctx, |ui| {
-			egui::ScrollArea::vertical().show(ui, |ui| {
+		let close = modal(ctx, "Graph controls", 640.0, |ui, part| {
+			if part == Part::Footer {
+				return;
+			}
+			{
 				egui::Grid::new("keys").num_columns(2).spacing(vec2(16.0, 6.0)).striped(true).show(ui, |ui| {
 					for (k, v) in HELP_KEYS {
 						ui.label(RichText::new(*k).color(Color32::WHITE));
@@ -229,9 +231,9 @@ impl Dialogs {
 						ui.label(*text);
 					});
 				}
-			});
+			}
 		});
-		if !open {
+		if close {
 			self.help = false;
 		}
 	}
@@ -240,7 +242,21 @@ impl Dialogs {
 		let Some(f) = &mut self.settings else { return };
 		let mut cancel = false;
 		let mut save = false;
-		let mut close = modal(ctx, "Settings", 520.0, |ui| {
+		let mut close = modal(ctx, "Settings", 520.0, |ui, part| {
+			if part == Part::Footer {
+				if !f.error.is_empty() {
+					ui.colored_label(theme::ERROR, &f.error);
+				}
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					if ui.add(dialog_btn("Save").tone(Tone::Primary)).clicked() {
+						save = true;
+					}
+					if ui.add(dialog_btn("Cancel")).clicked() {
+						cancel = true;
+					}
+				});
+				return;
+			}
 			egui::Grid::new("settings").num_columns(2).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
 				ui.label("Ping timeout");
 				ui.horizontal(|ui| {
@@ -261,13 +277,13 @@ impl Dialogs {
 				});
 				ui.end_row();
 				ui.label("");
-				ui.checkbox(&mut f.s.save_session_data, "Save graph data to disk");
+				theme::check(ui, &mut f.s.save_session_data, "Save graph data to disk");
 				ui.end_row();
 				ui.label("");
 				ui.add(egui::Label::new(RichText::new(format!("Each configuration's graphs are saved (compressed) and reloaded when it is selected. Folder: {}", f.s.data_directory)).small().color(theme::DIM)).wrap());
 				ui.end_row();
 				ui.label("Keep graph data for");
-				egui::ComboBox::from_id_salt("retention").selected_text(format::retention(f.s.data_retention_seconds)).show_ui(ui, |ui| {
+				theme::combo(ui, egui::ComboBox::from_id_salt("retention").selected_text(format::retention(f.s.data_retention_seconds)), |ui| {
 					for v in format::retention_choices(f.s.data_retention_seconds) {
 						ui.selectable_value(&mut f.s.data_retention_seconds, v, format::retention(v));
 					}
@@ -288,26 +304,12 @@ impl Dialogs {
 			});
 			ui.add_space(6.0);
 			ui.horizontal(|ui| {
-				if ui.button("Web interface & service…").on_hover_text("The web interface's address and network access, the background service, and the data folder").clicked() {
+				if ui.add(dialog_btn("Web interface & service…")).on_hover_text("The web interface's address and network access, the background service, and the data folder").clicked() {
 					self.desktop = Some(Desktop::Server);
 				}
-				if ui.button("Startup…").on_hover_text("Open PingTracer windows like this one when you sign in").clicked() {
+				if ui.add(dialog_btn("Startup…")).on_hover_text("Open PingTracer windows like this one when you sign in").clicked() {
 					self.desktop = Some(Desktop::Startup);
 				}
-			});
-			if !f.error.is_empty() {
-				ui.colored_label(theme::ERROR, &f.error);
-			}
-			ui.separator();
-			ui.horizontal(|ui| {
-				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-					if ui.add(egui::Button::new(RichText::new("Save").color(Color32::WHITE)).fill(theme::ACCENT_DARK)).clicked() {
-						save = true;
-					}
-					if ui.button("Cancel").clicked() {
-						cancel = true;
-					}
-				});
 			});
 			if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
 				save = true;
@@ -327,7 +329,10 @@ impl Dialogs {
 		let Some(h) = &self.history else { return };
 		let pane = h.pane;
 		let mut open_file = None;
-		let mut close = modal(ctx, "Saved sessions", 720.0, |ui| {
+		let mut close = modal(ctx, "Saved sessions", 720.0, |ui, part| {
+			if part == Part::Footer {
+				return;
+			}
 			let Some(history) = &model.history else {
 				ui.label(RichText::new("Loading…").color(theme::DIM));
 				return;
@@ -336,7 +341,7 @@ impl Dialogs {
 			if files.is_empty() {
 				ui.label(RichText::new("No saved sessions yet. Sessions are saved automatically while monitoring (see Settings).").color(theme::DIM));
 			} else {
-				egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+				egui::ScrollArea::vertical().max_height(f32::INFINITY).show(ui, |ui| {
 					egui::Grid::new("history").num_columns(5).striped(true).spacing(vec2(14.0, 4.0)).show(ui, |ui| {
 						for t in ["Started", "Duration", "Target", "Size", ""] {
 							ui.label(RichText::new(t).strong());
@@ -351,7 +356,7 @@ impl Dialogs {
 							ui.label(format::span((end - start).max(0.0)));
 							ui.label(format!("{}  {}", s("displayName"), if s("mode") == "trace" { "route" } else { "direct" })).on_hover_text(s("fileName"));
 							ui.label(format::bytes(n("sizeBytes")));
-							if ui.button("Open").clicked() {
+							if ui.add(dialog_btn("Open").height(22.0).pad(10.0)).clicked() {
 								open_file = Some(s("fileName"));
 							}
 							ui.end_row();
@@ -387,8 +392,28 @@ impl Dialogs {
 			ctx.request_repaint_after(Duration::from_secs(2));
 		}
 		let global_retention = model.settings.as_ref().map(|s| s.data_retention_seconds).unwrap_or(0);
-		let close_request = modal(ctx, if is_new { "New configuration" } else { "Edit configuration" }, 620.0, |ui| {
-			egui::ScrollArea::vertical().max_height(ui.ctx().content_rect().height() - 160.0).show(ui, |ui| {
+		let close_request = modal(ctx, if is_new { "New configuration" } else { "Edit configuration" }, 620.0, |ui, part| {
+			if part == Part::Footer {
+				if !is_new && ui.add(dialog_btn("Delete").tone(Tone::Stop)).clicked() {
+					e.confirm_delete = true;
+				}
+				if !e.error.is_empty() {
+					ui.add(egui::Label::new(RichText::new(&e.error).color(theme::ERROR)).wrap());
+				}
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					if ui.add(dialog_btn("Save").tone(Tone::Primary)).clicked() {
+						save = true;
+					}
+					if ui.add(dialog_btn("Cancel")).clicked() {
+						cancel = true;
+					}
+				});
+				if ui.input(|i| i.key_pressed(egui::Key::Enter) && (i.modifiers.ctrl || i.modifiers.command)) {
+					save = true;
+				}
+				return;
+			}
+			{
 				ui.label("Display name");
 				ui.add(egui::TextEdit::singleline(&mut e.form.display_name).hint_text("e.g. Google DNS").desired_width(f32::INFINITY));
 				ui.add_space(6.0);
@@ -416,7 +441,7 @@ impl Dialogs {
 				ui.add_space(6.0);
 				ui.horizontal(|ui| {
 					ui.label(if e.form.ping_interval_custom { "Milliseconds between pings" } else { "Ping rate" });
-					if ui.checkbox(&mut e.form.ping_interval_custom, "Enter milliseconds").changed() {
+					if theme::check(ui, &mut e.form.ping_interval_custom, "Enter milliseconds").changed() {
 						if e.form.ping_interval_custom {
 							e.custom_ms = if e.form.ping_interval_ms > 0 { e.form.ping_interval_ms.to_string() } else { "1000".into() };
 						} else {
@@ -450,18 +475,18 @@ impl Dialogs {
 				}
 				ui.add_space(4.0);
 				ui.horizontal_wrapped(|ui| {
-					ui.checkbox(&mut e.form.do_trace_route, if e.process_mode { "Trace the route to each host" } else { "Trace route" });
-					ui.checkbox(&mut e.form.reverse_dns_lookup, "Reverse DNS");
+					theme::check(ui, &mut e.form.do_trace_route, if e.process_mode { "Trace the route to each host" } else { "Trace route" });
+					theme::check(ui, &mut e.form.reverse_dns_lookup, "Reverse DNS");
 					if !e.process_mode {
-						ui.checkbox(&mut e.form.prefer_ipv4, "Prefer IPv4");
+						theme::check(ui, &mut e.form.prefer_ipv4, "Prefer IPv4");
 					}
-					ui.checkbox(&mut e.form.monitor_unresponsive_hops, "Full-size rows for silent hops").on_hover_text("Hops that never answer are normally drawn as thin rows. Check this to draw them at full size.");
+					theme::check(ui, &mut e.form.monitor_unresponsive_hops, "Full-size rows for silent hops").on_hover_text("Hops that never answer are normally drawn as thin rows. Check this to draw them at full size.");
 				});
 				ui.add_space(4.0);
 				ui.horizontal(|ui| {
 					ui.label("Keep graph data for");
 					let label = |v: i64| if v == 0 { if global_retention > 0 { format!("Global setting ({})", format::retention(global_retention)) } else { "Global setting".into() } } else { format::retention(v) };
-					egui::ComboBox::from_id_salt("cfg-retention").selected_text(label(e.form.data_retention_override_seconds)).show_ui(ui, |ui| {
+					theme::combo(ui, egui::ComboBox::from_id_salt("cfg-retention").selected_text(label(e.form.data_retention_override_seconds)), |ui| {
 						ui.selectable_value(&mut e.form.data_retention_override_seconds, 0, label(0));
 						for v in format::retention_choices(e.form.data_retention_override_seconds) {
 							ui.selectable_value(&mut e.form.data_retention_override_seconds, v, format::retention(v));
@@ -472,13 +497,13 @@ impl Dialogs {
 				ui.add_space(8.0);
 				ui.label(RichText::new("Graph display").strong());
 				ui.horizontal_wrapped(|ui| {
-					ui.checkbox(&mut e.form.draw_server_names, "Server names");
-					ui.checkbox(&mut e.form.draw_last_ping, "Last ping");
-					ui.checkbox(&mut e.form.draw_average, "Average");
-					ui.checkbox(&mut e.form.draw_jitter, "Jitter");
-					ui.checkbox(&mut e.form.draw_min_max, "Min/Max");
-					ui.checkbox(&mut e.form.draw_packet_loss, "Packet loss");
-					ui.checkbox(&mut e.form.draw_limit_text, "Limit text");
+					theme::check(ui, &mut e.form.draw_server_names, "Server names");
+					theme::check(ui, &mut e.form.draw_last_ping, "Last ping");
+					theme::check(ui, &mut e.form.draw_average, "Average");
+					theme::check(ui, &mut e.form.draw_jitter, "Jitter");
+					theme::check(ui, &mut e.form.draw_min_max, "Min/Max");
+					theme::check(ui, &mut e.form.draw_packet_loss, "Packet loss");
+					theme::check(ui, &mut e.form.draw_limit_text, "Limit text");
 				});
 				egui::Grid::new("limits").num_columns(4).spacing(vec2(10.0, 4.0)).show(ui, |ui| {
 					ui.label("Bad threshold (ms)");
@@ -496,35 +521,15 @@ impl Dialogs {
 					ui.label("Y-axis scaling");
 					let names = ["Classic (1px = 1ms, zoom out if needed)", "Zoom (fit data, respect limits)", "Zoom Unlimited (fit data freely)", "Fixed (exact range, no zoom)"];
 					let cur = names.get(e.form.scaling_method_id as usize).copied().unwrap_or(names[0]);
-					egui::ComboBox::from_id_salt("scaling").selected_text(cur).width(280.0).show_ui(ui, |ui| {
+					theme::combo(ui, egui::ComboBox::from_id_salt("scaling").selected_text(cur).width(280.0), |ui| {
 						for (i, n) in names.iter().enumerate() {
 							ui.selectable_value(&mut e.form.scaling_method_id, i as i64, *n);
 						}
 					});
 				});
 				ui.add_space(4.0);
-				ui.checkbox(&mut e.form.event_log_file, "Write an event log file");
+				theme::check(ui, &mut e.form.event_log_file, "Write an event log file");
 				ui.label(RichText::new("Outages, packet loss, latency spikes, route changes and hourly statistics, in a text file named after this configuration in the Event Logs folder of the data folder.").small().color(theme::DIM));
-			});
-			if !e.error.is_empty() {
-				ui.colored_label(theme::ERROR, &e.error);
-			}
-			ui.separator();
-			ui.horizontal(|ui| {
-				if !is_new && ui.add(egui::Button::new(RichText::new("Delete").color(Color32::WHITE)).fill(theme::STOP)).clicked() {
-					e.confirm_delete = true;
-				}
-				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-					if ui.add(egui::Button::new(RichText::new("Save").color(Color32::WHITE)).fill(theme::ACCENT_DARK)).clicked() {
-						save = true;
-					}
-					if ui.button("Cancel").clicked() {
-						cancel = true;
-					}
-				});
-			});
-			if ui.input(|i| i.key_pressed(egui::Key::Enter) && (i.modifiers.ctrl || i.modifiers.command)) {
-				save = true;
 			}
 		});
 		// The running configuration previews a changed ping rate at once.
@@ -662,29 +667,95 @@ fn normalize_process_name(name: &str) -> String {
 	if !n.is_empty() && !n.contains('.') { format!("{n}.exe") } else { n }
 }
 
-/// A dialog in the middle of the window, over a dimmed window.  Esc or a click outside asks to close it.
-pub(super) fn modal(ctx: &egui::Context, title: &str, width: f32, add: impl FnOnce(&mut egui::Ui)) -> bool {
+/// A dialog's button (`.dlg .btn`): 13-pixel text, 5 by 14 pixels of padding.
+pub(super) fn dialog_btn(text: &str) -> Btn {
+	Btn::new(text).tone(Tone::Dialog).height(26.0).pad(14.0)
+}
+
+/// The parts of a dialog that `modal` asks its closure for, one after the other.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Part {
+	/// What the dialog shows: it scrolls when the window is too short for it.
+	Body,
+	/// The buttons along the bottom (Save, Cancel…), always visible.  A dialog without any adds nothing.
+	Footer,
+}
+
+/// A dialog in the middle of the window, over a dimmed window, like the browser interface's (`.dlg`): a header with
+/// the title and a close button, the body, sized to its content up to 88% of the window's height and scrolling
+/// beyond that, and the footer.  Esc, the close button or a click outside asks to close it (the return value).
+pub(super) fn modal(ctx: &egui::Context, title: &str, width: f32, mut add: impl FnMut(&mut egui::Ui, Part)) -> bool {
 	let mut close = false;
 	let screen = ctx.content_rect();
-	egui::Area::new(egui::Id::unique(("modal-bg", title))).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
+	let id = egui::Id::unique(("modal", title));
+	// `.dlg-overlay`.
+	egui::Area::new(id.with("bg")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
 		let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-		ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(140));
+		ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(153));
 		if resp.clicked() {
 			close = true;
 		}
 	});
-	let w = width.min(screen.width() - 24.0);
-	egui::Window::new(title)
-		.id(egui::Id::unique(("modal", title)))
-		.order(egui::Order::Foreground)
-		.collapsible(false)
-		.resizable(false)
-		.fixed_size(vec2(w, 0.0))
-		.anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-		.show(ctx, |ui| {
-			ui.set_width(w);
-			add(ui);
-		});
+	let w = width.min(screen.width() * 0.95).floor();
+	let max_h = (screen.height() * 0.88).floor();
+	// Centered on the size the dialog had on the previous frame (the first frame guesses, and is redrawn at once).
+	let last: Option<egui::Vec2> = ctx.data(|d| d.get_temp(id));
+	let h = last.map_or(max_h.min(400.0), |s| s.y);
+	let pos = egui::pos2((screen.center().x - w / 2.0).max(screen.left()), (screen.center().y - h / 2.0).max(screen.top() + 4.0)).round();
+	let out = egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+		// An Area's room is its size on the previous frame: let the dialog grow to its limit.
+		ui.set_max_size(vec2(w + 2.0, max_h));
+		egui::Frame::new()
+			.fill(Color32::from_rgb(0x1b, 0x1b, 0x26))
+			.stroke(egui::Stroke::new(1.0, Color32::from_rgb(0x3a, 0x3a, 0x4c)))
+			.corner_radius(6.0)
+			.shadow(egui::Shadow { offset: [0, 10], blur: 40, spread: 0, color: Color32::from_black_alpha(153) })
+			.show(ui, |ui| {
+				ui.set_width(w);
+				ui.spacing_mut().item_spacing.y = 6.0;
+				let line = Color32::from_rgb(0x2e, 0x2e, 0x3e);
+				// `.dlg-header`: the title, and the close button (always visible: `.dlg-close`).
+				let header = egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 10, top: 8, bottom: 8 }).show(ui, |ui| {
+					ui.horizontal(|ui| {
+						ui.label(RichText::new(title).size(15.0).strong().color(Color32::from_rgb(0xe8, 0xe8, 0xf0)));
+						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+							if ui.add(theme::Btn::icon(theme::Icon::Cross).named("Close").tone(theme::Tone::Bare).size(18.0).min_width(28.0)).on_hover_text("Close (Esc)").clicked() {
+								close = true;
+							}
+						});
+					});
+				});
+				ui.painter().hline(header.response.rect.x_range(), header.response.rect.bottom(), egui::Stroke::new(1.0, line));
+				// The footer's height on the previous frame: the body takes the rest.
+				let footer_h: f32 = ctx.data(|d| d.get_temp(id.with("footer"))).unwrap_or(0.0);
+				let body_max = (max_h - header.response.rect.height() - footer_h).max(60.0);
+				egui::ScrollArea::vertical().id_salt(id.with("body")).max_height(body_max).auto_shrink([false, true]).show(ui, |ui| {
+					egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 16, top: 12, bottom: 12 }).show(ui, |ui| {
+						ui.set_width(w - 32.0);
+						add(ui, Part::Body);
+					});
+				});
+				// `.dlg-footer`, if the dialog has one.
+				let top = ui.cursor().top();
+				// One row of buttons (a long error message makes it taller).
+				let area = egui::Rect::from_min_size(egui::pos2(ui.min_rect().left() + 16.0, top + 10.0), vec2(w - 32.0, 26.0));
+				let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::left_to_right(egui::Align::Center)));
+				add(&mut child, Part::Footer);
+				let used = child.min_rect();
+				let fh = if used.height() > 0.5 { used.height() + 20.0 } else { 0.0 };
+				if fh > 0.0 {
+					let r = egui::Rect::from_min_size(egui::pos2(ui.min_rect().left(), top), vec2(w, fh));
+					ui.allocate_rect(r, Sense::hover());
+					ui.painter().hline(r.x_range(), top, egui::Stroke::new(1.0, line));
+				}
+				ctx.data_mut(|d| d.insert_temp(id.with("footer"), fh));
+			});
+	});
+	let size = out.response.rect.size();
+	if last.is_none_or(|l| (l - size).length() > 0.5) {
+		ctx.data_mut(|d| d.insert_temp(id, size));
+		ctx.request_repaint();
+	}
 	close || ctx.input(|i| i.key_pressed(egui::Key::Escape))
 }
 
@@ -695,10 +766,10 @@ pub(super) fn confirm(ctx: &egui::Context, question: &str, yes: &str) -> Option<
 		ui.label(question);
 		ui.add_space(8.0);
 		ui.horizontal(|ui| {
-			if ui.add(egui::Button::new(RichText::new(yes).color(Color32::WHITE)).fill(theme::STOP)).clicked() {
+			if ui.add(dialog_btn(yes).tone(Tone::Stop)).clicked() {
 				answer = Some(true);
 			}
-			if ui.button("Cancel").clicked() {
+			if ui.add(dialog_btn("Cancel")).clicked() {
 				answer = Some(false);
 			}
 		});
@@ -755,7 +826,7 @@ const HELP_KEYS: &[(&str, &str)] = &[
 	("Home", "Jump to the start"),
 	("F", "Fit everything on screen"),
 	("L", "Show / hide the event log"),
-	("G, ⛶", "Graphs only: hide the title bar, menus and toolbars. Point at the top edge of the window to move it or bring them back, or press G or Esc."),
+	("G, the button left of Log", "Graphs only: hide the title bar, menus and toolbars. Point at the top edge of the window to move it or bring them back, or press G or Esc."),
 	("◫ ⊟ ✕ in a pane's toolbar", "Split the pane (a new pane to the right or below) or close it. Drag the borders between panes to resize them. Keys go to the pane last clicked."),
 ];
 

@@ -6,7 +6,8 @@
 
 use super::conn::Connection;
 use super::model::Model;
-use super::theme;
+use super::dialogs::{Part, dialog_btn};
+use super::theme::{self, Tone};
 use crate::host::{self, Host};
 use crate::window_args::{self, HostArg};
 use eframe::egui::{self, Color32, RichText, vec2};
@@ -96,7 +97,18 @@ impl ServerDialog {
 			return self.show_access(ctx, model, conn);
 		}
 		let mut keep = true;
-		let close = super::dialogs::modal(ctx, "Web interface and background service", 600.0, |ui| {
+		let close = super::dialogs::modal(ctx, "Web interface and background service", 600.0, |ui, part| {
+			if part == Part::Footer {
+				if !self.error.is_empty() {
+					ui.add(egui::Label::new(RichText::new(&self.error).color(theme::ERROR)).wrap());
+				}
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					if ui.add(dialog_btn("Close")).clicked() {
+						keep = false;
+					}
+				});
+				return;
+			}
 			let st = &self.status;
 			let client = st["mode"] == "client";
 			let browser = "Any browser on this computer can also show it at this address:";
@@ -115,12 +127,12 @@ impl ServerDialog {
 				let mut u = url.clone();
 				ui.add_sized(vec2(ui.available_width() - 190.0, 22.0), egui::TextEdit::singleline(&mut u).hint_text("Not listening on an address this computer can open"));
 				let copied = self.copied.is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
-				if ui.add_enabled(!url.is_empty(), egui::Button::new(if copied { "Copied!" } else { "Copy" })).clicked() {
+				if ui.add_enabled(!url.is_empty(), dialog_btn(if copied { "Copied!" } else { "Copy" })).clicked() {
 					ui.ctx().copy_text(url.clone());
 					self.copied = Some(Instant::now());
 					ui.ctx().request_repaint_after(Duration::from_millis(1600));
 				}
-				if ui.add_enabled(!url.is_empty(), egui::Button::new(RichText::new("Open in browser").color(Color32::WHITE)).fill(theme::ACCENT_DARK)).clicked() {
+				if ui.add_enabled(!url.is_empty(), dialog_btn("Open in browser").tone(Tone::Primary)).clicked() {
 					if let Err(e) = host::open_url(&url) {
 						self.error = e;
 					}
@@ -136,7 +148,7 @@ impl ServerDialog {
 					let p = self.port_input.trim().parse::<u64>().ok().filter(|p| *p <= 65535);
 					let current = web.as_ref().and_then(|w| w["port"].as_u64());
 					let can = web.is_some() && p.is_some_and(|p| Some(p) != current || p == 0);
-					if (ui.add_enabled(can, egui::Button::new("Apply")).clicked() || (can && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))) && let Some(p) = p {
+					if (ui.add_enabled(can, dialog_btn("Apply")).clicked() || (can && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))) && let Some(p) = p {
 						model.set_web_server(conn, json!({ "port": p }));
 						if p == 0 {
 							self.shown_port = 0;
@@ -148,7 +160,7 @@ impl ServerDialog {
 				ui.label("Network access");
 				ui.horizontal(|ui| {
 					ui.label(web.as_ref().and_then(|w| w["access"].as_str()).unwrap_or("—"));
-					if ui.add_enabled(web.is_some(), egui::Button::new("Change…")).clicked() {
+					if ui.add_enabled(web.is_some(), dialog_btn("Change…")).clicked() {
 						model.net_interfaces = None;
 						conn.send(json!({ "action": "listNetInterfaces" }));
 						self.choosing_access = Some(Vec::new());
@@ -188,16 +200,16 @@ impl ServerDialog {
 				let idle = self.busy.is_none();
 				if supported && ours {
 					if running {
-						if ui.add_enabled(idle, egui::Button::new("Stop")).on_hover_text("Stop the service, for example to replace PingTracer.exe with a new version. Graphs are not recorded while it is stopped.").clicked() {
+						if ui.add_enabled(idle, dialog_btn("Stop")).on_hover_text("Stop the service, for example to replace PingTracer.exe with a new version. Graphs are not recorded while it is stopped.").clicked() {
 							command = Some(("stop", "Stopping…"));
 						}
-					} else if ui.add_enabled(idle && state != "stopping", egui::Button::new("Start")).clicked() {
+					} else if ui.add_enabled(idle && state != "stopping", dialog_btn("Start")).clicked() {
 						command = Some(("start", "Starting…"));
 					}
-					if ui.add_enabled(idle, egui::Button::new("Uninstall…")).clicked() {
+					if ui.add_enabled(idle, dialog_btn("Uninstall…")).clicked() {
 						command = Some(("uninstall", "Uninstalling…"));
 					}
-				} else if supported && state == "notInstalled" && ui.add_enabled(idle, egui::Button::new("Install…")).on_hover_text("Run PingTracer as a Windows service, so it keeps monitoring when nobody is signed in and starts with the computer.").clicked() {
+				} else if supported && state == "notInstalled" && ui.add_enabled(idle, dialog_btn("Install…")).on_hover_text("Run PingTracer as a Windows service, so it keeps monitoring when nobody is signed in and starts with the computer.").clicked() {
 					command = Some(("install", "Installing…"));
 				}
 			});
@@ -224,7 +236,7 @@ impl ServerDialog {
 					ui.monospace(svc["exe"].as_str().unwrap_or(""));
 					ui.label("This window is:");
 					ui.monospace(st["exe"].as_str().unwrap_or(""));
-					if ui.add_enabled(self.busy.is_none(), egui::Button::new("Use this copy for the service…")).clicked() {
+					if ui.add_enabled(self.busy.is_none(), dialog_btn("Use this copy for the service…")).clicked() {
 						command = Some(("migrate", "Switching…"));
 					}
 				});
@@ -238,19 +250,10 @@ impl ServerDialog {
 			ui.label(RichText::new("Data folder").strong().size(14.0).color(Color32::WHITE));
 			ui.horizontal(|ui| {
 				ui.label(RichText::new(st["dataFolder"].as_str().unwrap_or("")).monospace()).on_hover_text("Settings, configurations, graph data and logs");
-				if ui.button("Open data folder").clicked() {
+				if ui.add(dialog_btn("Open data folder")).clicked() {
 					if let Err(e) = host.open_data_folder() {
 						self.error = e;
 					}
-				}
-			});
-			if !self.error.is_empty() {
-				ui.colored_label(theme::ERROR, &self.error);
-			}
-			ui.separator();
-			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-				if ui.button("Close").clicked() {
-					keep = false;
 				}
 			});
 		});
@@ -264,7 +267,21 @@ impl ServerDialog {
 			choice.extend(items.iter().filter(|i| i["chosen"] == true).filter_map(|i| i["entry"].as_str().map(String::from)));
 		}
 		let mut done: Option<bool> = None;
-		let close = super::dialogs::modal(ctx, "Web interface network access", 560.0, |ui| {
+		let close = super::dialogs::modal(ctx, "Web interface network access", 560.0, |ui, part| {
+			if part == Part::Footer {
+				if !self.access_error.is_empty() {
+					ui.add(egui::Label::new(RichText::new(&self.access_error).color(theme::ERROR)).wrap());
+				}
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					if ui.add(dialog_btn("OK").tone(Tone::Primary)).clicked() {
+						done = Some(true);
+					}
+					if ui.add(dialog_btn("Cancel")).clicked() {
+						done = Some(false);
+					}
+				});
+				return;
+			}
 			ui.label("Choose where the web interface accepts connections:");
 			if model.net_interfaces.is_none() {
 				ui.label(RichText::new("Listing the network interfaces…").color(theme::DIM));
@@ -272,7 +289,7 @@ impl ServerDialog {
 			for i in &items {
 				let entry = i["entry"].as_str().unwrap_or("").to_string();
 				let mut on = choice.contains(&entry);
-				if ui.checkbox(&mut on, i["text"].as_str().unwrap_or(&entry)).changed() {
+				if theme::check(ui, &mut on, i["text"].as_str().unwrap_or(&entry)).changed() {
 					if on {
 						choice.push(entry);
 					} else {
@@ -282,18 +299,6 @@ impl ServerDialog {
 			}
 			ui.add_space(6.0);
 			ui.add(egui::Label::new(RichText::new("The web interface has no password. Anyone who can connect to it can view your graphs and change or delete PingTracer's configurations, so only allow access from networks you trust. Windows Firewall may ask, or may need to be configured, before other computers can connect.").color(theme::WARN)).wrap());
-			if !self.access_error.is_empty() {
-				ui.colored_label(theme::ERROR, &self.access_error);
-			}
-			ui.separator();
-			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-				if ui.add(egui::Button::new(RichText::new("OK").color(Color32::WHITE)).fill(theme::ACCENT_DARK)).clicked() {
-					done = Some(true);
-				}
-				if ui.button("Cancel").clicked() {
-					done = Some(false);
-				}
-			});
 		});
 		match done {
 			Some(true) if choice.is_empty() => self.access_error = "Choose at least one. \"This computer\" is the safest choice.".into(),
@@ -428,22 +433,30 @@ impl StartupDialog {
 		let default_name = if configs.is_empty() { "PingTracer".to_string() } else { format!("PingTracer - {}", configs.iter().map(|c| c.name()).collect::<Vec<_>>().join(", ")) };
 		let mut keep = true;
 		let mut act: Option<Box<dyn FnOnce() -> Result<Option<String>, String> + Send>> = None;
-		let close = super::dialogs::modal(ctx, "Open PingTracer when you sign in", 680.0, |ui| {
+		let close = super::dialogs::modal(ctx, "Open PingTracer when you sign in", 680.0, |ui, part| {
+			if part == Part::Footer {
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					if ui.add(dialog_btn("Close")).clicked() {
+						keep = false;
+					}
+				});
+				return;
+			}
 			ui.add(egui::Label::new("A startup shortcut opens a PingTracer window like this one each time you sign in: the same configurations, panes, position and size. For several windows, add a shortcut from each.").wrap());
 			ui.add_space(4.0);
 			ui.label(RichText::new("This window").strong().size(14.0).color(Color32::WHITE));
 			ui.horizontal(|ui| {
-				ui.checkbox(&mut self.with_location, "Position and size");
-				ui.checkbox(&mut self.graphs_only, "Graphs only");
+				theme::check(ui, &mut self.with_location, "Position and size");
+				theme::check(ui, &mut self.graphs_only, "Graphs only");
 				if n > 0 {
-					ui.checkbox(&mut self.start, if n == 1 { "Start monitoring its configuration" } else { "Start monitoring its configurations" }).on_hover_text("Adds -s: when the window opens, it starts monitoring what it shows, if that is not running already.\nWithout it, configurations that were running when PingTracer closed start again anyway; this also starts ones you had stopped.");
+					theme::check(ui, &mut self.start, if n == 1 { "Start monitoring its configuration" } else { "Start monitoring its configurations" }).on_hover_text("Adds -s: when the window opens, it starts monitoring what it shows, if that is not running already.\nWithout it, configurations that were running when PingTracer closed start again anyway; this also starts ones you had stopped.");
 				}
 			});
 			ui.horizontal(|ui| {
 				let mut a = args.clone();
 				ui.add_sized(vec2(ui.available_width() - 80.0, 50.0), egui::TextEdit::multiline(&mut a).font(egui::TextStyle::Monospace));
 				let copied = self.copied.is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
-				if ui.button(if copied { "Copied!" } else { "Copy" }).clicked() {
+				if ui.add(dialog_btn(if copied { "Copied!" } else { "Copy" })).clicked() {
 					ui.ctx().copy_text(args.clone());
 					self.copied = Some(Instant::now());
 				}
@@ -461,7 +474,7 @@ impl StartupDialog {
 			ui.horizontal(|ui| {
 				ui.label("Shortcut name");
 				ui.add(egui::TextEdit::singleline(&mut self.name).hint_text(&default_name).desired_width(300.0));
-				if ui.add_enabled(self.busy.is_none(), egui::Button::new(RichText::new("Add to startup").color(Color32::WHITE)).fill(theme::ACCENT_DARK)).clicked() {
+				if ui.add_enabled(self.busy.is_none(), dialog_btn("Add to startup").tone(Tone::Primary)).clicked() {
 					let name = if self.name.trim().is_empty() { default_name.clone() } else { self.name.trim().to_string() };
 					let a = args.clone();
 					act = Some(Box::new(move || host::startup_add(&name, &a).map(Some)));
@@ -488,14 +501,14 @@ impl StartupDialog {
 									ui.label(RichText::new(e["name"].as_str().unwrap_or("")).color(Color32::WHITE));
 									ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 										let idle = self.busy.is_none();
-										if ui.add_enabled(idle, egui::Button::new("Remove")).on_hover_text("Move this shortcut to the Recycle Bin").clicked() {
+										if ui.add_enabled(idle, dialog_btn("Remove")).on_hover_text("Move this shortcut to the Recycle Bin").clicked() {
 											let f = file.clone();
 											act = Some(Box::new(move || host::startup_remove(&f).map(|_| None)));
 										}
-										if ui.add_enabled(idle, egui::Button::new("Use this window")).on_hover_text("Make this shortcut open a window like this one").clicked() {
+										if ui.add_enabled(idle, dialog_btn("Use this window")).on_hover_text("Make this shortcut open a window like this one").clicked() {
 											self.confirm_replace = Some((file.clone(), e["name"].as_str().unwrap_or("").to_string(), e["args"].as_str().unwrap_or("").to_string()));
 										}
-										if ui.add_enabled(idle, egui::Button::new("Open now")).on_hover_text("Open this window now, as signing in will").clicked() {
+										if ui.add_enabled(idle, dialog_btn("Open now")).on_hover_text("Open this window now, as signing in will").clicked() {
 											let f = file.clone();
 											act = Some(Box::new(move || host::startup_launch(&f).map(|_| None)));
 										}
@@ -507,7 +520,7 @@ impl StartupDialog {
 									ui.horizontal_wrapped(|ui| {
 										ui.label(RichText::new("Opens another copy of PingTracer:").color(theme::WARN));
 										ui.monospace(e["exe"].as_str().unwrap_or(""));
-										if ui.add_enabled(self.busy.is_none(), egui::Button::new("Use this copy")).on_hover_text("Open this copy of PingTracer instead, with the same arguments").clicked() {
+										if ui.add_enabled(self.busy.is_none(), dialog_btn("Use this copy")).on_hover_text("Open this copy of PingTracer instead, with the same arguments").clicked() {
 											let f = file.clone();
 											act = Some(Box::new(move || host::startup_update(&f, None).map(|_| Some(f))));
 										}
@@ -520,7 +533,7 @@ impl StartupDialog {
 				}
 			}
 			ui.horizontal_wrapped(|ui| {
-				if ui.button("Open the startup folder").clicked() {
+				if ui.add(dialog_btn("Open the startup folder")).clicked() {
 					if let Err(e) = host::open_startup_folder() {
 						self.error = e;
 					}
@@ -539,12 +552,6 @@ impl StartupDialog {
 					}
 				});
 				ui.add(egui::Label::new(RichText::new("Shortcuts made for PingTracer 2 work too. Every PingTracer window uses the same configurations and data: the first one open monitors, and the others show its graphs. When it closes, another takes over.").small().color(theme::DIM)).wrap());
-			});
-			ui.separator();
-			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-				if ui.button("Close").clicked() {
-					keep = false;
-				}
 			});
 		});
 		if let Some((file, name, old)) = self.confirm_replace.clone() {

@@ -37,6 +37,7 @@ use layout::{Dir, Node, Pane};
 use model::Model;
 use pane::PaneState;
 use prefs::Prefs;
+use theme::{Btn, Tone};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -479,13 +480,9 @@ impl App {
 		ui.spacing_mut().item_spacing.x = 10.0;
 		let w = rect.width();
 		if w > 640.0 {
-			ui.label(RichText::new("PingTracer").strong().color(Color32::from_gray(200)));
+			ui.label(RichText::new("PingTracer").size(12.0).strong().color(Color32::from_rgb(0xb8, 0xbc, 0xd8)));
 		}
-		let tab = |ui: &mut egui::Ui, on: bool, text: &str| {
-			let t = RichText::new(text).color(if on { Color32::WHITE } else { Color32::from_gray(160) });
-			let r = ui.add(egui::Button::new(t).frame(on).fill(if on { theme::BUTTON } else { Color32::TRANSPARENT }));
-			r.clicked()
-		};
+		let tab = |ui: &mut egui::Ui, on: bool, text: &str| ui.add(Btn::new(text).tone(Tone::Tab(on)).size(12.0).height(HDR_BTN_H)).clicked();
 		let overview_label = if matches!(self.view, View::Config(_)) { "‹ Overview" } else { "Overview" };
 		if tab(ui, self.view == View::Overview, overview_label) {
 			self.view = View::Overview;
@@ -501,7 +498,7 @@ impl App {
 				n => format!("{n} configurations running"),
 			};
 			let names: Vec<String> = self.model.configurations.iter().filter(|c| self.model.status_of(&c.guid).is_running).map(|c| c.name()).collect();
-			ui.label(RichText::new(text).color(if n == 0 { theme::DIM } else { Color32::from_rgb(0x7c, 0xd0, 0x7c) }))
+			ui.label(RichText::new(text).size(12.0).color(if n == 0 { Color32::from_rgb(0x7c, 0x7c, 0x8c) } else { Color32::from_rgb(0x8f, 0xe3, 0x8f) }))
 				.on_hover_text(if names.is_empty() { "No configuration is running".to_string() } else { format!("Running: {}", names.join(", ")) });
 		}
 		ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -509,17 +506,20 @@ impl App {
 			let (r, resp) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
 			ui.painter().circle_filled(r.center(), 4.5, if self.model.connected { Color32::from_rgb(0x4c, 0xc0, 0x4c) } else { Color32::from_rgb(0xc0, 0x40, 0x40) });
 			resp.on_hover_text(self.connection_text());
-			if ui.button("?").on_hover_text("Graph controls and legend (?)").clicked() {
+			ui.spacing_mut().item_spacing.x = 6.0;
+			if ui.add(header_btn("?").named("Help")).on_hover_text("Graph controls and legend (?)").clicked() {
 				self.dialogs.help = true;
 			}
 			let settings = if w > 420.0 { "⚙ Settings" } else { "⚙" };
-			if ui.button(settings).on_hover_text("Settings, the web interface and service, and opening PingTracer when you sign in").clicked() {
+			if ui.add(header_btn(settings).named("Settings")).on_hover_text("Settings, the web interface and service, and opening PingTracer when you sign in").clicked() {
 				self.dialogs.open_settings(&self.model);
 			}
 			let unread = self.model.log_unread.min(99);
-			let log = if unread > 0 && !self.dialogs.log { format!("Log ({unread})") } else { "Log".into() };
-			let log_color = if self.model.log_has_problem && unread > 0 { theme::ERROR } else { theme::TEXT };
-			if ui.button(RichText::new(log).color(log_color)).on_hover_text("Show or hide the event log (L)").clicked() {
+			let mut log = header_btn("Log");
+			if unread > 0 && !self.dialogs.log {
+				log = log.badge(unread.to_string());
+			}
+			if ui.add(log).on_hover_text("Show or hide the event log (L)").clicked() {
 				self.dialogs.toggle_log(&mut self.model);
 			}
 			if expand_button(ui).on_hover_text("Show only the graphs: no title bar, menus or toolbars (G)").clicked() {
@@ -730,12 +730,19 @@ impl App {
 	}
 }
 
+/// The header's buttons (`.hbtn`): 12-pixel text on an 18-pixel line.
+const HDR_BTN_H: f32 = 22.0;
+
+fn header_btn(text: &str) -> Btn {
+	Btn::new(text).tone(Tone::Header).size(12.0).height(HDR_BTN_H).pad(9.0)
+}
+
 /// A button showing four corners (the "graphs only" icon, drawn: fonts rarely have a glyph for it).
 fn expand_button(ui: &mut egui::Ui) -> egui::Response {
-	let r = ui.add(egui::Button::new("   "));
+	let r = ui.add(header_btn("").named("Show only the graphs").min_width(28.0));
 	let c = r.rect.center();
-	let (h, k) = (5.0, 3.0);
-	let stroke = egui::Stroke::new(1.3, if r.hovered() { Color32::WHITE } else { theme::TEXT });
+	let (h, k) = (4.5, 3.0);
+	let stroke = egui::Stroke::new(1.2, Color32::from_rgb(0xd8, 0xd8, 0xe0));
 	let p = ui.painter();
 	for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
 		let corner = c + vec2(sx * h, sy * h);

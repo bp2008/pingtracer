@@ -3,6 +3,7 @@
 use super::graph::{Env, GraphView};
 use super::layout::{Dir, Pane};
 use super::model::{Config, Model};
+use super::theme::{Btn, Icon, Tone};
 use super::{format, theme};
 use eframe::egui::{self, Align, Color32, Layout, Rect, RichText, Sense, Vec2, vec2};
 
@@ -46,7 +47,9 @@ pub struct PaneCtx<'a> {
 	pub standalone: bool,
 }
 
-pub const TOOLBAR_H: f32 = 28.0;
+pub const TOOLBAR_H: f32 = 30.0;
+/// The toolbar's buttons: `.btn`'s 16-pixel line, 4-pixel padding and border.
+const BTN_H: f32 = 24.0;
 
 pub fn channel_of(p: &Pane) -> String {
 	if let Some(f) = &p.file {
@@ -152,7 +155,12 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, pane: &Pane, st: &mut PaneState, cx: 
 			}
 			if let Some((label, a)) = p.action {
 				ui.add_space(6.0);
-				if ui.add(egui::Button::new(RichText::new(label).size(14.0))).clicked() {
+				let btn = match a {
+					PlaceholderAction::Start => Btn::new(label).with_icon(Icon::Play).tone(Tone::Start),
+					PlaceholderAction::New => Btn::new(label).tone(Tone::Accept),
+					PlaceholderAction::CloseHistory => Btn::new(label).tone(Tone::Dialog),
+				};
+				if ui.add(btn.size(14.0).height(30.0).pad(14.0)).clicked() {
 					match a {
 						PlaceholderAction::New => actions.push(Action::New),
 						PlaceholderAction::Start => cx.model.start(cx.env.conn, &guid),
@@ -228,7 +236,7 @@ fn placeholder(cx: &PaneCtx, channel: &str, pane: &Pane, config: &Option<Config>
 	Some(Placeholder {
 		title: config.as_ref().map_or("Ready".into(), |c| c.name()),
 		text: Some("Press Start to begin monitoring.".into()),
-		action: Some(("▶ Start".into(), PlaceholderAction::Start)),
+		action: Some(("Start".into(), PlaceholderAction::Start)),
 	})
 }
 
@@ -252,18 +260,18 @@ fn toolbar(ui: &mut egui::Ui, bar: Rect, pane: &Pane, st: &mut PaneState, cx: &m
 		right.spacing_mut().item_spacing = vec2(4.0, 0.0);
 		right.spacing_mut().button_padding = vec2(6.0, 1.0);
 		let ui = &mut right;
-		if cx.multiple && !cx.standalone && ui.button("✕").on_hover_text("Close this pane").clicked() {
+		if cx.multiple && !cx.standalone && ui.add(Btn::icon(Icon::Cross).named("Close this pane").height(BTN_H)).on_hover_text("Close this pane").clicked() {
 			actions.push(Action::Close);
 		}
 		if !cx.standalone {
-			if ui.button("⊟").on_hover_text("Split: add a pane below").clicked() {
+			if ui.add(Btn::new("⊟").named("Split: add a pane below").height(BTN_H).min_width(28.0).pad(6.0)).on_hover_text("Split: add a pane below").clicked() {
 				actions.push(Action::Split(Dir::Column));
 			}
-			if ui.button("◫").on_hover_text("Split: add a pane to the right").clicked() {
+			if ui.add(Btn::new("◫").named("Split: add a pane to the right").height(BTN_H).min_width(28.0).pad(6.0)).on_hover_text("Split: add a pane to the right").clicked() {
 				actions.push(Action::Split(Dir::Row));
 			}
 		}
-		if ui.button("History").on_hover_text("Open a saved session in this pane").clicked() {
+		if ui.add(Btn::new("History").height(BTN_H)).on_hover_text("Open a saved session in this pane").clicked() {
 			actions.push(Action::OpenHistory);
 		}
 		left_rect.max.x = right.min_rect().left() - 6.0;
@@ -278,7 +286,7 @@ fn toolbar(ui: &mut egui::Ui, bar: Rect, pane: &Pane, st: &mut PaneState, cx: &m
 	let selected = config.as_ref().map(|c| format!("{}{}", if status.is_running { "● " } else { "" }, c.name())).unwrap_or_else(|| "Select a configuration…".into());
 	let combo_w = (w * 0.35).clamp(90.0, 260.0);
 	ui.add_enabled_ui(connected, |ui| {
-		egui::ComboBox::from_id_salt(("cfg", pane.id)).selected_text(RichText::new(selected).color(Color32::WHITE)).width(combo_w).truncate().show_ui(ui, |ui| {
+		theme::combo(ui, egui::ComboBox::from_id_salt(("cfg", pane.id)).selected_text(RichText::new(selected).color(Color32::WHITE)).width(combo_w).truncate(), |ui| {
 			for c in &cx.model.configurations {
 				let running = cx.model.status_of(&c.guid).is_running;
 				let text = format!("{}{}", if running { "● " } else { "   " }, c.name());
@@ -291,23 +299,21 @@ fn toolbar(ui: &mut egui::Ui, bar: Rect, pane: &Pane, st: &mut PaneState, cx: &m
 	.response
 	.on_hover_text("Configuration shown in this pane");
 	if show_edit {
-		if ui.add_enabled(config.is_some(), egui::Button::new("✎")).on_hover_text("Edit configuration").clicked() {
+		if ui.add_enabled(config.is_some(), Btn::new("✎").named("Edit configuration").height(BTN_H).min_width(28.0).pad(6.0)).on_hover_text("Edit configuration").clicked() {
 			actions.push(Action::Edit);
 		}
-		if ui.button(egui::RichText::new("+").size(16.0)).on_hover_text("New configuration").clicked() {
+		if ui.add(Btn::icon(Icon::Plus).named("New configuration").height(BTN_H).min_width(28.0)).on_hover_text("New configuration").clicked() {
 			actions.push(Action::New);
 		}
 	}
 	if !status.is_running {
 		let enabled = config.is_some() && connected && !history && !status.starting;
-		let text = if compact_run { "▶".to_string() } else { "▶ Start".to_string() };
-		let b = egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(theme::START);
+		let b = Btn::new(if compact_run { "" } else { "Start" }).with_icon(Icon::Play).named("Start").tone(Tone::Start).height(BTN_H).min_width(30.0);
 		if ui.add_enabled(enabled, b).on_hover_text(if history { "Close the saved session first" } else { "Start monitoring" }).clicked() {
 			cx.model.start(cx.env.conn, &guid);
 		}
 	} else {
-		let text = if compact_run { "■".to_string() } else { "■ Stop".to_string() };
-		let b = egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(theme::STOP);
+		let b = Btn::new(if compact_run { "" } else { "Stop" }).with_icon(Icon::Square).named("Stop").tone(Tone::Stop).height(BTN_H).min_width(30.0);
 		if ui.add(b).on_hover_text("Stop monitoring").clicked() {
 			cx.model.stop(cx.env.conn, &guid);
 		}
@@ -346,7 +352,7 @@ fn toolbar(ui: &mut egui::Ui, bar: Rect, pane: &Pane, st: &mut PaneState, cx: &m
 		let ms = view.ms_per_col;
 		let can_out = ms < super::graph::render::ZOOM_LEVELS[super::graph::render::ZOOM_LEVELS.len() - 1];
 		let can_in = ms > super::graph::render::ZOOM_LEVELS[0];
-		if ui.add_enabled(can_out, egui::Button::new("−")).on_hover_text("Zoom out (−, mouse wheel)").clicked() {
+		if ui.add_enabled(can_out, Btn::icon(Icon::Minus).named("Zoom out").height(BTN_H).min_width(28.0)).on_hover_text("Zoom out (−, mouse wheel)").clicked() {
 			if let Some(g) = &mut st.graph {
 				g.zoom_out(&mut cx.env);
 			}
@@ -356,12 +362,12 @@ fn toolbar(ui: &mut egui::Ui, bar: Rect, pane: &Pane, st: &mut PaneState, cx: &m
 			ui.add(egui::Label::new(RichText::new(format::span(view.span_ms)).color(Color32::from_gray(210))).sense(Sense::hover()))
 				.on_hover_text(format!("Visible span. Each pixel is {}.", format::span(ms as f64 * ppp as f64)));
 		}
-		if ui.add_enabled(can_in, egui::Button::new("+")).on_hover_text("Zoom in (+, mouse wheel)").clicked() {
+		if ui.add_enabled(can_in, Btn::icon(Icon::Plus).named("Zoom in").height(BTN_H).min_width(28.0)).on_hover_text("Zoom in (+, mouse wheel)").clicked() {
 			if let Some(g) = &mut st.graph {
 				g.zoom_in(&mut cx.env);
 			}
 		}
-		if zoom_full && ui.button("Fit").on_hover_text("Show everything (F)").clicked() {
+		if zoom_full && ui.add(Btn::new("Fit").height(BTN_H)).on_hover_text("Show everything (F)").clicked() {
 			if let Some(g) = &mut st.graph {
 				g.fit_all(&mut cx.env);
 			}
@@ -371,22 +377,22 @@ fn toolbar(ui: &mut egui::Ui, bar: Rect, pane: &Pane, st: &mut PaneState, cx: &m
 		match view.live {
 			Some(live) if !history => {
 				let blink = !live && (super::conn::local_now_ms() as u64 / 1000) % 2 == 0;
-				let fill = if live {
-					theme::ACCENT_DARK
+				let tone = if live {
+					Tone::LiveOn
 				} else if blink {
-					Color32::from_rgb(0xd0, 0x7a, 0x10)
+					Tone::Flash
 				} else {
-					theme::BUTTON
+					Tone::LiveOff
 				};
-				let text = if live { "● Live" } else { "● Go live" };
-				if ui.add(egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(fill)).on_hover_text(if live { "Showing the latest data" } else { "Jump to the latest data (End)" }).clicked() {
+				let text = if live { "Live" } else { "Go live" };
+				if ui.add(Btn::new(text).with_icon(Icon::Dot).tone(tone).height(BTN_H)).on_hover_text(if live { "Showing the latest data" } else { "Jump to the latest data (End)" }).clicked() {
 					if let Some(g) = &mut st.graph {
 						g.go_live(&mut cx.env);
 					}
 				}
 			}
 			_ => {
-				if ui.button("End ⇥").on_hover_text("Jump to the end of the data (End)").clicked() {
+				if ui.add(Btn::new("End ⇥").height(BTN_H)).on_hover_text("Jump to the end of the data (End)").clicked() {
 					if let Some(g) = &mut st.graph {
 						g.go_live(&mut cx.env);
 					}

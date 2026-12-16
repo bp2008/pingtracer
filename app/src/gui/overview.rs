@@ -7,7 +7,7 @@ use super::data::DataStore;
 use super::format;
 use super::model::Model;
 use super::prefs::Prefs;
-use super::theme;
+use super::theme::{self, Btn, Icon, Tone};
 use super::waterfall::{self, SCALES, Waterfall};
 use eframe::egui::{self, Align, Color32, Layout, Rect, RichText, Sense, pos2, vec2};
 use std::collections::HashMap;
@@ -59,13 +59,13 @@ impl Overview {
 		if self.reordering {
 			b.label(RichText::new("Reorder configurations").strong());
 			b.with_layout(Layout::right_to_left(Align::Center), |ui| {
-				if ui.add(egui::Button::new(RichText::new("Done").color(Color32::WHITE)).fill(theme::ACCENT_DARK)).clicked() {
+				if ui.add(Btn::new("Done").tone(Tone::Accept).size(12.0).height(22.0).pad(16.0)).clicked() {
 					self.reordering = false;
 				}
 			});
 		} else {
-			b.label(RichText::new("Time scale").color(theme::DIM));
-			egui::ComboBox::from_id_salt("wf-scale").selected_text(scale_label(scale.levels)).show_ui(&mut b, |ui| {
+			b.label(RichText::new("Time scale").size(12.0).color(Color32::from_rgb(0xa8, 0xac, 0xc0)));
+			theme::combo(&mut b, egui::ComboBox::from_id_salt("wf-scale").selected_text(RichText::new(scale_label(scale.levels)).size(12.0)), |ui| {
 				ui.label(RichText::new("Each column").small().color(theme::DIM));
 				for s in SCALES.iter().filter(|s| s.levels.len() == 1) {
 					if ui.selectable_label(s.id == scale.id, scale_label(s.levels)).clicked() {
@@ -87,13 +87,14 @@ impl Overview {
 				} else {
 					format!("Waterfalls show about the last {span}: columns of {} at the right, up to {} at the left", format::span(lv[0] as f64), format::span(lv[lv.len() - 1] as f64))
 				};
-				b.label(RichText::new(text).color(theme::DIM));
+				b.label(RichText::new(text).size(12.0).color(Color32::from_rgb(0x80, 0x84, 0x9a)));
 			}
 			b.with_layout(Layout::right_to_left(Align::Center), |ui| {
-				if ui.button("+ New configuration").on_hover_text("Create a configuration").clicked() {
+				ui.spacing_mut().item_spacing.x = 8.0;
+				if ui.add(Btn::new("New configuration").with_icon(Icon::Plus).tone(Tone::Header).size(12.0).height(22.0)).on_hover_text("Create a configuration").clicked() {
 					actions.push(Action::New);
 				}
-				if ui.add_enabled(cx.model.configurations.len() >= 2, egui::Button::new("⇅ Reorder")).on_hover_text("Change the order of the configurations").clicked() {
+				if ui.add_enabled(cx.model.configurations.len() >= 2, Btn::new("⇅ Reorder").tone(Tone::Header).size(12.0).height(22.0)).on_hover_text("Change the order of the configurations").clicked() {
 					self.reordering = true;
 				}
 			});
@@ -154,9 +155,12 @@ impl Overview {
 					wf.update(&ctx, data, conn, c, now, levels, w_dev);
 					let wf_h = wf.height_pt();
 					let (rect, resp) = ui.allocate_exact_size(vec2(card_w, 24.0 + wf_h + 2.0), Sense::click());
+					let resp = theme::hand(resp);
 					let p = ui.painter();
-					p.rect_filled(rect, 4.0, Color32::from_rgb(0x15, 0x15, 0x1d));
-					p.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, if resp.hovered() { Color32::from_rgb(0x3a, 0x3a, 0x50) } else { Color32::from_rgb(0x26, 0x26, 0x34) }), egui::StrokeKind::Inside);
+					// `.card`, `.card:hover`.
+					let hot = resp.hovered();
+					p.rect_filled(rect, 4.0, if hot { Color32::from_rgb(0x18, 0x18, 0x22) } else { Color32::from_rgb(0x15, 0x15, 0x1d) });
+					p.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, if hot { Color32::from_rgb(0x3d, 0x4a, 0x6a) } else { Color32::from_rgb(0x26, 0x26, 0x34) }), egui::StrokeKind::Inside);
 					// The head: health dot, name, summary.
 					let s = &wf.summary;
 					let ramp = waterfall::Ramp::new(c);
@@ -193,7 +197,7 @@ impl Overview {
 					if summary_parts.is_empty() {
 						summary_parts.push((if st.starting { "Starting…".into() } else { st.status.clone() }, theme::DIM));
 					}
-					let font = egui::FontId::proportional(13.0);
+					let font = egui::FontId::proportional(12.0);
 					let mut x = head.right();
 					for (t, col) in summary_parts.iter().rev() {
 						let g = p.layout_no_wrap(t.clone(), font.clone(), *col);
@@ -255,7 +259,8 @@ impl Overview {
 		ctx.request_repaint_after(Duration::from_secs_f64((((now / ms).floor() + 1.0) * ms - now + 5.0) / 1000.0));
 		if !stopped.is_empty() {
 			ui.add_space(6.0);
-			ui.label(RichText::new("Not running").color(theme::DIM));
+			// `.section`.
+			ui.label(RichText::new("NOT RUNNING").size(12.0).strong().extra_letter_spacing(0.5).color(Color32::from_rgb(0x8a, 0x8e, 0xa4)));
 			ui.add_space(4.0);
 			let avail = ui.available_width();
 			let cols = (((avail + 6.0) / (IDLE_MIN_W + 6.0)).floor() as usize).max(1);
@@ -265,15 +270,18 @@ impl Overview {
 					ui.spacing_mut().item_spacing.x = 6.0;
 					for c in chunk {
 						let st = m.status_of(&c.guid);
-						let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
-						ui.painter().rect_filled(rect, 4.0, if resp.hovered() { Color32::from_rgb(0x1e, 0x1e, 0x2a) } else { Color32::from_rgb(0x15, 0x15, 0x1d) });
-						let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 3.0))).layout(Layout::right_to_left(Align::Center)));
+						let (rect, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
+						let resp = theme::hand(resp);
+						// `.idle`, `.idle:hover`.
+						ui.painter().rect_filled(rect, 4.0, Color32::from_rgb(0x12, 0x12, 0x19));
+						ui.painter().rect_stroke(rect, 4.0, egui::Stroke::new(1.0, if resp.hovered() { Color32::from_rgb(0x3d, 0x4a, 0x6a) } else { Color32::from_rgb(0x22, 0x22, 0x2e) }), egui::StrokeKind::Inside);
+						let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 4.0))).layout(Layout::right_to_left(Align::Center)));
 						if st.starting {
-							child.label(RichText::new("Starting…").small().color(theme::DIM));
-						} else if child.add_enabled(m.connected, egui::Button::new(RichText::new("▶ Start").color(Color32::WHITE)).fill(theme::START)).on_hover_text("Start monitoring").clicked() {
+							child.label(RichText::new("Starting…").size(12.0).color(Color32::from_rgb(0x7c, 0x7c, 0x8c)));
+						} else if child.add_enabled(m.connected, Btn::new("Start").with_icon(Icon::Play).tone(Tone::StartText).size(12.0).height(22.0).pad(9.0)).on_hover_text("Start monitoring").clicked() {
 							m.start(conn, &c.guid);
 						}
-						let name_r = Rect::from_min_max(rect.min + vec2(8.0, 0.0), pos2(child.min_rect().left() - 6.0, rect.bottom()));
+						let name_r = Rect::from_min_max(rect.min + vec2(9.0, 0.0), pos2(child.min_rect().left() - 6.0, rect.bottom()));
 						let g = ui.painter().layout_no_wrap(c.name(), egui::FontId::proportional(13.0), Color32::from_rgb(0xb4, 0xb6, 0xc6));
 						ui.painter().with_clip_rect(name_r).galley(pos2(name_r.left(), name_r.center().y - g.size().y / 2.0), g, Color32::WHITE);
 						let resp = resp.on_hover_text(format!("{}\n{}", c.name(), c.host_string()));
@@ -290,32 +298,47 @@ impl Overview {
 }
 
 fn config_menu(ui: &mut egui::Ui, c: &super::model::Config, m: &Model, conn: &Connection, actions: &mut Vec<Action>, reordering: &mut bool) {
-	ui.label(RichText::new(c.name()).strong());
-	ui.label(RichText::new(c.host_string()).small().color(theme::DIM));
-	ui.separator();
-	if ui.button("⤢  Open graph").clicked() {
+	use theme::{MenuIcon, menu_item};
+	ui.spacing_mut().item_spacing.y = 0.0;
+	// `.m-head`.
+	ui.add_space(2.0);
+	ui.horizontal(|ui| {
+		ui.add_space(12.0);
+		ui.vertical(|ui| {
+			ui.label(RichText::new(c.name()).strong().color(Color32::from_rgb(0xf0, 0xf0, 0xf8)));
+			ui.label(RichText::new(c.host_string()).size(12.0).color(Color32::from_rgb(0x8f, 0x93, 0xaa)));
+		});
+	});
+	menu_separator(ui);
+	if menu_item(ui, true, MenuIcon::Glyph("⤢"), "Open graph").clicked() {
 		actions.push(Action::Open(c.guid.clone()));
 		ui.close();
 	}
 	let st = m.status_of(&c.guid);
 	if st.is_running {
-		if ui.add_enabled(m.connected, egui::Button::new("■  Stop")).clicked() {
+		if menu_item(ui, m.connected, MenuIcon::Shape(Icon::Square, Color32::from_rgb(0xff, 0x90, 0x90)), "Stop").clicked() {
 			conn.send(serde_json::json!({ "action": "stop", "guid": c.guid }));
 			ui.close();
 		}
-	} else if ui.add_enabled(m.connected && !st.starting, egui::Button::new("▶  Start")).clicked() {
+	} else if menu_item(ui, m.connected && !st.starting, MenuIcon::Shape(Icon::Play, Color32::from_rgb(0x8f, 0xe0, 0x8f)), "Start").clicked() {
 		m.start(conn, &c.guid);
 		ui.close();
 	}
-	if ui.add_enabled(m.connected, egui::Button::new("✎  Edit configuration…")).clicked() {
+	if menu_item(ui, m.connected, MenuIcon::Glyph("✎"), "Edit configuration…").clicked() {
 		actions.push(Action::Edit(c.guid.clone()));
 		ui.close();
 	}
-	ui.separator();
-	if ui.button("⇅  Reorder configurations…").clicked() {
+	menu_separator(ui);
+	if menu_item(ui, true, MenuIcon::Glyph("⇅"), "Reorder configurations…").clicked() {
 		*reordering = true;
 		ui.close();
 	}
+}
+
+/// `.m-sep`.
+fn menu_separator(ui: &mut egui::Ui) {
+	let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
+	ui.painter().hline(r.x_range(), r.center().y, egui::Stroke::new(1.0, Color32::from_rgb(0x2e, 0x2e, 0x3e)));
 }
 
 /// The list of every configuration, to put in order: drag a row, or use its arrows.
@@ -326,13 +349,13 @@ fn reorder(ui: &mut egui::Ui, model: &mut Model, conn: &Connection) {
 	for (i, c) in model.configurations.iter().enumerate() {
 		let running = model.status_of(&c.guid).is_running;
 		ui.horizontal(|ui| {
-			if ui.add_enabled(i > 0, egui::Button::new("▲")).on_hover_text("Move up").clicked() {
+			if ui.add_enabled(i > 0, Btn::new("▲").named("Move up").tone(Tone::Header).size(11.0).height(22.0).min_width(26.0).pad(6.0)).on_hover_text("Move up").clicked() {
 				moved = Some((i, i - 1));
 			}
-			if ui.add_enabled(i + 1 < n, egui::Button::new("▼")).on_hover_text("Move down").clicked() {
+			if ui.add_enabled(i + 1 < n, Btn::new("▼").named("Move down").tone(Tone::Header).size(11.0).height(22.0).min_width(26.0).pad(6.0)).on_hover_text("Move down").clicked() {
 				moved = Some((i, i + 1));
 			}
-			if ui.add_enabled(i > 0, egui::Button::new("⤒")).on_hover_text("Move to the top").clicked() {
+			if ui.add_enabled(i > 0, Btn::new("⤒").named("Move to the top").tone(Tone::Header).size(11.0).height(22.0).min_width(26.0).pad(6.0)).on_hover_text("Move to the top").clicked() {
 				moved = Some((i, 0));
 			}
 			ui.label(RichText::new(if running { "●" } else { " " }).color(Color32::from_rgb(0x5c, 0xd0, 0x5c)));
@@ -356,7 +379,7 @@ fn empty(ui: &mut egui::Ui, title: &str, text: &str, button: Option<&str>) -> bo
 		ui.label(RichText::new(text).color(theme::DIM));
 		if let Some(b) = button {
 			ui.add_space(8.0);
-			clicked = ui.add(egui::Button::new(RichText::new(b).color(Color32::WHITE)).fill(theme::ACCENT_DARK)).clicked();
+			clicked = ui.add(Btn::new(b).tone(Tone::Accept).height(26.0).pad(16.0)).clicked();
 		}
 	});
 	clicked

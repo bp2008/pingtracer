@@ -4,28 +4,21 @@ Features planned for later. Each entry says what is wanted and what is known so 
 
 ## Native window polish (egui)
 
-Found by the user in the first egui build (December 2026), not a complete list. The graphs, input handling, animations
-and basic functions were fine, and the window worked with the existing background service. Fix these before making the
-egui interface run in a browser.
+Found by the user in the first egui build (December 2026). Fixed since: the dark title bar, button alignment, buttons
+and menus drawn like the web interface's (symbols as shapes, never from the emoji font), the hand pointer on
+clickable things, hover contrast, the selection color, and dialogs (sized to their content, scrolling beyond 88% of the
+window, with an always-visible close button). Still open:
 
-- **Button content alignment** is noticeably imperfect: icons and text sit off-center in many buttons.
-- **Hover states**: many have poor contrast, and hovering a clickable thing does not change the mouse pointer (it
-  should become the hand pointer on buttons, links and clickable cards, as in the web interface).
-- **Buttons that differ from the web interface**: the overview's "▶ Start" buttons show ▶ as a blue color emoji (the
-  system's emoji font) on a solid green button, where the web interface has a green-outlined dark button with a green
-  ▶. Check every button against the web interface; draw symbols like ▶ as shapes or from a font that has them as plain
-  glyphs, so the system's emoji font never supplies them.
-- **Window title bar is light** instead of dark. Windows needs the window to ask for the dark title bar
-  (`DWMWA_USE_IMMERSIVE_DARK_MODE`); check what eframe/winit's theme setting does and set it explicitly.
-- **Dialogs are not sized for their content** (History, Edit configuration, others): the configuration editor cuts
-  off its own description text at the top. Size each dialog to its content, up to the window's size, and scroll
-  inside it beyond that.
-- **The help dialog's close button (✕, upper right) is invisible until hovered**, probably a light/dark theme
-  oversight in its colors. Check every dialog's close button.
-- **Selected text has very poor contrast** (the text selection color). Choose a selection background that keeps the
-  text readable, as the web interface does.
-- **The LIVE strip's color bars** sometimes render gray where green was expected (the narrow strip right of the
-  graph). Compare its colors with the web interface's for the same data.
+- **The LIVE strip's color bars** sometimes render gray where green was expected. Gray means a hop's replies are
+  overdue (none for 2.5 ping intervals although it was answering). The native code matches the web interface's line
+  for line (the live result handling, `recentHealth`, the overdue rule, the clock offset and the colors). On the
+  simulated network, 60 samples over 30 seconds showed one gray lamp, on a hop with 27% loss after two lost pings in
+  a row, which the web interface shows too. Needs a case where the two differ: note the configuration and the hop
+  when it happens again, and compare with a browser on the same data at the same time.
+- The selection color and the configuration context menu have not been checked on screen yet.
+- Dialog contents still use egui's own look in places: field labels (12 px #a8a8b8 in the web), text inputs
+  (#252533 with a #44445a border), the editor's Hosts / program choice (a segmented control in the web) and the
+  process picker's rows. Compare each dialog with the web interface's.
 - Go through every screen side by side with the web interface for other differences in spacing, colors, fonts and
   states (disabled, hovered, pressed, focused).
 
