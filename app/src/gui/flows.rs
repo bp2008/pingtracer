@@ -11,6 +11,7 @@ use super::model::{Config, Model};
 use super::theme;
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 const HEAD_H: f32 = 24.0;
@@ -18,11 +19,128 @@ const ROW_H: f32 = 20.0;
 const CHART_W: f32 = 240.0;
 const CHART_H: f32 = 64.0;
 const CHART_SPAN: Duration = Duration::from_secs(60);
+/// Rows that come, go or move slide this quickly, so that the eye can follow a host (ProcessFlows.vue's `.flow-move`).
+const MOVE: Duration = Duration::from_millis(180);
+/// How far a row that comes or goes slides from or to the left.
+const SLIDE_X: f32 = 16.0;
 
 #[derive(Default)]
 pub struct FlowsState {
 	/// While the pointer is over the list: the order of the hosts when it came, and their last details.
 	frozen: Option<(Vec<String>, Vec<Value>)>,
+	/// Where each row is shown, by address: its place in the list, moving from one to another.
+	rows: HashMap<String, RowPlace>,
+	/// Rows that left the list, fading out where they were (they take no room).
+	leaving: Vec<Leaving>,
+}
+
+/// A row's place in the list, in rows from the top: moving from `from` to `to` since `start`.
+struct RowPlace {
+	from: f32,
+	to: f32,
+	start: Instant,
+	/// When the row came (it fades in from the left).
+	came: Option<Instant>,
+	last: Value,
+	gone: bool,
+}
+
+struct Leaving {
+	at: f32,
+	start: Instant,
+	f: Value,
+	gone: bool,
+}
+
+/// 0 to 1 over `MOVE` since `start`, easing out (CSS `ease-out`, near enough).
+fn progress(start: Instant, now: Instant) -> f32 {
+	let t = (now.duration_since(start).as_secs_f32() / MOVE.as_secs_f32()).clamp(0.0, 1.0);
+	1.0 - (1.0 - t) * (1.0 - t)
+}
+
+impl RowPlace {
+	fn at(&self, now: Instant) -> f32 {
+		self.from + (self.to - self.from) * progress(self.start, now)
+	}
+
+	fn moving(&self, now: Instant) -> bool {
+		(self.from != self.to && now.duration_since(self.start) < MOVE) || self.came.is_some_and(|c| now.duration_since(c) < MOVE)
+	}
+}
+
+impl FlowsState {
+	/// Places the rows in their new order: a row whose place changed slides from where it is shown to its new place, a new
+	/// row fades in from the left (except when the list first appears, as a TransitionGroup does), and a row that left
+	/// fades out to the left.  Without motion (the system's animation effects off), every row is at its place at once.
+	fn place(&mut self, rows: &[(Value, bool)], now: Instant, motion: bool) {
+		let first = self.rows.is_empty();
+		let mut seen = std::collections::HashSet::new();
+		for (i, (f, gone)) in rows.iter().enumerate() {
+			let ip = f["ip"].as_str().unwrap_or("").to_string();
+			let to = i as f32;
+			match self.rows.get_mut(&ip) {
+				Some(p) => {
+					if p.to != to {
+						p.from = if motion { p.at(now) } else { to };
+						p.to = to;
+						p.start = now;
+					}
+					p.last = f.clone();
+					p.gone = *gone;
+				}
+				None => {
+					let came = (motion && !first).then_some(now);
+					self.rows.insert(ip.clone(), RowPlace { from: to, to, start: now, came, last: f.clone(), gone: *gone });
+				}
+			}
+			seen.insert(ip);
+		}
+		let left: Vec<String> = self.rows.keys().filter(|ip| !seen.contains(*ip)).cloned().collect();
+		for ip in left {
+			if let Some(p) = self.rows.remove(&ip) {
+				if motion {
+					self.leaving.push(Leaving { at: p.at(now), start: now, f: p.last, gone: p.gone });
+				}
+			}
+		}
+		self.leaving.retain(|l| now.duration_since(l.start) < MOVE);
+	}
+
+	fn clear(&mut self) {
+		self.rows.clear();
+		self.leaving.clear();
+	}
+
+	fn moving(&self, now: Instant) -> bool {
+		!self.leaving.is_empty() || self.rows.values().any(|p| p.moving(now))
+	}
+}
+
+/// The system asks for less motion: Windows' "Animation effects" off (what browsers report as `prefers-reduced-motion`).
+fn reduced_motion() -> bool {
+	#[cfg(windows)]
+	{
+		use std::sync::atomic::{AtomicU8, Ordering};
+		use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+		// Read once: 0 not yet, 1 motion, 2 reduced.
+		static STATE: AtomicU8 = AtomicU8::new(0);
+		match STATE.load(Ordering::Relaxed) {
+			1 => false,
+			2 => true,
+			_ => {
+				let mut on: i32 = 1;
+				// SAFETY: SPI_GETCLIENTAREAANIMATION writes a BOOL to the pointer.
+				let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut on as *mut i32 as *mut _, 0) } != 0;
+				let reduced = ok && on == 0;
+				STATE.store(if reduced { 2 } else { 1 }, Ordering::Relaxed);
+				reduced
+			}
+		}
+	}
+	#[cfg(not(windows))]
+	{
+		false
+	}
 }
 
 /// What the panel reports: the session of the host under the pointer (its graph rows are highlighted).
@@ -84,6 +202,7 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, model: &Model, data: &DataStore, cfg:
 	}
 	if *collapsed {
 		st.frozen = None;
+		st.clear();
 		return out;
 	}
 	let mut y = head.bottom();
@@ -92,6 +211,7 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, model: &Model, data: &DataStore, cfg:
 		y += 20.0;
 	}
 	if live.is_empty() {
+		st.clear();
 		return out;
 	}
 	// The rows, in a steady order while the pointer is over the list.
@@ -136,57 +256,80 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, model: &Model, data: &DataStore, cfg:
 	y += ROW_H;
 	let clip = p.with_clip_rect(Rect::from_min_max(pos2(rect.left(), y), rect.max));
 	let mut tip: Option<(Value, bool, Rect)> = None;
-	let shown = rows.len();
-	for (f, gone) in &rows {
-		if y > rect.bottom() {
-			break;
-		}
-		let r = Rect::from_min_size(pos2(rect.left(), y), vec2(w, ROW_H));
+	let now_i = Instant::now();
+	st.place(&rows, now_i, !reduced_motion());
+	let top = y;
+	// One row at `r`, faded to `alpha` and moved `ox` to the right; true if the pointer is over it.
+	let draw_row = |f: &Value, gone: bool, r: Rect, alpha: f32, ox: f32, live_row: bool, out: &mut Outcome| -> bool {
 		let ip = f["ip"].as_str().unwrap_or("");
 		let monitored = f["monitored"] == true && !gone;
-		let hovered = ui.rect_contains_pointer(r) && r.bottom() <= rect.bottom() + ROW_H;
-		if hovered || hot_ip.as_deref() == Some(ip) {
-			clip.rect_filled(r, 0.0, Color32::from_rgb(0x22, 0x22, 0x34));
+		let hovered = live_row && ui.rect_contains_pointer(r) && r.bottom() <= rect.bottom() + ROW_H;
+		if live_row && (hovered || hot_ip.as_deref() == Some(ip)) {
+			clip.rect_filled(r, 0.0, Color32::from_rgb(0x22, 0x22, 0x34).gamma_multiply(alpha));
 		}
-		let color = if monitored { theme::TEXT } else { Color32::from_gray(120) };
+		let color = if monitored { theme::TEXT } else { Color32::from_gray(120) }.gamma_multiply(alpha);
 		let cy = r.center().y;
+		let x = |c: f32| c + ox;
 		let host = f["host"].as_str().unwrap_or("");
 		let label = if host.is_empty() { ip.to_string() } else { format!("{host}  {ip}") };
-		clip.with_clip_rect(Rect::from_min_max(pos2(cols[0], r.top()), pos2(cols[1] - 8.0, r.bottom()))).text(pos2(cols[0], cy), Align2::LEFT_CENTER, label, small.clone(), color);
-		clip.text(pos2(cols[1], cy), Align2::LEFT_CENTER, protocol(f), small.clone(), color);
+		clip.with_clip_rect(Rect::from_min_max(pos2(x(cols[0]), r.top()), pos2(x(cols[1]) - 8.0, r.bottom()))).text(pos2(x(cols[0]), cy), Align2::LEFT_CENTER, label, small.clone(), color);
+		clip.text(pos2(x(cols[1]), cy), Align2::LEFT_CENTER, protocol(f), small.clone(), color);
 		if tracing && !gone {
-			clip.text(pos2(cols[3] - 6.0, cy), Align2::RIGHT_CENTER, format::rate(f["sentBps"].as_f64().unwrap_or(0.0)), small.clone(), color);
-			clip.text(pos2(cols[4] + 40.0, cy), Align2::RIGHT_CENTER, format::rate(f["recvBps"].as_f64().unwrap_or(0.0)), small.clone(), color);
+			clip.text(pos2(x(cols[3]) - 6.0, cy), Align2::RIGHT_CENTER, format::rate(f["sentBps"].as_f64().unwrap_or(0.0)), small.clone(), color);
+			clip.text(pos2(x(cols[4]) + 40.0, cy), Align2::RIGHT_CENTER, format::rate(f["recvBps"].as_f64().unwrap_or(0.0)), small.clone(), color);
 		}
-		clip.with_clip_rect(Rect::from_min_max(pos2(cols[4] + 52.0, r.top()), pos2(cols[5] - 8.0, r.bottom()))).text(pos2(cols[4] + 52.0, cy), Align2::LEFT_CENTER, state(f, *gone, cfg), small.clone(), if monitored { theme::OK } else { color });
+		let state_color = if monitored { theme::OK.gamma_multiply(alpha) } else { color };
+		clip.with_clip_rect(Rect::from_min_max(pos2(x(cols[4]) + 52.0, r.top()), pos2(x(cols[5]) - 8.0, r.bottom()))).text(pos2(x(cols[4]) + 52.0, cy), Align2::LEFT_CENTER, state(f, gone, cfg), small.clone(), state_color);
 		// The lamp: the recent health of the pings to the host, as in the live strip.
-		let lamp = Rect::from_center_size(pos2(cols[5] + 6.0, cy), vec2(12.0, 12.0));
+		let lamp = Rect::from_center_size(pos2(x(cols[5]) + 6.0, cy), vec2(12.0, 12.0));
 		let sid = f["sessionId"].as_u64().map(|s| s as u32).filter(|_| monitored);
 		match sid.and_then(|sid| data.sessions.get(&sid)) {
 			None => {
-				clip.rect_stroke(lamp, 2.0, Stroke::new(1.0, Color32::from_gray(80)), egui::StrokeKind::Inside);
+				clip.rect_stroke(lamp, 2.0, Stroke::new(1.0, Color32::from_gray(80).gamma_multiply(alpha)), egui::StrokeKind::Inside);
 			}
 			Some(s) => {
 				let ttl = if s.meta.mode == "trace" { if s.meta.dest_ttl > 0 { s.meta.dest_ttl } else { s.replied_ttls.iter().copied().max().unwrap_or(0) } } else { 0 };
 				let (c, lost) = super::graph::lamp(s.recent_health(ttl, now), cfg);
 				let red = if lost > 0.0 { (lost * 12.0).max(2.4).min(12.0) } else { 0.0 };
-				clip.rect_filled(lamp, 2.0, c);
+				clip.rect_filled(lamp, 2.0, c.gamma_multiply(alpha));
 				if red > 0.0 {
-					clip.rect_filled(Rect::from_min_size(lamp.min, vec2(12.0, red)), 2.0, super::graph::bars::c::LOST);
+					clip.rect_filled(Rect::from_min_size(lamp.min, vec2(12.0, red)), 2.0, super::graph::bars::c::LOST.gamma_multiply(alpha));
 				}
 			}
 		}
 		if hovered {
 			out.hovered_session = sid;
+		}
+		hovered
+	};
+	// Rows that left, under the others: fading out to the left, where they were.
+	for l in &st.leaving {
+		let k = progress(l.start, now_i);
+		let r = Rect::from_min_size(pos2(rect.left(), top + l.at * ROW_H), vec2(w, ROW_H));
+		if r.top() <= rect.bottom() {
+			draw_row(&l.f, l.gone, r, 1.0 - k, -SLIDE_X * k, false, &mut out);
+		}
+	}
+	for (f, gone) in &rows {
+		let ip = f["ip"].as_str().unwrap_or("");
+		let Some(place) = st.rows.get(ip) else { continue };
+		let r = Rect::from_min_size(pos2(rect.left(), top + place.at(now_i) * ROW_H), vec2(w, ROW_H));
+		if r.top() > rect.bottom() {
+			continue;
+		}
+		let k = place.came.map_or(1.0, |c| progress(c, now_i));
+		if draw_row(f, *gone, r, k, -SLIDE_X * (1.0 - k), true, &mut out) {
 			tip = Some((f.clone(), *gone, r));
 		}
-		y += ROW_H;
+	}
+	y = top + rows.len() as f32 * ROW_H;
+	if st.moving(now_i) {
+		ui.ctx().request_repaint();
 	}
 	let total = info.and_then(|i| i["total"].as_u64()).unwrap_or(0) as usize;
 	if total > live.len() && y < rect.bottom() {
 		clip.text(pos2(cols[0], y + ROW_H / 2.0), Align2::LEFT_CENTER, format!("and {} more", total - live.len()), small.clone(), theme::DIM);
 	}
-	let _ = shown;
 	// The lamps follow the pings.
 	ui.ctx().request_repaint_after(Duration::from_millis(500));
 	if let Some((f, gone, r)) = tip {
@@ -259,4 +402,65 @@ fn state(f: &Value, gone: bool, cfg: &Config) -> String {
 		return "Not monitored (limit reached)".into();
 	}
 	format!("Not in use{idle}")
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use serde_json::json;
+
+	fn rows(ips: &[&str]) -> Vec<(Value, bool)> {
+		ips.iter().map(|ip| (json!({ "ip": ip }), false)).collect()
+	}
+
+	#[test]
+	fn rows_slide_to_their_new_places() {
+		let mut st = FlowsState::default();
+		let t0 = Instant::now();
+		st.place(&rows(&["a", "b", "c"]), t0, true);
+		// The first rows are just there.
+		assert!(st.rows.values().all(|p| p.came.is_none()));
+		assert!(!st.moving(t0));
+		// "c" moves to the top: it slides up from row 2, the others down by one.
+		st.place(&rows(&["c", "a", "b"]), t0, true);
+		assert_eq!(st.rows["c"].at(t0), 2.0);
+		let mid = t0 + MOVE / 2;
+		let c = st.rows["c"].at(mid);
+		assert!(c > 0.0 && c < 1.0, "past halfway, as ease-out is: {c}");
+		assert!(st.moving(mid));
+		let end = t0 + MOVE;
+		assert_eq!((st.rows["c"].at(end), st.rows["a"].at(end), st.rows["b"].at(end)), (0.0, 1.0, 2.0));
+		assert!(!st.moving(end));
+		// Moved again half way: it goes on from where it is shown, not from where it was going.
+		st.place(&rows(&["a", "b", "c"]), mid, true);
+		assert_eq!(st.rows["c"].at(mid), c);
+	}
+
+	#[test]
+	fn rows_come_and_go() {
+		let mut st = FlowsState::default();
+		let t0 = Instant::now();
+		st.place(&rows(&["a", "b"]), t0, true);
+		st.place(&rows(&["a", "d"]), t0, true);
+		assert!(st.rows["d"].came.is_some());
+		assert_eq!(st.leaving.len(), 1);
+		assert_eq!(st.leaving[0].f["ip"], "b");
+		assert_eq!(st.leaving[0].at, 1.0);
+		// Gone once faded.
+		st.place(&rows(&["a", "d"]), t0 + MOVE, true);
+		assert!(st.leaving.is_empty());
+	}
+
+	#[test]
+	fn without_motion_rows_are_in_place_at_once() {
+		let mut st = FlowsState::default();
+		let t0 = Instant::now();
+		st.place(&rows(&["a", "b"]), t0, false);
+		st.place(&rows(&["b", "a", "e"]), t0, false);
+		assert_eq!((st.rows["b"].at(t0), st.rows["a"].at(t0)), (0.0, 1.0));
+		assert!(st.rows["e"].came.is_none());
+		st.place(&rows(&["e"]), t0, false);
+		assert!(st.leaving.is_empty());
+		assert!(!st.moving(t0));
+	}
 }

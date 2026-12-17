@@ -31,6 +31,8 @@ configuration list in a narrow pane's bar shrinking first, and the mouse's back 
   buttons do nothing in it). Left as it is for 3.0.0-a2: the browser interface is to be ported to egui later.
 - **A short pane's "Press Start" card** spills over the pane's own toolbar (seen with three panes stacked in a window
   700 pixels tall): it should shrink, or drop its line of text, to fit.
+- **The web interface's waterfalls** still give a program's every host a row for the whole time shown, empty or not
+  (Waterfall.js); the window's show only the hosts with pings in the last minute.  Its host list already animates.
 - **Not yet tried by hand** (background testing cannot reach them): the mouse's back and forward buttons, the questions
   before closing a dialog with unsaved changes, and a time scale chosen from the Overview menu.
 - **Popup menus and screen readers**: the accessibility rectangles of a popup menu's items are about 16 pixels off

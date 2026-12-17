@@ -22,6 +22,9 @@ pub const CELL_PT: f32 = 2.0;
 pub const HEIGHT_PT: f32 = 48.0;
 /// Results never fill forward further than this (ms) into columns without results of their own.
 const MAX_FILL_MS: f64 = 30000.0;
+/// A program's waterfall (process monitoring) shows only its hosts that had pings this recently (ms): it shows the
+/// program's recent health, not every host it talked to in the time shown.
+const RECENT_MS: f64 = 60000.0;
 /// A destination row is this many times as tall as a hop on the way to it.
 const DEST_WEIGHT: usize = 2;
 
@@ -203,6 +206,8 @@ pub struct WfRow {
 	pub unreached: bool,
 	pub silent: bool,
 	succ: u32,
+	/// The end (ms) of the newest cell with pings; negative infinity if none is in view.
+	last: f64,
 	pub y0: usize,
 	pub h: usize,
 }
@@ -252,6 +257,8 @@ pub struct Waterfall {
 	/// What the last drawing was made of: (newest column, meta version, width, levels, change sequence).
 	drawn: Option<(i64, u64, usize, &'static [i64], u64)>,
 	seen_change: u64,
+	/// A program's waterfall: only its recently active hosts, and no rows without pings (see `RECENT_MS`).
+	recent_only: bool,
 }
 
 impl Waterfall {
@@ -277,6 +284,7 @@ impl Waterfall {
 			has_sessions: false,
 			drawn: None,
 			seen_change: 0,
+			recent_only: false,
 		}
 	}
 
@@ -294,6 +302,11 @@ impl Waterfall {
 	#[allow(clippy::too_many_arguments)]
 	pub fn update(&mut self, ctx: &egui::Context, data: &mut DataStore, conn: &Connection, cfg: &Config, now: f64, levels: &'static [i64], w_dev: usize) -> bool {
 		let dpr = ctx.pixels_per_point();
+		let recent_only = !cfg.process_name.is_empty();
+		if recent_only != self.recent_only {
+			self.recent_only = recent_only;
+			self.drawn = None;
+		}
 		if self.ramp.as_ref().is_none_or(|r| r.key != (cfg.bad_threshold, cfg.worse_threshold, cfg.upper_limit)) {
 			self.ramp = Some(Ramp::new(cfg));
 			self.drawn = None;
@@ -358,6 +371,14 @@ impl Waterfall {
 				session_count += 1;
 			}
 			rows.extend(sr);
+		}
+		if self.recent_only && !rows.is_empty() {
+			// Read once to see which hosts had pings lately, then keep those hosts' rows that have pings in view.
+			self.layout_rows(&mut rows, session_count);
+			self.gather(data, &mut rows, &segs, cols);
+			let active: std::collections::HashSet<u32> = rows.iter().filter(|r| r.last >= now - RECENT_MS).map(|r| r.sid).collect();
+			rows.retain(|r| active.contains(&r.sid) && r.last > f64::NEG_INFINITY);
+			session_count = active.len();
 		}
 		let h = self.layout_rows(&mut rows, session_count);
 		self.gather(data, &mut rows, &segs, cols);
@@ -425,6 +446,7 @@ impl Waterfall {
 			let (mut last_t0, mut last_end, mut spacing) = (f64::NEG_INFINITY, f64::NEG_INFINITY, 0.0);
 			let (mut l_n, mut l_lost, mut l_avg) = (0u16, 0u16, 0f32);
 			let mut succ = 0u32;
+			let mut last = f64::NEG_INFINITY;
 			let mut gi = 0;
 			for k in (0..segs.len()).rev() {
 				let seg = segs[k];
@@ -475,6 +497,7 @@ impl Waterfall {
 							last_end = t0 + ms;
 							(l_n, l_lost, l_avg) = (nn, lo, a);
 							succ += (nn - lo) as u32;
+							last = last.max(t0 + ms);
 						} else {
 							no_result(o, t0, t0 + ms, &mut self.kind, &mut self.n, &mut self.lost, &mut self.avg, &mut last_t0, &mut last_end, &mut spacing, (l_n, l_lost, l_avg));
 						}
@@ -496,12 +519,14 @@ impl Waterfall {
 							last_end = p.t1;
 							(l_n, l_lost, l_avg) = (self.n[o], self.lost[o], a);
 							succ += st.n - st.lost;
+							last = last.max(p.t1);
 						}
 						None => no_result(o, p.t0, p.t1, &mut self.kind, &mut self.n, &mut self.lost, &mut self.avg, &mut last_t0, &mut last_end, &mut spacing, (l_n, l_lost, l_avg)),
 					}
 				}
 			}
 			row.succ = succ;
+			row.last = last;
 		}
 		// A hop with no replies in view while its destination answers is ignoring pings: gray, not red.
 		let dest_ok: Vec<u32> = rows.iter().filter(|r| r.dest && r.succ > 0).map(|r| r.sid).collect();
@@ -657,7 +682,7 @@ impl Waterfall {
 
 /// The rows of a session for the columns of `ranges` (ms, lo, hi).
 fn session_rows(s: &Session, ranges: &[(i64, i64, i64)]) -> Vec<WfRow> {
-	let row = |ttl: u8, dest: bool, unreached: bool| WfRow { sid: s.id, ttl, dest, unreached, silent: false, succ: 0, y0: 0, h: 0 };
+	let row = |ttl: u8, dest: bool, unreached: bool| WfRow { sid: s.id, ttl, dest, unreached, silent: false, succ: 0, last: f64::NEG_INFINITY, y0: 0, h: 0 };
 	if s.meta.mode == "direct" {
 		return vec![row(0, true, false)];
 	}
