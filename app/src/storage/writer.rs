@@ -22,8 +22,6 @@ use std::io;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-/// How often hosts' last-seen times are saved when nothing else about them changed.
-const CATALOG_INTERVAL_MS: i64 = 3_600_000;
 /// A ping is saved once it is this long past its timeout.
 const STABLE_MARGIN_MS: i64 = 2000;
 
@@ -52,9 +50,8 @@ struct Entry {
 	queue: Arc<Mutex<Vec<RouteEvent>>>,
 	/// When the session stopped being monitored; it is let go once everything up to then is saved.
 	ended: Option<i64>,
-	/// The description and last-seen time last saved in a catalog.
+	/// The description last saved in a catalog.
 	saved_desc: Option<HostDesc>,
-	saved_seen: i64,
 	last_seen: i64,
 }
 
@@ -92,7 +89,6 @@ struct State {
 	/// 1-minute summaries are written up to here, and the sessions' disk floor is here.
 	m1_to: i64,
 	pending: Vec<Pending>,
-	catalog_at: i64,
 	closed: bool,
 	failing: bool,
 	/// Pings dropped because their time was before the data already saved (the clock was set back).
@@ -123,7 +119,6 @@ impl RunWriter {
 				raw_to: start,
 				m1_to: start,
 				pending: Vec::new(),
-				catalog_at: i64::MIN,
 				closed: false,
 				failing: false,
 				dropped: 0,
@@ -175,7 +170,7 @@ impl RunWriter {
 		};
 		let queue = Arc::new(Mutex::new(Vec::new()));
 		let listener = Some(session.add_listener(Arc::new(WriterListener { queue: Arc::clone(&queue) })));
-		st.entries.push(Entry { session: Arc::clone(session), cursors, listener, queue, ended: None, saved_desc: None, saved_seen: i64::MIN, last_seen: i64::MIN });
+		st.entries.push(Entry { session: Arc::clone(session), cursors, listener, queue, ended: None, saved_desc: None, last_seen: i64::MIN });
 	}
 
 	/// Stops saving a session whose monitor has stopped (what it has is still saved).
@@ -277,7 +272,7 @@ impl RunWriter {
 				}
 			}
 		}
-		self.save_catalog(st, now, partial_summary);
+		self.save_catalog(st, now);
 		if st.failing {
 			st.failing = false;
 			(self.log)("Saving graph data works again.".into());
@@ -396,24 +391,25 @@ impl RunWriter {
 		true
 	}
 
-	fn save_catalog(&self, st: &mut State, now: i64, always: bool) {
-		let due = always || now.saturating_sub(st.catalog_at) >= CATALOG_INTERVAL_MS;
+	/// Saves the descriptions of hosts that are new or changed (but for the destination hop, which the data frames
+	/// record).  When a host last had data is told by the data itself (see [`ConfigStore::hosts_seen`]).
+	fn save_catalog(&self, st: &mut State, now: i64) {
 		let mut list = Vec::new();
-		let mut changed = false;
-		for e in &st.entries {
+		let mut which = Vec::new();
+		for (i, e) in st.entries.iter().enumerate() {
 			let desc = e.session.descriptor(&e.session.lock());
-			changed |= e.saved_desc.as_ref() != Some(&desc) || (due && e.last_seen > e.saved_seen);
-			list.push((desc, e.last_seen));
+			if !e.saved_desc.as_ref().is_some_and(|s| s.covers(&desc)) {
+				list.push((desc, e.last_seen));
+				which.push(i);
+			}
 		}
-		if !changed {
+		if list.is_empty() {
 			return;
 		}
 		match self.store.append_catalog(now, &list) {
 			Ok(()) => {
-				st.catalog_at = now;
-				for (e, (d, seen)) in st.entries.iter_mut().zip(list) {
-					e.saved_desc = Some(d);
-					e.saved_seen = seen;
+				for (i, (d, _)) in which.into_iter().zip(list) {
+					st.entries[i].saved_desc = Some(d);
 				}
 			}
 			Err(e) => self.failed(st, &e),

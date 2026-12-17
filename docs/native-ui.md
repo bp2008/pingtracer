@@ -93,6 +93,10 @@ Working and tested by hand in the window (on Windows; the graphs also on Linux):
 
 - Graphs: zoom levels and the scaling methods, zoom and layout animations, panning and pull-to-live, fill-forward,
   markers, the live strip, the axis, tooltips, the focus marker, saved sessions (History).
+- Zoom goes out to a week per column, so years of saved history fit on one screen. The browser interface stops at 4
+  hours. The time axis (`graph/axis.rs`) steps by the local calendar: clock times, then days, months and years.
+  Every year boundary in view is marked, with its year in bold orange where there is room. Tooltips give the year
+  of times outside the current year.
 - Panes: split, close, resize by dragging, the layout saved and restored when the window opens again; one-graph view;
   graphs only (G). The pane toolbar drops the status, the counts and then the zoom buttons as a pane narrows.
 - The overview: waterfalls for every running configuration on one time scale (all the single and stepped scales),

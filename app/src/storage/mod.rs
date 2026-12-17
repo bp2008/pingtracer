@@ -15,6 +15,8 @@ pub mod session;
 pub mod stats;
 pub mod store;
 #[cfg(test)]
+mod artificial;
+#[cfg(test)]
 mod study;
 #[cfg(test)]
 mod tests;

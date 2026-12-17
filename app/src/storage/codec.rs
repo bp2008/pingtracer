@@ -76,6 +76,33 @@ impl HostDesc {
 		HostDesc { key: key.to_string(), mode, display_name: key.to_string(), interval_ms: 0, timeout_ms: 0, dest_ttl: 0, targets: Vec::new(), replied: Vec::new() }
 	}
 
+	/// `newer`, keeping everything ever known of the host's targets and replying hops from this one.
+	pub fn merged(&self, newer: &HostDesc) -> HostDesc {
+		let mut d = newer.clone();
+		for t in &self.targets {
+			if !d.targets.contains(t) {
+				d.targets.insert(0, *t);
+			}
+		}
+		for t in &self.replied {
+			if !d.replied.contains(t) {
+				d.replied.push(*t);
+			}
+		}
+		d.replied.sort();
+		d
+	}
+
+	/// True if a catalog that already says this would learn nothing from `newer`.  The destination hop is left out: it
+	/// can change with every route change, and the data frames record it (see [`ConfigStore::hosts_seen`]).
+	///
+	/// [`ConfigStore::hosts_seen`]: super::store::ConfigStore::hosts_seen
+	pub fn covers(&self, newer: &HostDesc) -> bool {
+		let mut m = self.merged(newer);
+		m.dest_ttl = self.dest_ttl;
+		m == *self
+	}
+
 	fn put(&self, b: &mut Vec<u8>) {
 		b.put_string(&self.key);
 		b.put_u8(self.mode as u8);

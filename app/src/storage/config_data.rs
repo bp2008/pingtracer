@@ -104,6 +104,13 @@ impl ConfigDataSet {
 			match try_acquire_run_lock(&set.directory) {
 				Ok(Some(_lock)) => {
 					let started = std::time::Instant::now();
+					// To the log file as well as the window: a service has no window, and a conversion takes a while.
+					let both = |m: String| {
+						crate::logger::info(&m);
+						log(m);
+					};
+					both(format!("Converting the saved data of {config_name} to the new format."));
+					let log = &both;
 					let store = set.store();
 					let r = migrate::migrate(&set.directory, config_guid, &store, now, log);
 					if let Err(e) = store.rollup(now) {
@@ -132,14 +139,19 @@ impl ConfigDataSet {
 		}
 		let runs = store.runs();
 		let cutoff = compute_cutoff(&runs, retention_ms);
-		let catalog = store.catalog();
 		let found: Vec<(String, SessionMode)>;
+		let catalog;
 		let hosts = match all_of_mode {
 			Some(mode) => {
+				let all: Vec<(String, SessionMode)> = store.catalog().iter().filter(|c| c.desc.mode == mode).map(|c| (c.desc.key.clone(), mode)).collect();
+				catalog = store.hosts_seen(&all, cutoff);
 				found = catalog.iter().filter(|c| c.desc.mode == mode && c.last_seen >= cutoff).map(|c| (c.desc.key.clone(), mode)).collect();
 				&found[..]
 			}
-			None => hosts,
+			None => {
+				catalog = store.hosts_seen(hosts, i64::MIN);
+				hosts
+			}
 		};
 		let origin = runs.first().map_or(now, |r| r.0);
 		let events = store.events();

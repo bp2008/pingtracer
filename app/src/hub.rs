@@ -41,6 +41,16 @@ use tokio::sync::watch;
 
 const MAX_LOG_LINES: usize = 1000;
 const MAX_QUERY_COLUMNS: i64 = 4096;
+/// Column queries answered at once, of all clients together.
+const QUERY_THREADS: usize = 8;
+static QUERY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(QUERY_THREADS);
+
+/// True for a column query, which may run beside the client's other messages.
+fn is_query(message: &str) -> bool {
+	// Cheap first: only messages that mention it are parsed (again; a query's JSON is short).
+	message.contains("query") && serde_json::from_str::<Value>(message).is_ok_and(|v| v.get("action").and_then(Value::as_str) == Some("query"))
+}
+
 /// A configuration's saved data stays in memory this long after nothing uses it (no run, no subscriber).
 const UNLOAD_DELAY: Duration = Duration::from_secs(120);
 pub const CONFIG_CHANNEL_PREFIX: &str = "cfg:";
@@ -526,7 +536,9 @@ impl Hub {
 			self.drop_client(&c);
 		}
 		let id = configs::new_guid().replace('-', "")[..8].to_string();
-		// Messages from the client are handled one at a time, in order, on a blocking thread (they may read files).
+		// Messages from the client are handled one at a time, in order, on a blocking thread (they may read files).  But
+		// column queries run side by side (up to QUERY_THREADS of all clients' at once): each stands alone, its answer
+		// names it, and a graph of many hosts asks for many at once.
 		let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 		let client = ClientConnection::new(id.clone(), owner.to_string(), local, sink, tx);
 		lock(&self.clients).push(Arc::clone(&client));
@@ -537,6 +549,14 @@ impl Hub {
 			while let Some(message) = rx.recv().await {
 				let hub = Arc::clone(&hub);
 				let c = Arc::clone(&c);
+				if is_query(&message) {
+					let Ok(permit) = QUERY_SLOTS.acquire().await else { continue };
+					tokio::task::spawn_blocking(move || {
+						hub.handle_client_message(&c, &message);
+						drop(permit);
+					});
+					continue;
+				}
 				let _ = tokio::task::spawn_blocking(move || hub.handle_client_message(&c, &message)).await;
 			}
 		});
@@ -858,6 +878,7 @@ impl Hub {
 	}
 
 	fn handle_query(&self, client: &Arc<ClientConnection>, msg: &Value) {
+		// (Run side by side with other queries and with the client's other messages; see `is_query`.)
 		let query_id = msg.get("qid").and_then(Value::as_f64).unwrap_or(0.0) as i64 as u32;
 		let session_id = msg.get("sessionId").and_then(Value::as_f64).unwrap_or(0.0) as u32;
 		let ms_per_col = (msg.get("msPerCol").and_then(Value::as_f64).unwrap_or(1000.0) as i64).max(1);

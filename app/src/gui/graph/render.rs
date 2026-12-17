@@ -17,8 +17,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 /// Milliseconds per device-pixel column for each zoom step.
-pub const ZOOM_LEVELS: [i64; 22] = [
+pub const ZOOM_LEVELS: [i64; 28] = [
 	10, 20, 50, 100, 200, 250, 500, 1000, 2000, 5000, 10000, 15000, 30000, 60000, 120000, 300000, 600000, 900000, 1800000, 3600000, 7200000, 14400000,
+	21600000, 43200000, 86400000, 172800000, 345600000, 604800000,
 ];
 const SCALING_ZOOM: i64 = 1;
 const SCALING_ZOOM_UNLIMITED: i64 = 2;
@@ -810,6 +811,8 @@ impl Renderer {
 			self.stats_dirty = true;
 			self.labels_changed = true;
 			let key: Vec<(u32, f64, Option<f64>, usize)> = data.sessions_of(&self.channel).iter().map(|s| (s.id, s.meta.start_ms, s.meta.end_ms, s.meta.gaps.len())).collect();
+			// The sessions just arrived (the graph was opened): go straight to where they end, with no slide.
+			let arrived = self.extent_key.is_empty() && !key.is_empty();
 			if key != self.extent_key {
 				self.extent_key = key;
 				self.invalidate_all();
@@ -822,7 +825,7 @@ impl Renderer {
 				self.view_changed();
 			} else if (self.live || self.slide.is_some_and(|s| s.live)) && self.all_stopped(data) {
 				let ec = self.end_col(data, now);
-				self.set_right_col(ec, true, data, now);
+				self.set_right_col(ec, !arrived, data, now);
 			}
 			self.was_running = running;
 			// Route events and addresses change the markers and strips.
@@ -1938,7 +1941,8 @@ mod tests {
 	fn zoom_fit() {
 		assert_eq!(fit_zoom(5.0), 10);
 		assert_eq!(fit_zoom(1234.0), 1300);
-		assert_eq!(fit_zoom(1e12), 14400000);
+		assert_eq!(fit_zoom(1e12), 604800000);
+		assert_eq!(fit_zoom(2.5e8), 250000000);
 	}
 
 	#[test]

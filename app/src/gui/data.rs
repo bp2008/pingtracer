@@ -15,9 +15,10 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 pub const CHUNK_COLS: usize = 256;
 const MAX_CHUNKS_PER_ZOOM: usize = 64;
 const MAX_ZOOMS_PER_SESSION: usize = 12;
-/// The server answers one query at a time, in order, so more queries in flight would only commit it to work that may be
-/// stale by the time it gets to it.  Two keep it busy without waiting for a round trip between queries.
-const MAX_CONCURRENT_QUERIES: usize = 2;
+/// Queries sent and not yet answered.  Answers are taken once a frame, so this many is what one frame can ask for: enough
+/// for every host of a few graphs (the server answers several at once, most in well under a millisecond), few enough that
+/// after a quick series of zoom steps the server is not left working through views no longer shown.
+const MAX_CONCURRENT_QUERIES: usize = 32;
 /// The server's limit on columns per query, in chunks.
 const MAX_CHUNKS_PER_QUERY: usize = 16;
 /// Finer zoom levels than this many times the requested one are not used for provisional data (too many columns).

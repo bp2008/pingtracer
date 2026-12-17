@@ -283,6 +283,8 @@ pub struct Scan {
 	pub file_len: u64,
 	/// Byte ranges that held no good frame (damage, or an incomplete frame at the end).
 	pub damaged: Vec<(u64, u64)>,
+	/// The file header was damaged, and the file was recognized by its frames (see [`scan_as`]).
+	pub header_damaged: bool,
 }
 
 impl Scan {
@@ -317,9 +319,23 @@ pub fn file_header_bytes(kind: FileKind) -> [u8; FILE_HEADER_LEN as usize] {
 /// Finds the frames of a file.  With `verify_payloads`, each frame's payload checksum is checked too (reading the whole
 /// file); otherwise only headers are read, and a damaged payload is found when it is read.
 pub fn scan(file: &File, verify_payloads: bool) -> io::Result<Scan> {
+	scan_as(file, verify_payloads, None)
+}
+
+/// [`scan`], but a file whose 8-byte header is damaged is still read as an `expected` file if it holds at least one frame
+/// whose payload checks, so that damage to the header costs no more than damage anywhere else.  (A newer format would
+/// use other file names, so a file of this name with frames of this format is of this version.)
+pub fn scan_as(file: &File, verify_payloads: bool, expected: Option<FileKind>) -> io::Result<Scan> {
 	let file_len = file.metadata()?.len();
 	let mut s = Scan { file_len, valid_end: FILE_HEADER_LEN.min(file_len), ..Default::default() };
-	s.kind = Some(read_file_header(file)?);
+	match (read_file_header(file), expected) {
+		(Ok(k), _) => s.kind = Some(k),
+		(Err(e), Some(k)) if e.kind() == io::ErrorKind::InvalidData && file_len >= FILE_HEADER_LEN => {
+			s.kind = Some(k);
+			s.header_damaged = true;
+		}
+		(Err(e), _) => return Err(e),
+	}
 	let mut pos = FILE_HEADER_LEN;
 	let mut head = [0u8; FRAME_HEADER_LEN];
 	let mut payload = Vec::new();
@@ -367,6 +383,13 @@ pub fn scan(file: &File, verify_payloads: bool) -> io::Result<Scan> {
 	}
 	if let Some(b) = bad_from {
 		s.damaged.push((b, file_len));
+	}
+	if s.header_damaged {
+		let checks = |f: &FrameInfo| verify_payloads || read_frame(file, f).is_ok();
+		if !s.frames.iter().any(checks) {
+			return Err(invalid("Not a PingTracer data file."));
+		}
+		s.damaged.insert(0, (0, FILE_HEADER_LEN));
 	}
 	Ok(s)
 }
@@ -424,10 +447,15 @@ impl AppendFile {
 		let mut moved_aside = None;
 		if path.exists() {
 			let file = OpenOptions::new().read(true).write(true).open(path)?;
-			match scan(&file, true) {
+			match scan_as(&file, true, Some(kind)) {
 				Ok(s) if s.kind == Some(kind) => {
 					let mut damaged = s.damaged.clone();
 					let mut end = s.valid_end;
+					if s.header_damaged {
+						// The one place a file is written but at its end: the header, as it was made.
+						write_all_at(&file, &file_header_bytes(kind), 0)?;
+						file.sync_all()?;
+					}
 					if s.has_bad_tail() {
 						file.set_len(s.valid_end)?;
 						file.sync_all()?;
@@ -676,6 +704,36 @@ mod tests {
 		let s = scan(&File::open(&p).unwrap(), true).unwrap();
 		assert_eq!(s.frames.iter().map(|f| f.header.from).collect::<Vec<_>>(), vec![0, 0, 10, 20]);
 		assert!(s.damaged.is_empty());
+	}
+
+	#[test]
+	fn a_damaged_header_is_repaired_when_frames_check() {
+		let d = temp_dir("header");
+		let p = d.join("h.pts");
+		let frames = [encode_frame(1, 0, 0, b"info", None), encode_frame(0x20, 5, 9, b"data", Some(5))];
+		let o = AppendFile::open(&p, FileKind::Summary, &frames).unwrap();
+		drop(o);
+		let good = std::fs::read(&p).unwrap();
+		// The magic, an older version, the kind.  (A version that reads as newer is left alone: never touched.)
+		for (i, x) in [(0, 0x41), (1, 0x41), (2, 0x41), (3, 0x41), (4, 0x01), (6, 0x41)] {
+			let mut b = good.clone();
+			b[i] ^= x;
+			std::fs::write(&p, &b).unwrap();
+			// Read as is: the strict scan refuses it, the scan that knows what to expect finds every frame.
+			assert!(scan(&File::open(&p).unwrap(), false).is_err());
+			let s = scan_as(&File::open(&p).unwrap(), false, Some(FileKind::Summary)).unwrap();
+			assert!(s.header_damaged);
+			assert_eq!(s.frames.len(), 2);
+			// Opened for appending: repaired in place, nothing moved aside.
+			let o = AppendFile::open(&p, FileKind::Summary, &frames).unwrap();
+			assert!(o.moved_aside.is_none());
+			assert_eq!(o.frames.len(), 2);
+			drop(o);
+			assert_eq!(std::fs::read(&p).unwrap(), good);
+		}
+		// Nothing that checks: not recognized.
+		std::fs::write(&p, [&b"XXXXXXXX"[..], &[0xA5, 0x5A, 0x46, 0x72], &[0u8; 40]].concat()).unwrap();
+		assert!(scan_as(&File::open(&p).unwrap(), false, Some(FileKind::Summary)).is_err());
 	}
 
 	#[test]

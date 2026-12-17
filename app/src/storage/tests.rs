@@ -231,9 +231,10 @@ fn file_names_and_periods() {
 	let t = utc_ms(2026, 12, 31) + 23 * HOUR + 59 * MIN;
 	assert_eq!(Tier::M1.file_name(t), "1m-2026-12.pts");
 	assert_eq!(Tier::M15.file_name(t), "15m-2026.pts");
-	assert_eq!(Tier::H1.file_name(t), "1h-2026.pts");
+	assert_eq!(Tier::H1.file_name(t), "1h.pts");
 	assert_eq!(Tier::M1.period(t), (utc_ms(2026, 12, 1), utc_ms(2027, 1, 1)));
-	assert_eq!(Tier::H1.period(t), (utc_ms(2026, 1, 1), utc_ms(2027, 1, 1)));
+	assert_eq!(Tier::M15.period(t), (utc_ms(2026, 1, 1), utc_ms(2027, 1, 1)));
+	assert_eq!(Tier::H1.period(t), (i64::MIN, i64::MAX));
 	// Every period contains its time, and the file name of any time in a period is the same.
 	let mut rng = Rng(7);
 	for _ in 0..20_000 {
@@ -243,6 +244,10 @@ fn file_names_and_periods() {
 			assert!(s <= t && t < e, "{tier:?} {t}");
 			assert_eq!(tier.file_name(s), tier.file_name(t));
 			assert_eq!(tier.file_name(e - 1), tier.file_name(t));
+			if tier == Tier::H1 {
+				// One file for all time.
+				continue;
+			}
 			assert_ne!(tier.file_name(e), tier.file_name(t));
 			// The 1-minute frames (15 minutes) never cross a file boundary.
 			if tier != Tier::Raw {
@@ -345,12 +350,12 @@ fn saved_data_answers_like_memory() {
 	s2.set_disk_floor(i64::MAX);
 	let total = count_live(&s2, start - HOUR, now + HOUR, MIN);
 	assert_eq!(total, sim.fed - 0, "every ping is saved once");
-	// One day file per local day, one 1-minute file per UTC month, one file per year for the others.
+	// One day file per local day, one 1-minute file per UTC month, one 15-minute file per year, one hourly file.
 	let names = files_in(&dir.0);
 	assert!(names.iter().filter(|n| n.starts_with("raw-")).count() <= 3, "{names:?}");
 	assert_eq!(names.iter().filter(|n| n.starts_with("1m-")).count(), 1, "{names:?}");
 	assert_eq!(names.iter().filter(|n| n.starts_with("15m-")).count(), 1, "{names:?}");
-	assert_eq!(names.iter().filter(|n| n.starts_with("1h-")).count(), 1, "{names:?}");
+	assert_eq!(names.iter().filter(|n| n.starts_with("1h")).cloned().collect::<Vec<_>>(), vec!["1h.pts"]);
 }
 
 /// Runs that stop and start again (with gaps) continue the same files, and their summaries match.
@@ -531,16 +536,36 @@ fn years_of_summaries() {
 	store.rollup(now).unwrap();
 	store.delete_old(i64::MIN, now);
 	let names = files_in(&dir.0);
-	// 1-minute: only the last 31 days (2 months at most); 15-minute: the last 366 days; hourly: every year.
+	// 1-minute: only the last 31 days (2 months at most); 15-minute: the last 366 days; hourly: everything, in one file.
 	assert!(names.iter().filter(|n| n.starts_with("1m-")).count() <= 2, "{names:?}");
 	assert_eq!(names.iter().filter(|n| n.starts_with("15m-")).cloned().collect::<Vec<_>>(), vec!["15m-2025.pts", "15m-2026.pts"]);
-	assert_eq!(names.iter().filter(|n| n.starts_with("1h-")).cloned().collect::<Vec<_>>(), vec!["1h-2023.pts", "1h-2024.pts", "1h-2025.pts", "1h-2026.pts"]);
+	assert_eq!(names.iter().filter(|n| n.starts_with("1h")).cloned().collect::<Vec<_>>(), vec!["1h.pts"]);
+	// The host never changed, so each summary file describes it once, however many days were rolled up into it.
+	for name in names.iter().filter(|n| n.ends_with(".pts")) {
+		let s = super::frame::scan(&std::fs::File::open(dir.0.join(name)).unwrap(), true).unwrap();
+		assert_eq!(s.frames.iter().filter(|f| f.header.kind == FRAME_CATALOG).count(), 1, "{name}");
+	}
 	// Every ping is still counted, hour by hour, from the hourly summaries.
 	let fresh = open_store(&dir.0);
 	let cols = ((end - t0) / HOUR + 2) as usize;
 	let q = fresh.query("h", SessionMode::Direct, t0.div_euclid(HOUR), HOUR, cols, i64::MAX);
 	let got: BTreeMap<i64, u32> = q.hops[&0].iter().enumerate().filter(|(_, s)| s.n > 0).map(|(i, s)| (t0.div_euclid(HOUR) + i as i64, s.n)).collect();
 	assert_eq!(got, expected);
+	// Columns of a day and of a week (read from each day's totals, decoded on several threads): the same pings, column
+	// by column, twice (the second time from the cache).
+	for width in [DAY_MS, 7 * DAY_MS] {
+		let mut want: BTreeMap<i64, u32> = BTreeMap::new();
+		for (h, n) in &expected {
+			*want.entry((h * HOUR).div_euclid(width)).or_default() += n;
+		}
+		let c0 = t0.div_euclid(width);
+		let cols = (end.div_euclid(width) - c0 + 2) as usize;
+		for _ in 0..2 {
+			let q = fresh.query("h", SessionMode::Direct, c0, width, cols, i64::MAX);
+			let got: BTreeMap<i64, u32> = q.hops[&0].iter().enumerate().filter(|(_, s)| s.n > 0).map(|(i, s)| (c0 + i as i64, s.n)).collect();
+			assert_eq!(got, want, "{width}");
+		}
+	}
 	// The monitoring periods survive as well.
 	assert_eq!(fresh.runs().len(), expected.len());
 }
@@ -980,5 +1005,51 @@ fn real_data_conversion() {
 				);
 			}
 		}
+	}
+}
+
+/// Catalogs are written only when a description changes; when each host last had data comes from the data, also after
+/// the 1-minute files (and their catalogs) are gone.
+#[test]
+fn last_seen_comes_from_the_data() {
+	let dir = TempDir::new("seen");
+	let store = open_store(&dir.0);
+	let (a, b) = (HostDesc::new("a", SessionMode::Direct), HostDesc::new("b", SessionMode::Direct));
+	let t0 = utc_ms(2025, 1, 10);
+	store.append_catalog(t0, &[(a.clone(), t0), (b.clone(), t0)]).unwrap();
+	let a_stops = t0 + 40 * DAY_MS;
+	let end = t0 + 120 * DAY_MS;
+	let mut t = t0;
+	while t < end {
+		let mut series = vec![];
+		let hosts = if t < a_stops { vec![a.clone(), b.clone()] } else { vec![b.clone()] };
+		for h in 0..hosts.len() {
+			let mut s = Stats::default();
+			s.add(20, super::stats::NO_ADDR);
+			series.push(SummarySeries { host: h, ttl: 0, buckets: vec![(t.div_euclid(MIN) + 7, s)] });
+		}
+		store.append_summary(Tier::M1, t, t + 15 * MIN, &SummaryBatch { bucket_ms: MIN, hosts, addrs: vec![], series }).unwrap();
+		t += 6 * HOUR;
+	}
+	store.rollup(end + 2 * DAY_MS).unwrap();
+	store.delete_old(i64::MIN, end + 60 * DAY_MS);
+	assert!(files_in(&dir.0).iter().all(|n| !n.starts_with("1m-")), "the 1-minute files are gone");
+	let fresh = open_store(&dir.0);
+	let catalog = fresh.catalog();
+	assert!(catalog.iter().all(|c| c.last_seen <= t0 + DAY_MS), "the catalogs were not rewritten: {catalog:?}");
+	let wanted = vec![("a".to_string(), SessionMode::Direct), ("b".to_string(), SessionMode::Direct)];
+	let seen = fresh.hosts_seen(&wanted, i64::MIN);
+	let last = |k: &str| seen.iter().find(|c| c.desc.key == k).unwrap().last_seen;
+	// The hourly buckets, clipped to their 15-minute pieces: each host's last piece ends at its last data.
+	let last_piece = |stop: i64| (stop - 1).div_euclid(6 * HOUR) * 6 * HOUR + 15 * MIN;
+	assert_eq!(last("a"), last_piece(a_stops));
+	assert_eq!(last("b"), last_piece(end));
+	// Not further back than asked.
+	let seen = fresh.hosts_seen(&wanted, a_stops + DAY_MS);
+	assert!(seen.iter().find(|c| c.desc.key == "a").unwrap().last_seen < a_stops);
+	// Each summary file describes the two hosts once.
+	for name in files_in(&dir.0) {
+		let s = super::frame::scan(&std::fs::File::open(dir.0.join(&name)).unwrap(), true).unwrap();
+		assert_eq!(s.frames.iter().filter(|f| f.header.kind == FRAME_CATALOG).count(), 1, "{name}");
 	}
 }

@@ -100,9 +100,13 @@
 >   are relative to the row top); rows whose height or scale changes are recomputed. Measured at 1280×885 device
 >   pixels: an animated frame costs 0.2–0.9 ms, and about 1.2 ms while every row's scale animates (both layers
 >   recomputed each frame).
-> - **Loading:** the visible chunks of a view are requested in one query, so they appear together; at most two queries
->   are in flight, and queued queries for chunks the latest view no longer needs are dropped, so after fast wheel
->   spinning the server only works on the final view. Until a chunk loads, the graph and the row labels use
+> - **Loading:** the visible chunks of a view are requested in one query, so they appear together; up to 32 queries
+>   are in flight (answers are taken once a frame, so this is what one frame can ask for: every host of a few graphs),
+>   the server answers up to 8 at once, and queued queries for chunks the latest view no longer needs are dropped, so
+>   after fast wheel spinning the server only works on the final view. (December 2026: with two in flight, a pane of 11
+>   hosts took about 17 frames to fill, 200–500 ms, though the server's work was 15 ms; now one or two frames. A
+>   stopped configuration's graph also no longer slides to the end of its data when it opens, which requested every
+>   chunk it passed.) Until a chunk loads, the graph and the row labels use
 >   provisional data built from the other cached zoom levels (finer columns added up, coarser ones repeated), and a
 >   session with nothing to show yet keeps its previous rows, so labels never drop to bare row numbers.
 > - **Server aggregation:** each hop caches statistics of one-minute buckets aligned to Unix time (built when first

@@ -7,6 +7,7 @@
 //!   Double-click zooms in there.
 //! - Keys: End (live), Esc (remove the marker), Home, PgUp, PgDn, arrows, +/- (zoom), F (fit all).
 
+pub mod axis;
 pub mod bars;
 pub mod render;
 
@@ -47,10 +48,8 @@ const MARKER_HIT: f32 = 5.0;
 const LAMP_W: f32 = 9.0;
 const STRIP_W: f32 = 28.0;
 const TOAST: Duration = Duration::from_millis(2600);
-const AXIS_INTERVALS: [i64; 22] = [
-	1000, 2000, 5000, 10000, 15000, 30000, 60000, 120000, 300000, 600000, 900000, 1800000, 3600000, 7200000, 10800000, 21600000, 43200000, 86400000,
-	2 * 86400000, 7 * 86400000, 14 * 86400000, 28 * 86400000,
-];
+/// Year labels and ticks on the time axis.
+const AXIS_YEAR: Color32 = Color32::from_rgb(0xff, 0xa9, 0x4d);
 const LABEL_ROOM: f32 = 15.0;
 const COLLAPSED_LABEL_ROOM: f32 = 13.0;
 const MIN_TEXT_DEV_PX: f32 = 5.0;
@@ -178,7 +177,8 @@ pub struct GraphView {
 	toast: Option<(Pos2, Instant)>,
 	/// The pull towards live view shown now (points).
 	pull: f32,
-	focus_tip: Option<(Instant, String, Vec<(String, String, String, Color32)>)>,
+	/// The focus marker's tooltip: when it was made, for which column (column, ms per column), its time and its rows.
+	focus_tip: Option<(Instant, (i64, i64), String, Vec<(String, String, String, Color32)>)>,
 	zoom_set: bool,
 	/// The session whose rows are highlighted.
 	pub highlight: Option<u32>,
@@ -901,42 +901,26 @@ impl GraphView {
 		let v = self.r.shown_view(now);
 		let (start, ms) = (v.t0, v.ms);
 		let w = rect.width() * ppp;
-		let min_spacing = 110.0 * ppp as f64;
-		let interval = AXIS_INTERVALS.iter().copied().find(|iv| *iv as f64 / ms >= min_spacing).unwrap_or(AXIS_INTERVALS[AXIS_INTERVALS.len() - 1]);
 		let end = start + w as f64 * ms;
-		let tz = crate::clock::local::utc_offset_minutes(start as i64) as f64 * 60000.0;
-		let mut t = ((start + tz) / interval as f64).ceil() * interval as f64 - tz;
+		let ticks = axis::ticks(start, end, axis::pick_step(ms, ppp as f64));
 		let font = FontId::proportional(11.0);
-		let mut labels: Vec<(String, f32, f32, bool, bool)> = Vec::new();
-		let mut first_date_x = f32::INFINITY;
-		let tick = hex(0x5a5a6a);
-		while t <= end {
-			let x = ((t - start) / ms).floor() as f32 / ppp;
-			painter.rect_filled(Rect::from_min_size(pos2(rect.left() + x, rect.top() + 1.0 / ppp), vec2(1.0 / ppp, 5.0)), 0.0, tick);
-			let lt = format::local_time(t);
-			let midnight = lt.hour == 0 && lt.minute == 0 && lt.second == 0;
-			let label = if interval >= 86_400_000 {
-				format::month_day(t)
-			} else if midnight {
-				format::weekday_month_day(t)
-			} else if interval >= 60_000 {
-				format::clock_minutes(t)
-			} else {
-				let s = format::clock(t, false);
-				s
-			};
-			let lx = x + 3.0;
-			let tw = painter.layout_no_wrap(label.clone(), font.clone(), Color32::WHITE).size().x;
-			t += interval as f64;
-			if lx + tw > rect.width() {
-				continue;
-			}
-			let is_date = midnight || interval >= 86_400_000;
-			if is_date {
-				first_date_x = first_date_x.min(lx);
-			}
-			labels.push((label, lx, tw, midnight, is_date));
+		// Years: larger, drawn twice a hair apart (bold), in their own color.
+		let year_font = FontId::proportional(12.0);
+		let bold = (1.0 / ppp).max(0.5);
+		let is_year = |k: axis::Kind| k >= axis::Kind::OffStepYear;
+		let xs: Vec<f32> = ticks.iter().map(|t| ((t.t - start) / ms).floor() as f32 / ppp).collect();
+		for (t, x) in ticks.iter().zip(&xs) {
+			let (h, c) = if is_year(t.kind) { (8.0, AXIS_YEAR) } else { (5.0, hex(0x5a5a6a)) };
+			painter.rect_filled(Rect::from_min_size(pos2(rect.left() + x, rect.top() + 1.0 / ppp), vec2(1.0 / ppp, h)), 0.0, c);
 		}
+		let font_of = |k: axis::Kind| if is_year(k) { year_font.clone() } else { font.clone() };
+		let widths: Vec<f32> = ticks.iter().map(|t| painter.layout_no_wrap(t.label.clone(), font_of(t.kind), Color32::WHITE).size().x + if is_year(t.kind) { bold } else { 0.0 }).collect();
+		let lefts: Vec<f32> = xs.iter().map(|x| x + 3.0).collect();
+		// Labels that fit before the right edge, then those that do not overlap (years win).
+		let fits: Vec<usize> = (0..ticks.len()).filter(|i| lefts[*i] + widths[*i] <= rect.width()).collect();
+		let placed = axis::place(&fits.iter().map(|i| lefts[*i]).collect::<Vec<_>>(), &fits.iter().map(|i| widths[*i]).collect::<Vec<_>>(), &fits.iter().map(|i| ticks[*i].kind).collect::<Vec<_>>(), 4.0);
+		let shown: Vec<usize> = fits.iter().zip(placed).filter(|(_, k)| *k).map(|(i, _)| *i).collect();
+		let first_date_x = shown.iter().filter(|i| ticks[**i].kind != axis::Kind::Time).map(|i| lefts[*i]).fold(f32::INFINITY, f32::min);
 		// The date of the leftmost ping in view, as the WinForms interface showed it.
 		let pad = 4.0;
 		let mut date_end = f32::NEG_INFINITY;
@@ -949,11 +933,24 @@ impl GraphView {
 			date_end = pad + dw + pad;
 		}
 		let cy = rect.center().y + 0.5;
-		for (label, lx, _, midnight, is_date) in labels {
-			if !is_date && lx < date_end + pad {
+		for i in shown {
+			let (t, lx) = (&ticks[i], lefts[i]);
+			if t.kind == axis::Kind::Time && lx < date_end + pad {
 				continue;
 			}
-			painter.text(pos2(rect.left() + lx, cy), Align2::LEFT_CENTER, label, font.clone(), if midnight { hex(0xe6e6a0) } else { hex(0xb4b4c0) });
+			let p = pos2(rect.left() + lx, cy);
+			match t.kind {
+				axis::Kind::Time => {
+					painter.text(p, Align2::LEFT_CENTER, &t.label, font.clone(), hex(0xb4b4c0));
+				}
+				axis::Kind::Date => {
+					painter.text(p, Align2::LEFT_CENTER, &t.label, font.clone(), hex(0xe6e6a0));
+				}
+				axis::Kind::Year | axis::Kind::OffStepYear => {
+					painter.text(p, Align2::LEFT_CENTER, &t.label, year_font.clone(), AXIS_YEAR);
+					painter.text(p + vec2(bold, 0.0), Align2::LEFT_CENTER, &t.label, year_font.clone(), AXIS_YEAR);
+				}
+			}
 		}
 		if show_date {
 			painter.text(pos2(rect.left() + pad, cy), Align2::LEFT_CENTER, date_label, font.clone(), hex(0xe6e6a0));
@@ -989,7 +986,10 @@ impl GraphView {
 		}
 		painter.rect_filled(Rect::from_min_max(pos2(x - 1.0, plot.top()), pos2(x + 1.0, plot.bottom())), 0.0, Color32::from_rgba_unmultiplied(120, 180, 255, 191));
 		let fine = self.r.ms < 1000;
-		let date = if format::date_iso(f) == format::date_iso(crate::gui::conn::local_now_ms()) { String::new() } else { format!("{} ", format::month_day(f)) };
+		let date = match format::day_label(f, crate::gui::conn::local_now_ms()) {
+			d if d.is_empty() => d,
+			d => format!("{d} "),
+		};
 		let label = format!("{date}{}", format::clock(f, fine));
 		let font = FontId::proportional(11.0);
 		let galley = painter.layout_no_wrap(label, font, Color32::WHITE);
@@ -998,10 +998,16 @@ impl GraphView {
 		let lr = Rect::from_min_size(pos2(x + off, plot.bottom() - 3.0 - 16.0), vec2(lw, 16.0));
 		painter.rect_filled(lr, 3.0, hex(0x2a62b8));
 		painter.galley(lr.min + vec2(5.0, (16.0 - galley.size().y) / 2.0), galley, Color32::WHITE);
-		// The tooltip of the marker's column: every row.
-		let stale = self.focus_tip.as_ref().is_none_or(|(t, _, _)| t.elapsed() >= Duration::from_millis(250));
-		if stale {
-			let c = (f / self.r.ms as f64).floor() as i64;
+		// The tooltip of the marker's column: every row.  Made again when the marker moves to another column (or the zoom
+		// changes), and a few times a second for new data.
+		const TIP_REFRESH: Duration = Duration::from_millis(250);
+		let col = ((f / self.r.ms as f64).floor() as i64, self.r.ms);
+		let age = self.focus_tip.as_ref().filter(|(_, k, _, _)| *k == col).map(|(t, _, _, _)| t.elapsed());
+		if let Some(age) = age.filter(|a| *a < TIP_REFRESH) {
+			// A later frame's requests replace this one's, so ask again every frame.
+			ctx.request_repaint_after(TIP_REFRESH - age);
+		} else {
+			let c = col.0;
 			let ms = self.r.ms as f64;
 			let mut rows = Vec::new();
 			for row in self.r.rows.iter().filter(|r| !r.collapsed) {
@@ -1046,10 +1052,10 @@ impl GraphView {
 				rows.push((if info.ttl == 0 { String::new() } else { info.ttl.to_string() }, name, value, color));
 			}
 			let time = format::column_range(c as f64 * ms, (c + 1) as f64 * ms, ms, crate::gui::conn::local_now_ms());
-			self.focus_tip = Some((Instant::now(), time, rows));
-			ctx.request_repaint_after(Duration::from_millis(250));
+			self.focus_tip = Some((Instant::now(), col, time, rows));
+			ctx.request_repaint_after(TIP_REFRESH);
 		}
-		let Some((_, time, rows)) = &self.focus_tip else { return };
+		let Some((_, _, time, rows)) = &self.focus_tip else { return };
 		// At the top of the graph, or at the bottom while the pointer is in the top half.
 		let below = pointer.is_some_and(|p| p.y < bars_rect.top() + bars_rect.height() * 0.5);
 		let id = egui::Id::unique(("focus-tip", self.r.id));

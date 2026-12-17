@@ -28,7 +28,7 @@ These are long-term archives. The rules near the end ("Changing the format") say
 | Full resolution | each ping | `raw-YYYY-MM-DD.ptrc` | local day | the configuration's retention setting (default 30 days) | each flush (`dataFlushIntervalSeconds`) |
 | 1 minute | 1 min | `1m-YYYY-MM.pts` | UTC month | 31 days | every 15 minutes (UTC) |
 | 15 minutes | 15 min | `15m-YYYY.pts` | UTC year | 366 days | daily rollup |
-| 1 hour | 1 h | `1h-YYYY.pts` | UTC year | forever | daily rollup |
+| 1 hour | 1 h | `1h.pts` | (one file) | forever | daily rollup |
 
 The files are in the configuration's data directory, `data/<configuration GUID>/`, next to `running.lock`.
 
@@ -36,11 +36,16 @@ The files are in the configuration's data directory, `data/<configuration GUID>/
   the retention period. A configuration that was stopped for a year still has its last month of full-resolution data.
   The summary tiers are measured in calendar time.
 - **Old files are deleted whole.** A 1-minute file is deleted only once it is entirely older than 31 days, and only once
-  its days have been rolled up. A 15-minute file is deleted once it is entirely older than 366 days. 1-hour files are
+  its days have been rolled up. A 15-minute file is deleted once it is entirely older than 366 days. The 1-hour file is
   never deleted. So a 1-minute file can hold up to about two months, and a 15-minute file up to two years.
+- **The 1-hour tier is one file**, however many years it holds (about 0.6 MB a year for 10 hop series). Pruning needs
+  whole files, which is why the 1-minute and 15-minute tiers have a file per month or year; the 1-hour tier keeps
+  everything, so it needs no more than one. One file is no riskier than many: every frame is checked on its own, damage
+  costs only the frames it touches, appends never rewrite what is there, and a damaged file header is repaired from
+  the frames (see "Fault tolerance"). It also keeps the file count bounded and makes opening a little faster.
 - **File count per configuration** in steady state: one day file per day with data within retention (31 at the default
-  of 30 days), 1 or 2 one-minute files, 1 or 2 fifteen-minute files, and one 1-hour file per year. After ten years of
-  continuous monitoring with the default retention that is about 45 files.
+  of 30 days), 1 or 2 one-minute files, 1 or 2 fifteen-minute files, and the 1-hour file: at most 36 with the default
+  retention, however long the configuration has been monitoring.
 
 Measured on the user's data (December 2026), converting from version 4:
 
@@ -99,6 +104,19 @@ The disk is read through one cache of decoded frames, shared by all configuratio
 that, each configuration holds an index of its files' frames (about 50 bytes per frame), its hosts' descriptions and
 its route events from the last 31 days.
 
+- **Wide columns use totals.** When a summary frame lies within one column (a daily 1-hour frame, in columns of a day
+  or more), a query needs only its buckets added up per series. The cache keeps those totals instead of the decoded
+  frame: about 50 bytes per series, against about 1 KB, so 25 years of daily frames for several configurations fit.
+- **Decoding in parallel.** A query about to read 64 or more summary frames that the cache lacks decodes them on up
+  to 8 threads first. One store does this for one query at a time, so the queries of a configuration's other hosts
+  find them cached.
+- **Concurrent queries.** The hub answers up to 8 queries at once.
+
+Measured on 25 years of artificial data for three configurations (30 hop series): opening the configurations takes
+40–47 ms each. A query over all 25 years in week-wide columns takes 13–16 ms from the cache. The first view at that
+zoom, all three graphs together, appeared within 233 ms. At finer zoom levels a whole window of graphs fills in
+20–30 ms.
+
 ## The container
 
 All integers are little-endian. A file is an 8-byte header followed by frames:
@@ -120,7 +138,8 @@ Frame:
   32+n   4   CRC-32C of the stored payload
 ```
 
-- **Frames are only appended.** No byte of a file changes once written.
+- **Frames are only appended.** No byte of a file changes once written, but for the repair of a damaged file header
+  (below), which writes the 8 bytes the header had.
 - **Every frame stands alone.** It names the hosts and addresses it refers to in its own tables, so any one frame can
   be read without the rest of its file.
 - **Compression.** Full-resolution payloads use Brotli quality 5. Summary and event payloads use quality 9. Info
@@ -139,8 +158,11 @@ Frame:
 - **New files** are written to `<name>.tmp`, flushed, then renamed into place, so a file never exists without its
   header and info frame.
 - **A file of a newer version** (version above 5) is never written to, moved or deleted. Its data is not shown.
-- **A file whose header cannot be read** is renamed `<name>.damaged` and left for the user. PingTracer stops using it
-  and reports it in the log.
+- **A file whose header cannot be read** is still read if its frames check: at least one frame's payload checksum
+  must be right. Frames of this format at a name of this version mean a version 5 file, since a new version must use
+  new names (see "Changing the format"). The header is written again before the next append. A header that reads as
+  a newer version is treated as one. A file with no frame that checks is renamed `<name>.damaged` and left for the
+  user. PingTracer reports either case in the log.
 
 ### Payloads
 
@@ -180,7 +202,8 @@ format, string configuration GUID, string configuration name, varint bucket ms (
 string writer ("PingTracer 3.0.0-a4")
 ```
 
-The frame's `from` and `to` are the period the file is for: the local day, the UTC month, or the UTC year.
+The frame's `from` and `to` are the period the file is for: the local day, the UTC month, the UTC year, or for the
+1-hour file all time (the smallest and largest i64).
 
 #### Catalog (0x02)
 
@@ -188,10 +211,18 @@ The frame's `from` and `to` are the period the file is for: the local day, the U
 format, varint n, n of (host, i64 last seen in Unix ms)
 ```
 
-Written to the current 1-minute file when a host's description changes, and otherwise hourly while the configuration
-runs. Each summary file starts with a copy when it is made. The rollup adds one to the 15-minute and 1-hour files.
-The newest catalog in any file wins for each host. Catalogs are how PingTracer knows the hosts of a configuration
-without reading its data. In process monitoring, they also tell which hosts were seen within the retention period.
+Written to the current 1-minute file when a host is new or its description changes, listing only those hosts. The
+destination hop does not count as a change: it can change with every route change, and the data frames record it.
+Each summary file starts with a copy of the whole catalog when it is made. The rollup adds one to the 15-minute and
+1-hour files only for hosts whose description those files do not have yet, so a host that never changes is described
+once per file. The newest catalog in any file wins for each host, and the targets and answering hops of all of them
+are kept. Catalogs are how PingTracer knows the hosts of a configuration without reading its data.
+
+The last-seen time is when the host last had data, as far as the writer knew. Catalogs are not rewritten to keep it
+current. When a configuration is loaded, `ConfigStore::hosts_seen` reads the newest data frames instead: newest first,
+each stretch of time from its coarsest tier (one 1-hour frame a day once rolled up), until each wanted host is found.
+The newest frame with data of a host gives its last-seen time and its current description. That is usually one frame.
+In process monitoring, the search stops at the retention period, which also tells which hosts were seen within it.
 
 #### Full resolution (0x10)
 
@@ -293,7 +324,8 @@ after converting version 4 data, when monitoring starts, and every minute while 
 full-resolution frames instead.
 
 For each contiguous piece of coverage in the day not yet covered by the tier, it writes one frame. The frame is
-written even if empty, for coverage. After it comes a catalog of the piece's hosts. Rollup output is fully determined
+written even if empty, for coverage. After it comes a catalog of the piece's hosts that the tier's files do not
+describe as they are now, if there are any (see "Catalog"). Rollup output is fully determined
 by its input, so a rollup interrupted and done again produces the same frames, and the overlap rule discards the
 duplicates.
 
@@ -366,7 +398,8 @@ What each kind of failure costs:
 | Truncated file | Frames before the cut are kept | `truncated_summary_files` |
 | Frames duplicated or overlapping | Counted once | `duplicate_and_overlapping_frames_count_once` |
 | Clock set back | Saving resumes after the end of the saved data | `clock_set_back` |
-| Damaged header | File renamed `.damaged`; a new file takes its place | `damage_only_removes_frames` |
+| Damaged file header | Recognized by its frames (at least one must check) and repaired in place when next appended to; nothing is lost. A header that reads as a newer version is left alone | `a_damaged_header_is_repaired_when_frames_check` |
+| Not a PingTracer file at a data file's name | Renamed `.damaged`; a new file takes its place | `a_file_with_a_damaged_header_is_moved_aside` |
 | Interrupted conversion | Resumes; nothing is counted twice | `interrupted_conversion_resumes` |
 | Another instance ran the configuration | The index is re-read | `another_instance_makes_it_stale` |
 
@@ -377,6 +410,7 @@ Other tests:
 - `stop_and_start_reuse_files`: runs share files.
 - `removed_hosts_are_let_go` and `saving_turned_off_while_running`.
 - `load_opens_sessions_from_the_catalog` and `day_files_open_on_their_own`.
+- `last_seen_comes_from_the_data`: catalogs are written once, and the data tells when hosts were last seen.
 - `converts_version_4`.
 - Unit tests of every encoding, with fuzzed and truncated input: `frame.rs`, `codec.rs`, `stats.rs`.
 

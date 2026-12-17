@@ -60,6 +60,16 @@ pub mod local {
 		imp::to_unix_ms(y, m, d, 0, 0, 0)
 	}
 
+	/// The Unix milliseconds of the first instant of a local calendar day.
+	pub fn midnight_unix_ms(year: i32, month: u32, day: u32) -> i64 {
+		imp::to_unix_ms(year, month, day, 0, 0, 0)
+	}
+
+	/// The Unix milliseconds of a local clock hour (hh:00:00) of a day.
+	pub fn hour_unix_ms(year: i32, month: u32, day: u32, hour: u32) -> i64 {
+		imp::to_unix_ms(year, month, day, hour, 0, 0)
+	}
+
 	/// The local time zone's offset from UTC at `unix_ms`, in minutes (e.g. -420 for UTC-07:00).
 	pub fn utc_offset_minutes(unix_ms: i64) -> i32 {
 		let t = from_unix_ms(unix_ms);

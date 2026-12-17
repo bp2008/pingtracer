@@ -15,7 +15,7 @@ fn trim(v: f64) -> String {
 	}
 }
 
-/// A duration, compactly: "250 ms", "1.5 s", "12 min", "3.2 h", "4 days".
+/// A duration, compactly: "250 ms", "1.5 s", "12 min", "3.2 h", "4 days", "2.5 years".
 pub fn span(ms: f64) -> String {
 	if ms < 1000.0 {
 		return format!("{} ms", ms.round());
@@ -32,7 +32,16 @@ pub fn span(ms: f64) -> String {
 	if h < 48.0 {
 		return format!("{} h", trim(h));
 	}
-	format!("{} days", trim(h / 24.0))
+	let d = h / 24.0;
+	if d < 365.0 {
+		return format!("{} days", trim(d));
+	}
+	format!("{} years", trim(d / 365.2425))
+}
+
+/// "Mar" for 3.
+pub fn month_name(month: u32) -> String {
+	MONTHS[(month as usize).clamp(1, 12) - 1].to_string()
 }
 
 pub fn local_time(ms: f64) -> local::LocalTime {
@@ -94,15 +103,35 @@ fn same_day(a: f64, b: f64) -> bool {
 	x.year == y.year && x.month == y.month && x.day == y.day
 }
 
+/// The date of `ms` as needed beside a clock time, seen at `now`: nothing for today, "Dec 15" for another day this
+/// year, "Dec 15, 2003" for another year.
+pub fn day_label(ms: f64, now: f64) -> String {
+	if same_day(ms, now) {
+		String::new()
+	} else if local_time(ms).year == local_time(now).year {
+		month_day(ms)
+	} else {
+		format!("{}, {}", month_day(ms), local_time(ms).year)
+	}
+}
+
 /// The time range covered by one graph column.
 pub fn column_range(start: f64, end: f64, ms_per_col: f64, now: f64) -> String {
-	let date = if same_day(start, now) { String::new() } else { format!("{}, ", month_day(start)) };
+	let date = day_label(start, now);
+	let date = if date.is_empty() { date } else { format!("{date}, ") };
 	if ms_per_col < 1000.0 {
 		format!("{date}{}", clock(start, true))
 	} else if ms_per_col == 1000.0 {
 		format!("{date}{}", clock(start, false))
-	} else {
+	} else if same_day(start, end - 1.0) {
 		format!("{date}{} – {}  ({})", clock(start, false), clock(end, false), span(end - start))
+	} else {
+		// Columns of a day or more (or across midnight): both ends dated.
+		let end_date = match day_label(end, now) {
+			d if d.is_empty() => String::new(),
+			d => format!("{d}, "),
+		};
+		format!("{date}{} – {end_date}{}  ({})", clock_minutes(start), clock_minutes(end), span(end - start))
 	}
 }
 
@@ -262,6 +291,17 @@ mod tests {
 		assert_eq!(span(1500.0), "1.5 s");
 		assert_eq!(span(12.0 * 60_000.0), "12 min");
 		assert_eq!(span(96.0 * 3_600_000.0), "4 days");
+		assert_eq!(span(913.0 * 86_400_000.0), "2.5 years");
+	}
+
+	#[test]
+	fn column_ranges() {
+		let now = local::midnight_unix_ms(2026, 12, 17) as f64 + 3_600_000.0;
+		let t = local::hour_unix_ms(2003, 3, 8, 16) as f64;
+		assert_eq!(column_range(t, t + 60_000.0, 60_000.0, now), "Mar 8, 2003, 4:00:00 PM – 4:01:00 PM  (1 min)");
+		let t = local::hour_unix_ms(2026, 3, 8, 16) as f64;
+		assert_eq!(column_range(t, t + 7.0 * 86_400_000.0, 7.0 * 86_400_000.0, now), "Mar 8, 4:00 PM – Mar 15, 4:00 PM  (7 days)");
+		assert_eq!(column_range(now, now + 1000.0, 1000.0, now), "1:00:00 AM");
 	}
 
 	#[test]

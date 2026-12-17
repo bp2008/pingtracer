@@ -17,7 +17,7 @@ use super::records::RouteEventKind;
 use super::session::SessionMode;
 use super::stats::{NO_ADDR, Stats};
 use crate::clock::local;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::net::IpAddr;
@@ -66,20 +66,12 @@ impl Tier {
 		}
 	}
 
-	fn prefix(self) -> &'static str {
-		match self {
-			Tier::Raw => "raw",
-			Tier::M1 => "1m",
-			Tier::M15 => "15m",
-			Tier::H1 => "1h",
-		}
-	}
-
 	fn kind(self) -> FileKind {
 		if self == Tier::Raw { FileKind::Raw } else { FileKind::Summary }
 	}
 
-	/// The period of the file that holds data at `t`: a local day (full resolution), a UTC month (1 minute) or a UTC year.
+	/// The period of the file that holds data at `t`: a local day (full resolution), a UTC month (1 minute), a UTC year
+	/// (15 minutes) or all time (1 hour: one file).
 	pub fn period(self, t: i64) -> (i64, i64) {
 		match self {
 			Tier::Raw => (local::day_start_unix_ms(t), local::next_midnight_unix_ms(t)),
@@ -88,10 +80,11 @@ impl Tier {
 				let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
 				(utc_ms(y, m, 1), utc_ms(ny, nm, 1))
 			}
-			Tier::M15 | Tier::H1 => {
+			Tier::M15 => {
 				let (y, _, _) = utc_ymd(t);
 				(utc_ms(y, 1, 1), utc_ms(y + 1, 1, 1))
 			}
+			Tier::H1 => (i64::MIN, i64::MAX),
 		}
 	}
 
@@ -105,7 +98,8 @@ impl Tier {
 				let (y, m, _) = utc_ymd(t);
 				format!("1m-{y:04}-{m:02}.{SUMMARY_EXTENSION}")
 			}
-			Tier::M15 | Tier::H1 => format!("{}-{:04}.{SUMMARY_EXTENSION}", self.prefix(), utc_ymd(t).0),
+			Tier::M15 => format!("15m-{:04}.{SUMMARY_EXTENSION}", utc_ymd(t).0),
+			Tier::H1 => format!("1h.{SUMMARY_EXTENSION}"),
 		}
 	}
 
@@ -124,14 +118,8 @@ impl Tier {
 				let (y, m) = (num(y)? as i32, num(m)?);
 				(1..=12).contains(&m).then(|| (Tier::M1, utc_ms(y, m, 1)))
 			}
-			("pts", [t, y]) if y.len() == 4 => {
-				let tier = match *t {
-					"15m" => Tier::M15,
-					"1h" => Tier::H1,
-					_ => return None,
-				};
-				Some((tier, utc_ms(num(y)? as i32, 1, 1)))
-			}
+			("pts", ["15m", y]) if y.len() == 4 => Some((Tier::M15, utc_ms(num(y)? as i32, 1, 1))),
+			("pts", ["1h"]) => Some((Tier::H1, 0)),
 			_ => None,
 		}
 	}
@@ -256,6 +244,12 @@ pub fn contains(set: &[(i64, i64)], s: i64, e: i64) -> bool {
 	i < set.len() && set[i].0 <= s && (e <= set[i].1) && (s < set[i].1)
 }
 
+/// True if [s, e) (not empty) overlaps an interval of the set.
+fn overlaps(set: &[(i64, i64)], s: i64, e: i64) -> bool {
+	let i = set.partition_point(|iv| iv.1 <= s);
+	s < e && i < set.len() && set[i].0 < e
+}
+
 // ----- The index -----
 
 struct FileEntry {
@@ -306,33 +300,98 @@ pub enum Decoded {
 	Summary(Arc<SummaryBatch>),
 }
 
-impl Decoded {
+/// What the cache holds of a frame: the frame decoded, or its totals.
+#[derive(Clone)]
+enum Cached {
+	Frame(Decoded),
+	Totals(Arc<FrameTotals>),
+}
+
+impl Cached {
 	fn size(&self) -> usize {
 		match self {
-			Decoded::Raw(b) => 256 + b.series.iter().map(|s| 64 + s.pings.len() * 16).sum::<usize>() + b.addrs.len() * 64,
-			Decoded::Summary(b) => 256 + b.series.iter().map(|s| 64 + s.buckets.len() * 48).sum::<usize>() + b.addrs.len() * 64,
+			Cached::Frame(Decoded::Raw(b)) => 256 + b.series.iter().map(|s| 64 + s.pings.len() * 16).sum::<usize>() + b.addrs.len() * 64,
+			Cached::Frame(Decoded::Summary(b)) => 256 + b.series.iter().map(|s| 64 + s.buckets.len() * 48).sum::<usize>() + b.addrs.len() * 64,
+			Cached::Totals(t) => 160 + t.series.len() * 48,
 		}
 	}
 }
 
-/// A frame: its file, place and header (so that a frame written where a damaged one was cut off is not mistaken for it).
-type CacheKey = (PathBuf, u64, i64, i64, u32);
+/// A summary frame's statistics added up per series, in bucket order: what a query with columns so wide that the frame
+/// lies in one of them takes from it (a daily 1-hour frame, in columns of a day or more).  Only numbers (hosts by a hash
+/// of their key, addresses by an id of [`ADDRS`]), about 50 bytes a series, so that the cache holds decades of them.
+pub struct FrameTotals {
+	/// (hash of the host's key and mode, TTL, statistics with an address id of [`ADDRS`]).
+	series: Vec<(u64, u8, Stats)>,
+}
 
-fn cache_key(path: &Path, info: &FrameInfo) -> CacheKey {
-	(path.to_path_buf(), info.offset, info.header.from, info.header.to, info.header.len)
+fn host_hash(key: &str, mode: SessionMode) -> u64 {
+	use std::hash::{Hash, Hasher};
+	let mut h = std::collections::hash_map::DefaultHasher::new();
+	(key, mode).hash(&mut h);
+	h.finish()
+}
+
+/// The addresses that frame totals name, shared by all of them.  Grows with the distinct addresses (and names) met.
+static ADDRS: std::sync::LazyLock<Mutex<AddrTable>> = std::sync::LazyLock::new(|| Mutex::new(AddrTable::default()));
+
+impl FrameTotals {
+	fn of(b: &SummaryBatch, from: i64, to: i64) -> FrameTotals {
+		let hashes: Vec<u64> = b.hosts.iter().map(|h| host_hash(&h.key, h.mode)).collect();
+		let mut series = Vec::with_capacity(b.series.len());
+		for s in &b.series {
+			let mut total = Stats::default();
+			for (i, st) in &s.buckets {
+				let (bs, be) = b.span(*i, from, to);
+				if be > bs {
+					total.merge(st);
+				}
+			}
+			if total.is_empty() {
+				continue;
+			}
+			if let Some(a) = b.addrs.get(total.addr as usize) {
+				total.addr = lock(&ADDRS).id(a.ip, Some(&a.host));
+			}
+			series.push((hashes[s.host], s.ttl, total));
+		}
+		FrameTotals { series }
+	}
+}
+
+/// A frame: its file, place and header (so that a frame written where a damaged one was cut off is not mistaken for it),
+/// and whether this is its totals.
+type CacheKey = (u32, u64, i64, i64, u32, bool);
+
+fn cache_key(file_id: u32, info: &FrameInfo) -> CacheKey {
+	(file_id, info.offset, info.header.from, info.header.to, info.header.len, false)
+}
+
+/// Numbers for file paths, so that the cache's keys are cheap to hash and copy: path -> id, and the paths by id.
+static FILE_IDS: std::sync::LazyLock<Mutex<(HashMap<PathBuf, u32>, Vec<PathBuf>)>> = std::sync::LazyLock::new(Default::default);
+
+fn file_id(path: &Path) -> u32 {
+	let mut ids = lock(&FILE_IDS);
+	if let Some(&i) = ids.0.get(path) {
+		return i;
+	}
+	let i = ids.1.len() as u32;
+	ids.1.push(path.to_path_buf());
+	ids.0.insert(path.to_path_buf(), i);
+	i
 }
 
 static CACHE: std::sync::LazyLock<Mutex<Cache>> = std::sync::LazyLock::new(|| Mutex::new(Cache::default()));
 
 #[derive(Default)]
 struct Cache {
-	map: HashMap<CacheKey, (Decoded, u64)>,
+	map: HashMap<CacheKey, (Cached, u64)>,
 	bytes: usize,
 	tick: u64,
 }
 
 impl Cache {
-	fn get(&mut self, key: &CacheKey) -> Option<Decoded> {
+	fn get(&mut self, key: &CacheKey) -> Option<Cached> {
 		self.tick += 1;
 		let t = self.tick;
 		self.map.get_mut(key).map(|e| {
@@ -341,7 +400,7 @@ impl Cache {
 		})
 	}
 
-	fn put(&mut self, key: CacheKey, d: Decoded) {
+	fn put(&mut self, key: CacheKey, d: Cached) {
 		let size = d.size();
 		if size > CACHE_BUDGET / 4 {
 			return;
@@ -351,17 +410,28 @@ impl Cache {
 			self.bytes -= old.0.size();
 		}
 		self.bytes += size;
-		while self.bytes > CACHE_BUDGET {
-			let Some(oldest) = self.map.iter().min_by_key(|e| e.1.1).map(|e| e.0.clone()) else { break };
-			if let Some(e) = self.map.remove(&oldest) {
-				self.bytes -= e.0.size();
+		if self.bytes > CACHE_BUDGET {
+			// The least recently used, down to 7/8 of the budget, so that eviction is rare however small the entries.
+			let mut by_age: Vec<(u64, CacheKey)> = self.map.iter().map(|(k, v)| (v.1, *k)).collect();
+			by_age.sort_unstable_by_key(|e| e.0);
+			for (_, k) in by_age {
+				if self.bytes <= CACHE_BUDGET / 8 * 7 {
+					break;
+				}
+				if let Some(e) = self.map.remove(&k) {
+					self.bytes -= e.0.size();
+				}
 			}
 		}
 	}
 
 	/// Forgets the frames of a file, or of every file in a directory.
 	fn forget(&mut self, path: &Path) {
-		let keys: Vec<_> = self.map.keys().filter(|k| k.0.starts_with(path)).cloned().collect();
+		let ids: HashSet<u32> = {
+			let ids = lock(&FILE_IDS);
+			ids.1.iter().enumerate().filter(|(_, p)| p.starts_with(path)).map(|(i, _)| i as u32).collect()
+		};
+		let keys: Vec<_> = self.map.keys().filter(|k| ids.contains(&k.0)).copied().collect();
 		for k in keys {
 			if let Some(e) = self.map.remove(&k) {
 				self.bytes -= e.0.size();
@@ -375,6 +445,9 @@ struct Inner {
 	files: Vec<FileEntry>,
 	/// By (key, mode); in the order hosts were first seen.
 	catalog: Vec<CatalogEntry>,
+	/// What the catalogs in each tier's files say of each host, and when that was written: a tier's files get a catalog
+	/// only when they would learn something from it.
+	tier_descs: [HashMap<(String, SessionMode), (HostDesc, i64)>; 4],
 	events: Vec<StoredEvent>,
 	/// Resolved frames per tier, ordered by start (see "Coverage" above): (file index, frame).
 	resolved: [Option<Arc<Vec<(usize, FrameInfo)>>>; 4],
@@ -395,6 +468,8 @@ pub struct ConfigStore {
 	pub config_guid: String,
 	config_name: Mutex<String>,
 	inner: Mutex<Inner>,
+	/// Held while frames are decoded ahead of a query (see [`ConfigStore::warm`]).
+	warming: Mutex<()>,
 	/// Tests: how many of the next appends fail (as a full disk would make them).
 	#[cfg(test)]
 	pub fail_appends: std::sync::atomic::AtomicU32,
@@ -419,6 +494,7 @@ impl ConfigStore {
 			config_guid: config_guid.to_string(),
 			config_name: Mutex::new(config_name.to_string()),
 			inner: Mutex::new(Inner::default()),
+			warming: Mutex::new(()),
 			#[cfg(test)]
 			fail_appends: std::sync::atomic::AtomicU32::new(0),
 			#[cfg(test)]
@@ -448,6 +524,7 @@ impl ConfigStore {
 		}
 		entries.sort_by_key(|f| (f.tier, f.period_t));
 		let mut catalog: Vec<CatalogEntry> = Vec::new();
+		let mut tier_descs: [HashMap<(String, SessionMode), (HostDesc, i64)>; 4] = Default::default();
 		let mut events = Vec::new();
 		let mut problems = Vec::new();
 		for f in entries.iter_mut().filter(|f| f.tier != Tier::Raw) {
@@ -465,6 +542,7 @@ impl ConfigStore {
 							FRAME_CATALOG => {
 								if let Ok(c) = Catalog::decode(&payload) {
 									for (d, seen) in c.hosts {
+										note_tier_desc(&mut tier_descs[f.tier as usize], &d, fi.header.from);
 										merge_catalog(&mut catalog, d, seen, fi.header.from);
 									}
 								}
@@ -486,6 +564,7 @@ impl ConfigStore {
 		let mut inner = lock(&self.inner);
 		inner.files = entries;
 		inner.catalog = catalog;
+		inner.tier_descs = tier_descs;
 		inner.events = events;
 		inner.resolved = Default::default();
 		inner.coverage = Default::default();
@@ -500,6 +579,72 @@ impl ConfigStore {
 
 	pub fn catalog(&self) -> Vec<CatalogEntry> {
 		lock(&self.inner).catalog.clone()
+	}
+
+	/// The catalog, with the hosts of `wanted` brought up to date from the data: each one's description and last-seen
+	/// time from the newest frame that has data of it.  (Catalogs are written only when a description changes, so the
+	/// data frames are what tell when a host last had data.)  Frames are read newest first, each time span from its
+	/// coarsest tier (one frame a day once rolled up), until every wanted host is found, but never frames that end
+	/// before `floor` or before what the catalog already tells of a host.
+	pub fn hosts_seen(&self, wanted: &[(String, SessionMode)], floor: i64) -> Vec<CatalogEntry> {
+		let mut catalog = self.catalog();
+		let mut left: Vec<(&str, SessionMode, i64)> = wanted
+			.iter()
+			.filter_map(|(k, m)| catalog.iter().find(|e| &e.desc.key == k && e.desc.mode == *m).map(|e| (k.as_str(), *m, e.last_seen.max(floor))))
+			.collect();
+		if left.is_empty() {
+			return catalog;
+		}
+		let frames: Vec<(PathBuf, FrameInfo)> = {
+			let mut inner = lock(&self.inner);
+			let mut out = Vec::new();
+			// Each tier answers only after the coarser ones end.
+			let mut end = i64::MIN;
+			for tier in [Tier::H1, Tier::M15, Tier::M1, Tier::Raw] {
+				if tier == Tier::Raw {
+					self.ensure_raw(&mut inner, end, i64::MAX);
+				}
+				let mut tier_end = end;
+				for (fi, f) in resolved(&mut inner, tier).iter() {
+					if f.header.from >= end {
+						out.push((inner.files[*fi].path.clone(), *f));
+						tier_end = tier_end.max(f.header.to);
+					}
+				}
+				end = tier_end;
+			}
+			out.sort_by_key(|(_, f)| std::cmp::Reverse(f.header.to));
+			out
+		};
+		let mut files: HashMap<PathBuf, Option<File>> = HashMap::new();
+		for (path, info) in frames {
+			left.retain(|l| info.header.to > l.2);
+			if left.is_empty() {
+				break;
+			}
+			let Some(file) = files.entry(path.clone()).or_insert_with(|| File::open(&path).ok()) else { continue };
+			let Some(d) = self.decode(file_id(&path), file, &info) else { continue };
+			let (hosts, ends): (&[HostDesc], Vec<(usize, i64)>) = match &d {
+				Decoded::Raw(b) => (&b.hosts, b.series.iter().filter_map(|s| s.pings.last().map(|p| (s.host, p.time))).collect()),
+				Decoded::Summary(b) => (
+					&b.hosts,
+					b.series.iter().filter_map(|s| s.buckets.last().map(|(i, _)| (s.host, b.span(*i, info.header.from, info.header.to).1))).collect(),
+				),
+			};
+			let mut seen: HashMap<usize, i64> = HashMap::new();
+			for (h, t) in ends {
+				let e = seen.entry(h).or_insert(t);
+				*e = (*e).max(t);
+			}
+			for (h, t) in seen {
+				let Some(desc) = hosts.get(h) else { continue };
+				if let Some(i) = left.iter().position(|l| l.0 == desc.key && l.1 == desc.mode) {
+					left.swap_remove(i);
+					merge_catalog(&mut catalog, desc.clone(), t, info.header.to);
+				}
+			}
+		}
+		catalog
 	}
 
 	pub fn events(&self) -> Vec<StoredEvent> {
@@ -571,9 +716,9 @@ impl ConfigStore {
 		}
 	}
 
-	fn decode(&self, path: &Path, file: &File, info: &FrameInfo) -> Option<Decoded> {
-		let key = cache_key(path, info);
-		if let Some(d) = lock(&CACHE).get(&key) {
+	fn decode(&self, fid: u32, file: &File, info: &FrameInfo) -> Option<Decoded> {
+		let key = cache_key(fid, info);
+		if let Some(Cached::Frame(d)) = lock(&CACHE).get(&key) {
 			return Some(d);
 		}
 		let payload = frame::read_frame(file, info).ok()?;
@@ -582,8 +727,83 @@ impl ConfigStore {
 			FRAME_SUMMARY => Decoded::Summary(Arc::new(SummaryBatch::decode(&payload, info.header.from).ok()?)),
 			_ => return None,
 		};
-		lock(&CACHE).put(key, d.clone());
+		lock(&CACHE).put(key, Cached::Frame(d.clone()));
 		Some(d)
+	}
+
+	/// A summary frame's totals: from the cache, else decoded (without caching the whole frame, which would push out
+	/// the totals of others).
+	fn totals(&self, fid: u32, file: &File, info: &FrameInfo) -> Option<Arc<FrameTotals>> {
+		let mut key = cache_key(fid, info);
+		key.5 = true;
+		if let Some(Cached::Totals(t)) = lock(&CACHE).get(&key) {
+			return Some(t);
+		}
+		let whole = lock(&CACHE).get(&cache_key(fid, info));
+		let b = match whole {
+			Some(Cached::Frame(Decoded::Summary(b))) => b,
+			_ => Arc::new(SummaryBatch::decode(&frame::read_frame(file, info).ok()?, info.header.from).ok()?),
+		};
+		let t = Arc::new(FrameTotals::of(&b, info.header.from, info.header.to));
+		lock(&CACHE).put(key, Cached::Totals(Arc::clone(&t)));
+		Some(t)
+	}
+
+	/// Decodes, on several threads, the summary frames of `files` that a query is about to read and the cache lacks:
+	/// their totals where `use_totals` says so, else the whole frame (as many as the cache can hold).  Worth it only for
+	/// many frames (years of daily frames, the first time).  One store warms one set at a time, so that queries of
+	/// several hosts at once (each wanting the same frames) do not decode them each.
+	fn warm(&self, files: &[(PathBuf, Vec<FrameInfo>)], use_totals: &dyn Fn(&FrameInfo) -> bool) {
+		const MIN_JOBS: usize = 64;
+		let missing = || -> Vec<(u32, &Path, FrameInfo, bool)> {
+			let cache = lock(&CACHE);
+			let mut v = Vec::new();
+			for (path, frames) in files {
+				let fid = file_id(path);
+				for info in frames {
+					let t = use_totals(info);
+					let mut key = cache_key(fid, info);
+					key.5 = t;
+					if !cache.map.contains_key(&key) {
+						v.push((fid, path.as_path(), *info, t));
+					}
+				}
+			}
+			// Whole frames: no more than about half the cache.
+			let mut whole = 0;
+			v.retain(|j| j.3 || {
+				whole += 1;
+				whole <= 1000
+			});
+			v
+		};
+		if missing().len() < MIN_JOBS {
+			return;
+		}
+		let _one_at_a_time = lock(&self.warming);
+		let jobs = missing();
+		if jobs.len() < MIN_JOBS {
+			return;
+		}
+		let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8).min(jobs.len() / 32).max(1);
+		let next = std::sync::atomic::AtomicUsize::new(0);
+		std::thread::scope(|sc| {
+			for _ in 0..threads {
+				sc.spawn(|| {
+					let mut open: HashMap<u32, Option<File>> = HashMap::new();
+					loop {
+						let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+						let Some((fid, path, info, totals)) = jobs.get(i) else { break };
+						let Some(file) = open.entry(*fid).or_insert_with(|| File::open(path).ok()) else { continue };
+						if *totals {
+							self.totals(*fid, file, info);
+						} else {
+							self.decode(*fid, file, info);
+						}
+					}
+				});
+			}
+		});
 	}
 
 	/// Frames of a tier that overlap a set of intervals, grouped by file: (path, frames).
@@ -598,7 +818,7 @@ impl ConfigStore {
 		let mut by_file: BTreeMap<usize, Vec<FrameInfo>> = BTreeMap::new();
 		for (fi, f) in frames.iter() {
 			let (s, e) = (f.header.from, f.header.to);
-			if !intersect(&[(s, e)], set).is_empty() {
+			if overlaps(set, s, e) {
 				by_file.entry(*fi).or_default().push(*f);
 			}
 		}
@@ -623,16 +843,53 @@ impl ConfigStore {
 			return out;
 		}
 		let mut ip_ids: HashMap<IpAddr, u32> = HashMap::new();
+		// Address ids of [`ADDRS`] -> of `out`.
+		let mut shared_ids: HashMap<u32, u32> = HashMap::new();
+		let hash = host_hash(key, mode);
 		let mut remaining: Intervals = vec![(t0, t1)];
 		for &tier in tier_preference(ms) {
 			if remaining.is_empty() {
 				break;
 			}
 			let mut read: Intervals = Vec::new();
-			for (path, frames) in self.frames_in(tier, &remaining) {
+			// A summary frame that lies in one column, all of it unanswered: its totals are what its buckets would add to
+			// that column.
+			let use_totals = |info: &FrameInfo| {
+				let (from, to) = (info.header.from, info.header.to);
+				tier != Tier::Raw && tier.bucket_ms() <= ms && to > from && from.div_euclid(ms) == (to - 1).div_euclid(ms) && contains(&remaining, from, to)
+			};
+			let files = self.frames_in(tier, &remaining);
+			if tier != Tier::Raw {
+				self.warm(&files, &use_totals);
+			}
+			for (path, frames) in files {
 				let Ok(file) = File::open(&path) else { continue };
+				let fid = file_id(&path);
 				for info in frames {
-					let Some(d) = self.decode(&path, &file, &info) else { continue };
+					let (from, to) = (info.header.from, info.header.to);
+					if use_totals(&info) {
+						let Some(t) = self.totals(fid, &file, &info) else { continue };
+						read.push((from, to));
+						let c = from.div_euclid(ms) - start_col;
+						if !(0..cols as i64).contains(&c) {
+							continue;
+						}
+						for (_, ttl, st) in t.series.iter().filter(|s| s.0 == hash) {
+							let mut st = *st;
+							if st.addr != NO_ADDR {
+								st.addr = *shared_ids.entry(st.addr).or_insert_with(|| {
+									let a = lock(&ADDRS).entries[st.addr as usize].clone();
+									*ip_ids.entry(a.ip).or_insert_with(|| {
+										out.addrs.push(a);
+										(out.addrs.len() - 1) as u32
+									})
+								});
+							}
+							out.hops.entry(*ttl).or_insert_with(|| vec![Stats::default(); cols])[c as usize].merge(&st);
+						}
+						continue;
+					}
+					let Some(d) = self.decode(fid, &file, &info) else { continue };
 					read.push((info.header.from, info.header.to));
 					match d {
 						Decoded::Raw(b) => {
@@ -680,8 +937,9 @@ impl ConfigStore {
 		let mut out = Vec::new();
 		for (path, frames) in self.frames_in(Tier::Raw, &[(t0, t1)]) {
 			let Ok(file) = File::open(&path) else { continue };
+			let fid = file_id(&path);
 			for info in frames {
-				if let Some(Decoded::Raw(b)) = self.decode(&path, &file, &info) {
+				if let Some(Decoded::Raw(b)) = self.decode(fid, &file, &info) {
 					out.push((info, b));
 				}
 			}
@@ -695,7 +953,7 @@ impl ConfigStore {
 		for (path, frames) in self.frames_in(tier, &[(t0, t1)]) {
 			let file = File::open(&path).ok();
 			for info in frames {
-				let d = file.as_ref().and_then(|f| self.decode(&path, f, &info));
+				let d = file.as_ref().and_then(|f| self.decode(file_id(&path), f, &info));
 				out.push((info, match d {
 					Some(Decoded::Summary(b)) => Some(b),
 					_ => None,
@@ -740,7 +998,15 @@ impl ConfigStore {
 				let at = inner.catalog.iter().map(|e| e.written).max().unwrap_or(i64::MIN);
 				first.push(frame::encode_frame(FRAME_CATALOG, at, at, &c.encode(), Some(SUMMARY_QUALITY)));
 			}
+			let existed = path.exists();
 			let opened = AppendFile::open(&path, tier.kind(), &first)?;
+			if tier != Tier::Raw && (!existed || opened.moved_aside.is_some()) {
+				// The new file holds the catalog's copy.
+				let entries: Vec<(HostDesc, i64)> = inner.catalog.iter().map(|e| (e.desc.clone(), e.written)).collect();
+				for (d, w) in entries {
+					note_tier_desc(&mut inner.tier_descs[tier as usize], &d, w);
+				}
+			}
 			if let Some(a) = &opened.moved_aside {
 				inner.problems.push(format!("{} could not be read and was renamed to {}.", file_name(&path), file_name(a)));
 			}
@@ -837,6 +1103,7 @@ impl ConfigStore {
 		{
 			let mut inner = lock(&self.inner);
 			for (d, seen) in hosts {
+				note_tier_desc(&mut inner.tier_descs[tier as usize], d, now);
 				merge_catalog(&mut inner.catalog, d.clone(), *seen, now);
 			}
 		}
@@ -871,20 +1138,30 @@ impl ConfigStore {
 			for (from, to) in pieces {
 				// Written even if empty (nothing was sent), as the frame also tells that the configuration was running.
 				let batch = self.combine(tier.bucket_ms(), from, to);
-				self.append_summary(tier, from, to, &batch)?;
+				self.write_rolled_up(tier, from, to, &batch)?;
 				written += 1;
-				// The hosts, so that the file can tell which hosts there were (and when last) after the 1-minute files are
-				// gone.  As of the piece's end: newer catalogs win.
-				let mut seen: Vec<(HostDesc, i64)> = batch.hosts.iter().map(|h| (h.clone(), i64::MIN)).collect();
-				for s in &batch.series {
-					if let Some((i, _)) = s.buckets.last() {
-						seen[s.host].1 = seen[s.host].1.max(batch.span(*i, from, to).1);
-					}
-				}
-				self.append_catalog_in(tier, to - 1, &seen)?;
 			}
 		}
 		Ok(written)
+	}
+
+	/// Writes a piece of a day rolled up into `tier`.
+	pub(crate) fn write_rolled_up(&self, tier: Tier, from: i64, to: i64, batch: &SummaryBatch) -> io::Result<()> {
+		self.append_summary(tier, from, to, batch)?;
+		// Hosts the tier's catalogs do not describe (yet, or as they are now), so that the tier can tell which hosts there
+		// were after the 1-minute files are gone.  As of the piece's end: newer catalogs win.
+		let mut seen: Vec<(HostDesc, i64)> = batch.hosts.iter().map(|h| (h.clone(), i64::MIN)).collect();
+		for s in &batch.series {
+			if let Some((i, _)) = s.buckets.last() {
+				seen[s.host].1 = seen[s.host].1.max(batch.span(*i, from, to).1);
+			}
+		}
+		{
+			let inner = lock(&self.inner);
+			let known = &inner.tier_descs[tier as usize];
+			seen.retain(|(d, _)| !known.get(&(d.key.clone(), d.mode)).is_some_and(|(k, _)| k.covers(d)));
+		}
+		self.append_catalog_in(tier, to - 1, &seen)
 	}
 
 	/// The 1-minute summaries over [from, to) (falling back on full resolution for frames that cannot be read), combined
@@ -1026,7 +1303,7 @@ impl ConfigStore {
 		for (path, frames) in self.frames_in(tier, &[(i64::MIN, i64::MAX)]) {
 			let file = File::open(&path).ok();
 			for info in frames {
-				let d = file.as_ref().and_then(|f| self.decode(&path, f, &info));
+				let d = file.as_ref().and_then(|f| self.decode(file_id(&path), f, &info));
 				out.push((info.header.from, info.header.to, d.map(|d| match d {
 					Decoded::Raw(b) => format!("{b:?}"),
 					Decoded::Summary(b) => format!("{b:?}"),
@@ -1051,7 +1328,7 @@ fn file_name(p: &Path) -> String {
 /// Scans a file: (data frames, catalog and event frames, whether damage was found).
 fn index_file(path: &Path, tier: Tier) -> io::Result<(Vec<FrameInfo>, Vec<FrameInfo>, bool)> {
 	let file = File::open(path)?;
-	let s = frame::scan(&file, false)?;
+	let s = frame::scan_as(&file, false, Some(tier.kind()))?;
 	if s.kind != Some(tier.kind()) {
 		return Err(io::Error::new(io::ErrorKind::InvalidData, "Wrong kind of data file."));
 	}
@@ -1124,24 +1401,24 @@ fn merge_catalog(catalog: &mut Vec<CatalogEntry>, desc: HostDesc, last_seen: i64
 		Some(e) => {
 			e.last_seen = e.last_seen.max(last_seen);
 			if written >= e.written {
-				// Keep everything ever known of the host's targets and replying hops.
-				let mut d = desc;
-				for t in &e.desc.targets {
-					if !d.targets.contains(t) {
-						d.targets.insert(0, *t);
-					}
-				}
-				for t in &e.desc.replied {
-					if !d.replied.contains(t) {
-						d.replied.push(*t);
-					}
-				}
-				d.replied.sort();
-				e.desc = d;
+				e.desc = e.desc.merged(&desc);
 				e.written = written;
 			}
 		}
 		None => catalog.push(CatalogEntry { desc, last_seen, written }),
+	}
+}
+
+/// Records that a tier's catalogs describe a host as `d` (as of `written`).
+fn note_tier_desc(known: &mut HashMap<(String, SessionMode), (HostDesc, i64)>, d: &HostDesc, written: i64) {
+	match known.get_mut(&(d.key.clone(), d.mode)) {
+		Some(e) => {
+			e.0 = if written >= e.1 { e.0.merged(d) } else { d.merged(&e.0) };
+			e.1 = e.1.max(written);
+		}
+		None => {
+			known.insert((d.key.clone(), d.mode), (d.clone(), written));
+		}
 	}
 }
 
