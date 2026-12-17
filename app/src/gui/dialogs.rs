@@ -331,8 +331,8 @@ impl Dialogs {
 			ui.add_space(8.0);
 			theme::field(
 				ui,
-				"Keep graph data for",
-				Some("of monitoring, for every configuration that does not set its own. Time a configuration is not running does not count, so stopping it never loses data; older data is deleted while it runs."),
+				"Keep full-resolution data for",
+				Some("of monitoring, for every configuration that does not set its own. Time a configuration is not running does not count, so stopping it never loses data; older data is deleted while it runs. Summaries for the zoomed-out graphs are kept apart from this: by the minute for 31 days, by the quarter hour for a year, and by the hour for good."),
 				|ui| {
 					theme::combo(ui, egui::ComboBox::from_id_salt("retention").selected_text(format::retention(f.s.data_retention_seconds)), |ui| {
 						for v in format::retention_choices(f.s.data_retention_seconds) {
@@ -534,7 +534,7 @@ impl Dialogs {
 					theme::check(ui, &mut e.form.monitor_unresponsive_hops, "Full-size rows for silent hops").on_hover_text("Hops that never answer are normally drawn as thin rows. Check this to draw them at full size.");
 				});
 				ui.add_space(8.0);
-				theme::field(ui, "Keep graph data for", Some("of monitoring. Time this configuration is not running does not count, so stopping it never loses data; older data is deleted while it runs."), |ui| {
+				theme::field(ui, "Keep full-resolution data for", Some("of monitoring. Time this configuration is not running does not count, so stopping it never loses data; older data is deleted while it runs. Summaries for the zoomed-out graphs are kept apart from this: by the minute for 31 days, by the quarter hour for a year, and by the hour for good."), |ui| {
 					let label = |v: i64| if v == 0 { if global_retention > 0 { format!("Global setting ({})", format::retention(global_retention)) } else { "Global setting".into() } } else { format::retention(v) };
 					theme::combo(ui, egui::ComboBox::from_id_salt("cfg-retention").selected_text(label(e.form.data_retention_override_seconds)), |ui| {
 						ui.selectable_value(&mut e.form.data_retention_override_seconds, 0, label(0));

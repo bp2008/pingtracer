@@ -72,6 +72,10 @@ Starting points (December 2026):
   told apart.
 - Decide the later timeout: a setting per configuration like 2.x's, or a fixed multiple of the ping timeout (2.x caps
   the total at 30000 ms).
+- Saving (`docs/storage.md`, "Saving"): the writer saves a ping once it is older than the longest pending timeout plus 2
+  seconds, so the session's `longest_pending_timeout_ms` must return the later timeout. Saving a late state needs a new
+  payload format of full-resolution frames (a new format byte; older readers then use the summaries for that time), and
+  the summaries' statistics would need to say how many pings were late.
 
 ## Read-only web access for other computers
 

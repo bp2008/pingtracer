@@ -1,4 +1,4 @@
-//! One run of a configuration: a [`MonitoringSession`] and [`RouteMonitor`] per host, plus disk writers and periodic
+//! One run of a configuration: a [`MonitoringSession`] and [`RouteMonitor`] per host, plus a disk writer and periodic
 //! pruning.  Independent of any user interface.
 //!
 //! A run continues the sessions its [`ConfigDataSet`] already holds (matched by host and mode), so the graphs pick up where
@@ -14,9 +14,8 @@ use crate::process_net;
 use crate::route_monitor::{RouteMonitor, RouteMonitorOptions};
 use crate::settings::SharedSettings;
 use crate::storage::config_data::{ConfigDataSet, RunLock};
-use crate::storage::data_file::Compression;
 use crate::storage::session::{MonitoringSession, SessionEvent, SessionListener, SessionMode, SessionState, normalize_host_key};
-use crate::storage::writer::PingDataWriter;
+use crate::storage::writer::RunWriter;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -128,8 +127,6 @@ struct RunState {
 	running_status_shown: bool,
 	sessions: Vec<Arc<MonitoringSession>>,
 	monitors: Vec<Arc<RouteMonitor>>,
-	/// The writer saving each session (by session id), while saving is on.  Changed only with `writer_lock` held.
-	writers: Vec<(u32, Arc<PingDataWriter>)>,
 	/// The host string each monitored session was started from.
 	host_sessions: Vec<(String, Arc<MonitoringSession>)>,
 	unresolved: Vec<String>,
@@ -145,7 +142,7 @@ pub struct PingSession {
 	run_lock: Mutex<Option<RunLock>>,
 	trace_route: bool,
 	state: Mutex<RunState>,
-	/// Held while deciding whether a session gets a writer.  Taken before `state`.
+	/// Held while deciding whether sessions are saved (starting or stopping the data set's writer).  Taken before `state`.
 	writer_lock: Mutex<()>,
 	retry_lock: Mutex<()>,
 	reresolve_lock: Mutex<()>,
@@ -459,21 +456,19 @@ impl PingSession {
 		{
 			// Under writer_lock, so that turning saving on or off (apply_settings) cannot miss this session.
 			let _w = self.writer_lock.lock().unwrap();
-			let writer = if self.save_to_disk() { self.try_create_writer(&session) } else { None };
+			let writer = if self.save_to_disk() { Some(self.run_writer()) } else { None };
 			let mut st = self.state.lock().unwrap();
 			if self.stop_requested.load(Ordering::Relaxed) && quiet_failure {
 				drop(st);
-				if let Some(w) = writer {
-					w.dispose();
-				}
 				self.unwire_session_events(&session);
 				return true;
 			}
 			st.sessions.push(Arc::clone(&session));
 			st.monitors.push(Arc::clone(&monitor));
 			st.host_sessions.push((host.to_string(), Arc::clone(&session)));
+			drop(st);
 			if let Some(w) = writer {
-				st.writers.push((session.id, w));
+				w.add_session(&session);
 			}
 		}
 		if is_new {
@@ -723,18 +718,17 @@ impl PingSession {
 			let (_, session) = st.host_sessions.remove(i);
 			st.sessions.retain(|s| !Arc::ptr_eq(s, &session));
 			let monitor = st.monitors.iter().position(|m| Arc::ptr_eq(&m.session, &session)).map(|i| st.monitors.remove(i));
-			let writer = st.writers.iter().position(|(id, _)| *id == session.id).map(|i| st.writers.remove(i).1);
-			(session, monitor, writer)
+			(session, monitor)
 		};
-		let (session, monitor, writer) = removed;
+		let (session, monitor) = removed;
 		if let Some(m) = monitor {
 			crate::rt::block_on(m.stop());
 		}
 		self.event_log.remove_session(session.id, "host-unused");
 		self.unwire_session_events(&session);
 		self.event_log.note(&session.host_key, "HOST_END", "reason=unused");
-		if let Some(w) = writer {
-			w.dispose();
+		if let Some(w) = self.data.current_writer() {
+			w.remove_session(&session, clock::now_unix_ms());
 		}
 		let name = session.lock().display_name.clone();
 		self.log(format!(
@@ -762,12 +756,12 @@ impl PingSession {
 		// If start is still resolving hosts, let it finish so that every monitor it creates gets stopped.
 		let mut done = self.start_done.subscribe();
 		let _ = done.wait_for(|d| *d).await;
-		let (monitors, writers, timers) = {
+		let (monitors, timers) = {
 			let mut st = self.state.lock().unwrap();
 			if !st.is_running {
 				return; // start gave up on its own
 			}
-			(std::mem::take(&mut st.monitors), std::mem::take(&mut st.writers), std::mem::take(&mut st.timers))
+			(std::mem::take(&mut st.monitors), std::mem::take(&mut st.timers))
 		};
 		self.status("Stopping...");
 		for t in timers {
@@ -778,12 +772,8 @@ impl PingSession {
 		}
 		self.event_log.finish();
 		// Closing files blocks, so it runs on a thread meant for that.
-		let _ = tokio::task::spawn_blocking(move || {
-			for (_, w) in writers {
-				w.dispose();
-			}
-		})
-		.await;
+		let data = Arc::clone(&self.data);
+		let _ = tokio::task::spawn_blocking(move || data.close_writer(true)).await;
 		let ended = self.state.lock().unwrap().sessions.clone();
 		let end = ended.iter().map(|s| s.to_unix_ms(s.lock().last_record_time_ms)).max().unwrap_or(0);
 		let now = clock::now_unix_ms();
@@ -856,7 +846,7 @@ impl PingSession {
 			st.monitors.clone()
 		};
 		for m in monitors {
-			// The session first: it must know about a longer timeout before any ping is sent with it (see PingDataWriter).
+			// The session first: it must know about a longer timeout before any ping is sent with it (see RunWriter).
 			m.session.set_timeout_ms(timeout_ms);
 			m.set_timeout_ms(timeout_ms);
 			m.set_max_hops(max_hops);
@@ -866,43 +856,29 @@ impl PingSession {
 
 	/// Starts saving the sessions that are not being saved, or stops saving all of them, as the settings say.
 	fn update_writers(&self) {
-		let mut stopped = Vec::new();
-		let mut started = 0;
-		{
-			let _w = self.writer_lock.lock().unwrap();
-			let list = {
-				let mut st = self.state.lock().unwrap();
-				if self.stop_requested.load(Ordering::Relaxed) {
-					return;
-				}
-				if !self.save_to_disk() {
-					stopped.extend(st.writers.drain(..).map(|(_, w)| w));
-					Vec::new()
-				} else {
-					let st = &*st;
-					st.sessions.iter().filter(|s| !st.writers.iter().any(|(id, _)| *id == s.id)).cloned().collect::<Vec<_>>()
-				}
-			};
-			for s in list {
-				let Some(w) = self.try_create_writer(&s) else { continue };
-				let mut st = self.state.lock().unwrap();
-				if self.stop_requested.load(Ordering::Relaxed) {
-					stopped.push(w);
-					continue;
-				}
-				st.writers.push((s.id, w));
-				started += 1;
+		let _w = self.writer_lock.lock().unwrap();
+		let sessions = {
+			let st = self.state.lock().unwrap();
+			if self.stop_requested.load(Ordering::Relaxed) {
+				return;
 			}
+			st.sessions.clone()
+		};
+		let saving = self.data.current_writer().is_some();
+		if !self.save_to_disk() {
+			if saving {
+				// The monitors keep running, so only the records that can no longer change are written.
+				self.data.close_writer(false);
+				self.log("Stopped saving graph data to disk.");
+			}
+			return;
 		}
-		// The monitors keep running, so only the records that can no longer change are written.
-		let any_stopped = !stopped.is_empty();
-		for w in stopped {
-			w.stop_while_running();
+		let w = self.run_writer();
+		for s in &sessions {
+			w.add_session(s);
 		}
-		if started > 0 {
+		if !saving && !sessions.is_empty() {
 			self.log("Saving graph data to disk from now on.");
-		} else if any_stopped && !self.stop_requested.load(Ordering::Relaxed) {
-			self.log("Stopped saving graph data to disk.");
 		}
 	}
 
@@ -919,28 +895,11 @@ impl PingSession {
 		}
 	}
 
-	fn try_create_writer(&self, session: &Arc<MonitoringSession>) -> Option<Arc<PingDataWriter>> {
-		let flush = self.settings.lock().unwrap().data_flush_interval_seconds;
-		let name = session.lock().display_name.clone();
+	/// The data set's writer, started if needed.  Call with `writer_lock` held.
+	fn run_writer(&self) -> Arc<RunWriter> {
+		let flush = self.settings.lock().unwrap().data_flush_interval_seconds.max(1);
 		let log = Arc::clone(&self.events.log);
-		let failed_name = name.clone();
-		let data = Arc::clone(&self.data);
-		match PingDataWriter::new(
-			Arc::clone(session),
-			&self.data.directory,
-			&self.data.config_guid,
-			flush,
-			Compression::Brotli,
-			0,
-			Some(Box::new(move |e| log(format!("Saving data for {failed_name} failed and has been disabled: {e}")))),
-			Some(Box::new(move |p| data.note_segment_closed(p))),
-		) {
-			Ok(w) => Some(w),
-			Err(e) => {
-				self.log(format!("Data for {name} will not be saved (could not create a file): {e}"));
-				None
-			}
-		}
+		self.data.writer(flush, Arc::new(move |m| log(m)))
 	}
 
 	fn wire_session_events(&self, session: &Arc<MonitoringSession>) {

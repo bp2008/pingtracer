@@ -38,6 +38,7 @@
 //! ignore.  Version 3 files (single-session files with session-relative times and no compression) can still be read.
 
 use super::session::SessionMode;
+#[cfg(test)]
 use crate::clock::local;
 use std::fs::File;
 use std::io::{self, Read};
@@ -49,10 +50,13 @@ pub const CURRENT_VERSION: u16 = 4;
 pub const LEGACY_VERSION: u16 = 3;
 pub const FILE_EXTENSION: &str = ".ptrc";
 /// Byte offset of the EndUnixMs header field in a version 4 file.
+#[cfg(test)]
 pub const END_TIME_OFFSET: u64 = 16;
 /// Brotli quality used when writing.  Quality 5 to 6 compressed PingTracer data best per CPU cost in testing.
+#[cfg(test)]
 pub const BROTLI_QUALITY: u32 = 5;
 /// Brotli window (log2 bytes).
+#[cfg(test)]
 pub const BROTLI_WINDOW: u32 = 22;
 
 pub const BLOCK_ADDRESS: u8 = 0x10;
@@ -61,6 +65,7 @@ pub const BLOCK_RECORDS: u8 = 0x12;
 pub const BLOCK_ROUTE_EVENT: u8 = 0x13;
 pub const BLOCK_STATE: u8 = 0x14;
 
+#[cfg(test)]
 pub const MAX_RECORDS_PER_BLOCK: usize = 8192;
 /// Largest block body a reader accepts (protects against garbage lengths).
 pub const MAX_BLOCK_LENGTH: u64 = 1 << 24;
@@ -72,6 +77,7 @@ pub enum Compression {
 }
 
 /// Builds a file name for a new segment.  Names sort by start time.
+#[cfg(test)] // Version 4 files are only written by tests now (v4_writer.rs).
 pub fn build_segment_file_name(host_key: &str, mode: SessionMode, start_unix_ms: i64) -> String {
 	let mut host: String = host_key.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' }).collect();
 	if host.len() > 60 {
@@ -241,6 +247,7 @@ impl<'a> ByteReader<'a> {
 }
 
 /// Serializes a version 4 header.
+#[cfg(test)]
 pub fn header_bytes(h: &Header) -> Vec<u8> {
 	let mut info = Vec::new();
 	info.put_u8(h.mode as u8);
@@ -361,17 +368,11 @@ pub fn open_read(path: &Path) -> io::Result<File> {
 	File::open(path)
 }
 
-pub fn read_header_of(path: &Path) -> io::Result<Header> {
-	let f = open_read(path)?;
-	read_header(&mut io::BufReader::with_capacity(4096, f))
-}
-
 /// Describes a data file without loading its data.
 #[derive(Clone, Debug)]
 pub struct FileInfoSummary {
 	/// Path relative to the directory that was listed, with forward slashes.
 	pub file_name: String,
-	pub full_path: PathBuf,
 	pub size_bytes: u64,
 	pub start_unix_ms: i64,
 	pub last_write_unix_ms: i64,
@@ -382,7 +383,6 @@ pub struct FileInfoSummary {
 	pub mode: SessionMode,
 	pub version: u16,
 	pub config_guid: String,
-	pub host_key: String,
 }
 
 /// Reads the header of one file into a summary.  A version 3 file's end time is found by scanning it.  None if the file
@@ -407,7 +407,6 @@ pub fn describe(path: &Path, relative_name: Option<String>) -> Option<FileInfoSu
 	};
 	Some(FileInfoSummary {
 		file_name: relative_name.unwrap_or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
-		full_path: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
 		size_bytes: meta.len(),
 		start_unix_ms: h.start_unix_ms,
 		last_write_unix_ms: last_write,
@@ -417,7 +416,6 @@ pub fn describe(path: &Path, relative_name: Option<String>) -> Option<FileInfoSu
 		mode: h.mode,
 		version: h.version,
 		config_guid: h.config_guid,
-		host_key: h.host_key,
 	})
 }
 

@@ -56,6 +56,28 @@ impl FrameWriter {
 	}
 }
 
+/// Column counts as the protocol sends them (16 bits): a column of a long time can count more pings, so its counts are
+/// scaled down, keeping the loss fraction and the average.
+fn scale_counts(n: u32, lost: u32, sum: f64) -> (u16, u16, f64) {
+	if n <= u16::MAX as u32 {
+		return (n as u16, lost as u16, sum);
+	}
+	let f = u16::MAX as f64 / n as f64;
+	let n2 = u16::MAX;
+	let lost2 = ((lost as f64 * f).round() as u32).min(n2 as u32) as u16;
+	let (r1, r2) = (n - lost, (n2 - lost2) as u32);
+	let sum2 = if r1 == 0 || r2 == 0 { 0.0 } else { sum * r2 as f64 / r1 as f64 };
+	// Rounding must not turn a column with replies into one without (or the reverse).
+	if r1 > 0 && r2 == 0 {
+		let sum2 = sum / r1 as f64;
+		return (n2, n2 - 1, sum2);
+	}
+	if r1 == 0 && r2 > 0 {
+		return (n2, n2, 0.0);
+	}
+	(n2, lost2, sum2)
+}
+
 pub fn build_query_frame(query_id: u32, session_id: u32, ms_per_col: i64, start_col: i64, col_count: usize, results: &[(u8, ColumnStats, usize)]) -> Vec<u8> {
 	let estimate = 32 + results.iter().map(|r| 3 + r.2 * 17).sum::<usize>();
 	let mut w = FrameWriter::with_capacity(estimate);
@@ -73,12 +95,13 @@ pub fn build_query_frame(query_id: u32, session_id: u32, ms_per_col: i64, start_
 			if st.n[c] == 0 {
 				continue;
 			}
+			let (n, lost, sum) = scale_counts(st.n[c], st.lost[c], st.sum[c]);
 			w.u16(c as u16);
-			w.u16(st.n[c]);
-			w.u16(st.lost[c]);
+			w.u16(n);
+			w.u16(lost);
 			w.u16(st.min[c]);
 			w.u16(st.max[c]);
-			w.f32(st.sum[c]);
+			w.f32(sum as f32);
 			w.u16(st.addr[c]);
 			w.u8(st.flags[c]);
 		}

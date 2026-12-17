@@ -13,7 +13,9 @@ use crate::ping::Pinger;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
+use super::codec::HostDesc;
+use super::store::ConfigStore;
 
 /// An address reappearing at a hop after this long without being seen there produces a new route event.
 pub const ADDRESS_REAPPEAR_MS: i64 = 10 * 60 * 1000;
@@ -86,6 +88,10 @@ pub struct SessionState {
 	pub destination_ttl: u8,
 	/// Session time of the last record (approximate session end for loaded sessions).
 	pub last_record_time_ms: i64,
+	/// The saved data on disk answers for everything before this time (Unix ms), and memory for everything from it on:
+	/// the records before it are ignored, and freed as their chunks empty.  i64::MIN when nothing is on disk (saving is
+	/// off), i64::MAX when everything is (a configuration that is not running).
+	pub disk_floor_unix: i64,
 	pub addresses: AddressTable,
 	hops: Vec<Option<HopSeries>>,
 	replied: [bool; 256],
@@ -132,6 +138,8 @@ pub struct MonitoringSession {
 	pub host_key: String,
 	/// True if loaded from a file to view, never to receive new data.
 	pub read_only: bool,
+	/// The configuration's saved data, which answers queries for times before `disk_floor_unix`.
+	disk: OnceLock<Arc<ConfigStore>>,
 	state: Mutex<SessionState>,
 }
 
@@ -161,6 +169,7 @@ impl MonitoringSession {
 				_ => normalize_host_key(&target.to_string()),
 			},
 			read_only,
+			disk: OnceLock::new(),
 			state: Mutex::new(SessionState {
 				target,
 				display_name: if display_name.trim().is_empty() { target.to_string() } else { display_name.to_string() },
@@ -173,6 +182,7 @@ impl MonitoringSession {
 				timeout_ms,
 				destination_ttl: 0,
 				last_record_time_ms: 0,
+				disk_floor_unix: i64::MIN,
 				addresses: AddressTable::default(),
 				hops: (0..256).map(|_| None).collect(),
 				replied: [false; 256],
@@ -486,6 +496,116 @@ impl MonitoringSession {
 		if st.interval_ms != interval_ms {
 			st.interval_ms = interval_ms;
 			self.emit(&st, SessionEvent::StateChanged);
+		}
+	}
+
+	// ----- Saved data -----
+
+	/// Connects the session to its configuration's saved data.
+	pub fn attach_disk(&self, store: &Arc<ConfigStore>) {
+		let _ = self.disk.set(Arc::clone(store));
+	}
+
+	/// Moves the boundary between saved and in-memory data (see [`SessionState::disk_floor_unix`]).
+	pub fn set_disk_floor(&self, unix_ms: i64) {
+		let mut st = self.lock();
+		st.disk_floor_unix = unix_ms;
+		let rel = match unix_ms {
+			i64::MIN | i64::MAX => unix_ms,
+			t => t - self.start_unix_ms,
+		};
+		for h in st.hops.iter_mut().flatten() {
+			h.set_floor(rel);
+		}
+	}
+
+	/// What the saved data should say about this session.
+	pub fn descriptor(&self, st: &SessionState) -> HostDesc {
+		HostDesc {
+			key: self.host_key.clone(),
+			mode: self.mode,
+			display_name: st.display_name.clone(),
+			interval_ms: st.interval_ms,
+			timeout_ms: st.timeout_ms,
+			dest_ttl: st.destination_ttl,
+			targets: st.targets.clone(),
+			replied: st.replied_ttls(),
+		}
+	}
+
+	/// Takes what the saved data says about this session (loading); `last_seen` is when it last had data (Unix ms).
+	pub fn load_descriptor(&self, d: &HostDesc, last_seen: i64) {
+		let mut st = self.lock();
+		if last_seen > self.start_unix_ms {
+			st.last_record_time_ms = st.last_record_time_ms.max(last_seen - self.start_unix_ms);
+		}
+		for t in &d.targets {
+			if !st.targets.contains(t) {
+				st.targets.push(*t);
+			}
+		}
+		if let Some(t) = d.targets.last() {
+			st.target = *t;
+		}
+		if self.mode != SessionMode::Direct {
+			st.destination_ttl = d.dest_ttl;
+		}
+		for &t in &d.replied {
+			st.replied[t as usize] = true;
+		}
+	}
+
+	/// The session id of an address read from disk, adding it (with its host name) if needed.
+	fn address_from_disk(&self, st: &mut SessionState, ip: IpAddr, host: &str) -> u16 {
+		let (id, added) = st.addresses.get_or_add(ip);
+		if id == ADDR_NONE {
+			return id;
+		}
+		if added {
+			self.emit(st, SessionEvent::AddressAdded { id, ip });
+		}
+		if !host.is_empty() && st.addresses.hostname(id).is_none() {
+			st.addresses.set_hostname(id, host.to_string());
+			self.emit(st, SessionEvent::HostnameResolved { id, host });
+		}
+		id
+	}
+
+	/// Answers a column query from the saved data and memory together.  `send` receives the results with the session
+	/// locked (see "Consistency" in hub.rs).  Reading the disk happens without the lock; should the boundary between
+	/// disk and memory move meanwhile (a summary was just written), the disk is read again.
+	pub fn query_all(&self, start_col: i64, ms_per_col: i64, col_count: usize, send: impl FnOnce(&SessionState, &[(u8, ColumnStats, usize)])) {
+		let store = self.disk.get();
+		loop {
+			let floor = self.lock().disk_floor_unix;
+			let disk = store.filter(|_| floor != i64::MIN && ms_per_col > 0).map(|s| s.query(&self.host_key, self.mode, start_col, ms_per_col, col_count, floor));
+			let mut st = self.lock();
+			if st.disk_floor_unix != floor {
+				continue;
+			}
+			let mut results = self.query(&mut st, start_col, ms_per_col, col_count);
+			if let Some(d) = disk.filter(|d| !d.hops.is_empty()) {
+				let ids: Vec<u16> = d.addrs.iter().map(|a| self.address_from_disk(&mut st, a.ip, &a.host)).collect();
+				for (ttl, cols) in d.hops {
+					let i = match results.iter().position(|r| r.0 == ttl) {
+						Some(i) => i,
+						None => {
+							results.push((ttl, ColumnStats::new(col_count), 0));
+							results.len() - 1
+						}
+					};
+					let r = &mut results[i];
+					for (c, s) in cols.iter().enumerate() {
+						let addr = if s.addr == super::stats::NO_ADDR { ADDR_NONE } else { ids[s.addr as usize] };
+						if r.1.add_stats(c, s, addr) {
+							r.2 += 1;
+						}
+					}
+				}
+				results.sort_by_key(|r| r.0);
+			}
+			send(&st, &results);
+			return;
 		}
 	}
 

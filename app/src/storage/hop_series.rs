@@ -36,9 +36,9 @@ struct BucketSummary {
 	min: u16,
 	max: u16,
 	addr: u16,
-	n: i32,
-	lost: i32,
-	votes: i32,
+	n: i64,
+	lost: i64,
+	votes: i64,
 	sum: f64,
 }
 
@@ -63,21 +63,24 @@ pub struct HopSeries {
 	bucket_count: usize,
 	/// Unix time of session time 0, which aligns buckets to Unix time; set by the first bucketed query.
 	bucket_origin_unix: i64,
+	/// Records before this session time are ignored: they are saved on disk, which answers for them (see
+	/// [`super::session::SessionState::disk_floor_unix`]).
+	floor_ms: i64,
 }
 
 /// Per-column aggregation results for one hop.  Arrays are indexed by column offset.
 pub struct ColumnStats {
 	/// Completed pings (successes + losses).
-	pub n: Vec<u16>,
-	pub lost: Vec<u16>,
+	pub n: Vec<u32>,
+	pub lost: Vec<u32>,
 	pub min: Vec<u16>,
 	pub max: Vec<u16>,
 	/// Sum of successful RTTs.
-	pub sum: Vec<f32>,
+	pub sum: Vec<f64>,
 	/// Dominant responding address id.
 	pub addr: Vec<u16>,
 	pub flags: Vec<u8>,
-	votes: Vec<i32>,
+	votes: Vec<i64>,
 }
 
 impl ColumnStats {
@@ -95,6 +98,28 @@ impl ColumnStats {
 	}
 	pub fn len(&self) -> usize {
 		self.n.len()
+	}
+
+	/// Adds statistics read from disk (with the address mapped to a session address id) to column `col`.  Returns true if
+	/// the column was empty before.
+	pub fn add_stats(&mut self, col: usize, s: &super::stats::Stats, addr: u16) -> bool {
+		if s.n == 0 {
+			return false;
+		}
+		let summary = BucketSummary {
+			valid: true,
+			flags: if s.multi() { FLAG_MULTIPLE_ADDRESSES } else { 0 },
+			min: s.min,
+			max: s.max,
+			addr,
+			n: s.n as i64,
+			lost: s.lost as i64,
+			votes: s.votes as i64,
+			sum: s.sum as f64,
+		};
+		let mut non_empty = 0;
+		add_bucket(self, col, &summary, &mut non_empty);
+		non_empty > 0
 	}
 }
 
@@ -117,6 +142,39 @@ impl HopSeries {
 			bucket_first: 0,
 			bucket_count: 0,
 			bucket_origin_unix: 0,
+			floor_ms: i64::MIN,
+		}
+	}
+
+	/// Ignores records before session time `floor_ms` from now on, and frees the chunks that hold only such records.
+	pub fn set_floor(&mut self, floor_ms: i64) {
+		if floor_ms == self.floor_ms {
+			return;
+		}
+		self.floor_ms = floor_ms;
+		// The summaries of the buckets around the floor counted records on both sides of it.
+		self.bucket_count = 0;
+		if floor_ms != i64::MAX {
+			self.prune_older_than(floor_ms);
+		}
+	}
+
+	/// The completed records (not void) in session time [from, to) that are not below the floor.
+	pub fn records_in(&self, from: i64, to: i64, out: &mut Vec<PingSample>) {
+		let mut index = self.lower_bound(from.max(self.floor_ms));
+		let end = self.end_index();
+		while index < end {
+			let Some((li, slot)) = self.locate(&mut index) else { return };
+			let c = &self.chunks[li];
+			let r = c.records[slot];
+			let t = c.base + r.offset_ms as i64;
+			if t >= to {
+				return;
+			}
+			if r.rtt != RTT_PENDING && r.rtt != RTT_VOID {
+				out.push(PingSample::new(t, r.rtt, r.addr));
+			}
+			index += 1;
 		}
 	}
 
@@ -347,7 +405,7 @@ impl HopSeries {
 				slot += 1;
 				index += 1;
 				let rtt = r.rtt;
-				if rtt == RTT_PENDING || rtt == RTT_VOID {
+				if rtt == RTT_PENDING || rtt == RTT_VOID || time < self.floor_ms {
 					continue;
 				}
 				let col_l = (time - rel_column0) / ms_per_col;
@@ -361,16 +419,12 @@ impl HopSeries {
 					t.max[col] = 0;
 					t.addr[col] = ADDR_NONE;
 				}
-				if t.n[col] < u16::MAX {
-					t.n[col] += 1;
-				}
+				t.n[col] += 1;
 				if rtt == RTT_LOST {
-					if t.lost[col] < u16::MAX {
-						t.lost[col] += 1;
-					}
+					t.lost[col] += 1;
 					continue;
 				}
-				t.sum[col] += rtt as f32;
+				t.sum[col] += rtt as f64;
 				t.min[col] = t.min[col].min(rtt);
 				t.max[col] = t.max[col].max(rtt);
 				// Boyer-Moore majority vote for the dominant responding address.
@@ -477,13 +531,14 @@ impl HopSeries {
 			let c = &self.chunks[li];
 			while slot < c.used {
 				let r = c.records[slot];
-				if c.base + r.offset_ms as i64 >= rel1 {
+				let time = c.base + r.offset_ms as i64;
+				if time >= rel1 {
 					return s;
 				}
 				slot += 1;
 				index += 1;
 				let rtt = r.rtt;
-				if rtt == RTT_PENDING || rtt == RTT_VOID {
+				if rtt == RTT_PENDING || rtt == RTT_VOID || time < self.floor_ms {
 					continue;
 				}
 				s.n += 1;
@@ -529,6 +584,27 @@ impl HopSeries {
 		self.trim_buckets();
 	}
 
+	/// The time of the first record still pending at or after logical index `cursor` and before `before`, or `before`: the
+	/// records before the returned time can no longer change.
+	pub fn stable_end(&self, cursor: i64, before: i64) -> i64 {
+		let mut index = cursor.max(self.first_index());
+		let end = self.end_index();
+		while index < end {
+			let Some((li, slot)) = self.locate(&mut index) else { break };
+			let c = &self.chunks[li];
+			let r = c.records[slot];
+			let t = c.base + r.offset_ms as i64;
+			if t >= before {
+				break;
+			}
+			if r.rtt == RTT_PENDING {
+				return t;
+			}
+			index += 1;
+		}
+		before
+	}
+
 	/// Copies completed records starting at logical index `cursor` into `output`, stopping at the first record that is still
 	/// pending or that is not older than `stable_before_ms`.  Void records are skipped.  Advances `cursor` past everything
 	/// consumed.
@@ -564,13 +640,13 @@ fn add_bucket(t: &mut ColumnStats, col: usize, s: &BucketSummary, non_empty: &mu
 		t.max[col] = 0;
 		t.addr[col] = ADDR_NONE;
 	}
-	t.n[col] = (t.n[col] as i32 + s.n).min(u16::MAX as i32) as u16;
-	t.lost[col] = (t.lost[col] as i32 + s.lost).min(u16::MAX as i32) as u16;
+	t.n[col] = (t.n[col] as i64 + s.n).min(u32::MAX as i64) as u32;
+	t.lost[col] = (t.lost[col] as i64 + s.lost).min(u32::MAX as i64) as u32;
 	t.flags[col] |= s.flags;
 	if s.n == s.lost {
 		return;
 	}
-	t.sum[col] += s.sum as f32;
+	t.sum[col] += s.sum;
 	t.min[col] = t.min[col].min(s.min);
 	t.max[col] = t.max[col].max(s.max);
 	// Merge the majority candidates as weighted votes.

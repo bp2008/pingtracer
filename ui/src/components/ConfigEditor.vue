@@ -84,12 +84,12 @@
 				</div>
 
 				<div class="form-group">
-					<label>Keep graph data for</label>
+					<label>Keep full-resolution data for</label>
 					<select v-model.number="form.dataRetentionOverrideSeconds" class="form-input retention">
 						<option :value="0">{{ globalRetentionLabel }}</option>
 						<option v-for="o in retentionOptions" :key="o.v" :value="o.v">{{ o.label }}</option>
 					</select>
-					<div class="hint">of monitoring. Time this configuration is not running does not count, so stopping it never loses data; older data is deleted while it runs.</div>
+					<div class="hint">of monitoring. Time this configuration is not running does not count, so stopping it never loses data; older data is deleted while it runs. Summaries for the zoomed-out graphs are kept apart from this: by the minute for 31 days, by the quarter hour for a year, and by the hour for good.</div>
 				</div>
 
 				<h4>Graph Display</h4>

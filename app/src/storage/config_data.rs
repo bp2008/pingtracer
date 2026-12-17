@@ -1,55 +1,44 @@
-//! The graph data of one ping configuration: a session per host, rebuilt from the segment files in the configuration's data
-//! directory (`data/{configuration guid}/`) and kept across runs, so that Stop followed by Start, or closing and reopening
-//! PingTracer, continues the same graphs.
+//! The graph data of one ping configuration: a session per host, kept across runs, so that Stop followed by Start, or
+//! closing and reopening PingTracer, continues the same graphs.  The data is saved in the configuration's data directory
+//! (`data/{configuration guid}/`) by a [`ConfigStore`] (format version 5; see `docs/storage.md`); sessions hold only what
+//! is not saved yet, and read the rest from disk when the graphs ask for it.
 //!
-//! **Retention** is measured in monitoring time, not calendar time: the newest `retention` worth of time during which the
-//! configuration was running is kept, however long ago that was.  Whole segment files are deleted once all of their data is
-//! older than the cutoff, and files are only deleted while the configuration runs (from Start on), never when it is merely
-//! loaded.
+//! **Retention** applies to the full-resolution data and is measured in monitoring time, not calendar time: the newest
+//! `retention` worth of time during which the configuration was running is kept, however long ago that was.  Whole day
+//! files are deleted once all of their data is older than the cutoff, only while the configuration runs (from Start on),
+//! never when it is merely loaded.  Summaries are kept for fixed times (see [`super::store`]).
 
-use super::data_file::{self, FileInfoSummary};
-use super::reader;
+use super::migrate;
+use super::records::RouteEvent;
 use super::session::{MonitoringSession, SessionMode};
-use std::collections::HashMap;
+use super::store::{ConfigStore, Intervals, StoredEvent};
+use super::writer::{LogFn, RunWriter};
+use crate::clock;
 use std::fs::{File, OpenOptions};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Name of the lock file held while a configuration runs.
 pub const LOCK_FILE_NAME: &str = "running.lock";
 /// Breaks between runs shorter than this are not shown as gaps.
 pub const MIN_GAP_MS: i64 = 5000;
 
-/// Information from a segment's header.
-struct Segment {
-	path: PathBuf,
-	size: u64,
-	start_unix_ms: i64,
-	end_unix_ms: i64,
-	host_key: String,
-	mode: SessionMode,
-}
-
 struct Inner {
 	sessions: Vec<Arc<MonitoringSession>>,
-	/// Monitoring periods (Unix ms), merged and ascending, excluding the current run.
-	runs: Vec<(i64, i64)>,
 	current_run_start: Option<i64>,
-	/// Segment files this instance knows about (from loading, or that it wrote), with their sizes.  Keys are lower-cased
-	/// full paths.
-	known_files: HashMap<String, u64>,
-	cutoff_unix_ms: i64,
+	/// Saves the run in progress, while saving is on.
+	writer: Option<Arc<RunWriter>>,
 }
 
 pub struct ConfigDataSet {
 	pub config_guid: String,
 	/// The configuration's data directory.
 	pub directory: PathBuf,
+	config_name: String,
+	/// Opened by loading, or when saving starts.
+	store: OnceLock<Arc<ConfigStore>>,
 	inner: Mutex<Inner>,
-}
-
-fn path_key(p: &Path) -> String {
-	std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().to_lowercase()
 }
 
 /// True if `guid` is safe to use as a directory name.
@@ -57,213 +46,225 @@ pub fn is_valid_guid(guid: &str) -> bool {
 	!guid.trim().is_empty() && !guid.contains("..") && !guid.chars().any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control())
 }
 
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+	m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl ConfigDataSet {
-	pub fn new(data_root: &Path, config_guid: &str) -> Result<ConfigDataSet, String> {
+	/// An empty data set (nothing read from disk).
+	pub fn new(data_root: &Path, config_guid: &str, config_name: &str) -> Result<ConfigDataSet, String> {
 		if !is_valid_guid(config_guid) {
 			return Err("Invalid configuration id.".into());
 		}
 		Ok(ConfigDataSet {
 			config_guid: config_guid.to_string(),
 			directory: data_root.join(config_guid),
-			inner: Mutex::new(Inner { sessions: Vec::new(), runs: Vec::new(), current_run_start: None, known_files: HashMap::new(), cutoff_unix_ms: i64::MIN }),
+			config_name: config_name.to_string(),
+			store: OnceLock::new(),
+			inner: Mutex::new(Inner { sessions: Vec::new(), current_run_start: None, writer: None }),
 		})
 	}
 
+	/// The saved data (opened, and the directory indexed, when first needed).
+	pub fn store(&self) -> Arc<ConfigStore> {
+		Arc::clone(self.store.get_or_init(|| Arc::new(ConfigStore::open(&self.directory, &self.config_guid, &self.config_name))))
+	}
+
 	pub fn sessions(&self) -> Vec<Arc<MonitoringSession>> {
-		self.inner.lock().unwrap().sessions.clone()
+		lock(&self.inner).sessions.clone()
 	}
 
 	pub fn find(&self, host_key: &str, mode: SessionMode) -> Option<Arc<MonitoringSession>> {
-		self.inner.lock().unwrap().sessions.iter().find(|s| s.host_key == host_key && s.mode == mode).cloned()
+		lock(&self.inner).sessions.iter().find(|s| s.host_key == host_key && s.mode == mode).cloned()
 	}
 
 	pub fn add(&self, session: Arc<MonitoringSession>) {
-		let mut inner = self.inner.lock().unwrap();
+		let runs = self.runs(clock::now_unix_ms());
+		let mut inner = lock(&self.inner);
 		inner.sessions.push(Arc::clone(&session));
-		push_history(&inner, &session);
+		push_history(&inner, &runs, &session);
 	}
 
-	/// This configuration's readable segment files, oldest first.
-	fn list_segments(&self) -> Vec<Segment> {
-		let mut list: Vec<Segment> = data_file::data_files_in(&self.directory)
-			.iter()
-			.filter_map(|p| data_file::describe(p, None))
-			.filter(|f: &FileInfoSummary| f.version == data_file::CURRENT_VERSION && f.config_guid.eq_ignore_ascii_case(&self.config_guid))
-			.map(|f| Segment { path: f.full_path, size: f.size_bytes, start_unix_ms: f.start_unix_ms, end_unix_ms: f.end_unix_ms, host_key: f.host_key, mode: f.mode })
-			.collect();
-		list.sort_by_key(|s| s.start_unix_ms);
-		list
-	}
-
-	/// Reads the saved data for the given hosts, or with `all_of_mode`, for every host saved in that mode (a configuration
-	/// that monitors a process finds its hosts as it runs).  Only the newest `retention_ms` of monitoring time is loaded;
-	/// nothing is deleted.  Data saved for hosts that are not loaded still counts toward the monitoring time.
+	/// Opens the saved data for the given hosts, or with `all_of_mode`, for every host saved in that mode whose data is
+	/// within the newest `retention_ms` of monitoring time (a configuration that monitors a process finds its hosts as it
+	/// runs).  Data saved in the old format (version 4) is converted first, unless the configuration is running in another
+	/// PingTracer instance.  Nothing is deleted (but converted files).
 	pub fn load(
 		data_root: &Path,
 		config_guid: &str,
+		config_name: &str,
 		hosts: &[(String, SessionMode)],
 		all_of_mode: Option<SessionMode>,
 		retention_ms: i64,
 		log: &dyn Fn(String),
 	) -> Result<ConfigDataSet, String> {
-		let set = ConfigDataSet::new(data_root, config_guid)?;
-		let segments = set.list_segments();
-		let intervals = merge_intervals(segments.iter().map(|s| (s.start_unix_ms, s.end_unix_ms)).collect(), 0);
-		let cutoff = compute_cutoff(&intervals, retention_ms);
+		let set = ConfigDataSet::new(data_root, config_guid, config_name)?;
+		let now = clock::now_unix_ms();
+		if set.directory.is_dir() && !migrate::v4_segments(&set.directory, config_guid).is_empty() {
+			match try_acquire_run_lock(&set.directory) {
+				Ok(Some(_lock)) => {
+					let started = std::time::Instant::now();
+					let store = set.store();
+					let r = migrate::migrate(&set.directory, config_guid, &store, now, log);
+					if let Err(e) = store.rollup(now) {
+						log(format!("Unable to summarize the converted data: {e}"));
+					}
+					store.close_files(true, now);
+					log(format!(
+						"Converted the saved data of {config_name} to the new format: {} pings of {} days from {} files in {:.1} s.{}",
+						r.pings,
+						r.days,
+						r.files,
+						started.elapsed().as_secs_f64(),
+						if r.failed_days > 0 { format!(" {} days could not be converted; their old files are kept.", r.failed_days) } else { String::new() }
+					));
+				}
+				Ok(None) => log(format!("The saved data of {config_name} is in the old format and is not shown while another PingTracer instance runs it.")),
+				Err(e) => log(format!("Unable to convert the saved data of {config_name}: {e}")),
+			}
+		}
+		if !set.directory.is_dir() {
+			return Ok(set);
+		}
+		let store = set.store();
+		for p in store.take_problems() {
+			log(p);
+		}
+		let runs = store.runs();
+		let cutoff = compute_cutoff(&runs, retention_ms);
+		let catalog = store.catalog();
 		let found: Vec<(String, SessionMode)>;
 		let hosts = match all_of_mode {
 			Some(mode) => {
-				// In the order they were first monitored.
-				let mut keys: Vec<(String, SessionMode)> = Vec::new();
-				for s in segments.iter().filter(|s| s.mode == mode && s.end_unix_ms >= cutoff) {
-					if !keys.iter().any(|(k, _)| *k == s.host_key) {
-						keys.push((s.host_key.clone(), mode));
-					}
-				}
-				found = keys;
+				found = catalog.iter().filter(|c| c.desc.mode == mode && c.last_seen >= cutoff).map(|c| (c.desc.key.clone(), mode)).collect();
 				&found[..]
 			}
 			None => hosts,
 		};
+		let origin = runs.first().map_or(now, |r| r.0);
+		let events = store.events();
 		let mut sessions = Vec::new();
-		let mut seen = Vec::new();
 		for (host_key, mode) in hosts {
-			if seen.contains(&(host_key, mode)) {
+			if sessions.iter().any(|s: &Arc<MonitoringSession>| &s.host_key == host_key && s.mode == *mode) {
 				continue;
 			}
-			seen.push((host_key, mode));
-			let mine: Vec<&Segment> = segments.iter().filter(|s| &s.host_key == host_key && s.mode == *mode && s.end_unix_ms >= cutoff).collect();
-			let Some(last) = mine.last() else { continue };
-			let newest = match data_file::read_header_of(&last.path) {
-				Ok(h) => h,
-				Err(e) => {
-					log(format!("Unable to read {}: {e}", file_name(&last.path)));
-					continue;
-				}
-			};
-			let origin = mine.iter().map(|s| s.start_unix_ms).min().unwrap();
-			let target = newest.target.unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-			let session = MonitoringSession::new(target, &newest.display_name, *mode, newest.interval_ms, newest.timeout_ms, origin, false, Some(host_key));
-			for seg in &mine {
-				match reader::load_into(&session, &seg.path) {
-					Ok(r) if r.truncated => log(format!(
-						"Saved data file {} ends with an incomplete block (PingTracer may have been closed unexpectedly). Everything before it was loaded.",
-						file_name(&seg.path)
-					)),
-					Ok(_) => {}
-					Err(e) => log(format!("Unable to read saved data file {}: {e}", file_name(&seg.path))),
-				}
+			let Some(c) = catalog.iter().find(|c| &c.desc.key == host_key && c.desc.mode == *mode) else { continue };
+			let target = c.desc.targets.last().copied().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+			let session = MonitoringSession::new(target, &c.desc.display_name, *mode, c.desc.interval_ms, c.desc.timeout_ms, origin, false, Some(host_key));
+			session.attach_disk(&store);
+			session.load_descriptor(&c.desc, c.last_seen);
+			for e in events.iter().filter(|e| &e.key == host_key && e.mode == *mode) {
+				load_event(&session, e);
 			}
-			session.prune_before_unix(cutoff);
+			session.set_disk_floor(i64::MAX);
 			sessions.push(session);
 		}
 		{
-			let mut inner = set.inner.lock().unwrap();
-			for s in &segments {
-				inner.known_files.insert(path_key(&s.path), s.size);
-			}
-			inner.cutoff_unix_ms = cutoff;
-			inner.runs = clip_intervals(&intervals, cutoff);
+			let mut inner = lock(&set.inner);
 			inner.sessions = sessions;
 			for s in &inner.sessions {
-				push_history(&inner, s);
+				push_history(&inner, &runs, s);
 			}
 		}
 		Ok(set)
 	}
 
-	/// True if the directory holds segments this instance has not loaded or written, or that changed size: another
-	/// PingTracer instance ran the configuration since it was loaded.
+	/// True if another PingTracer instance ran the configuration since it was loaded.
 	pub fn is_stale(&self) -> bool {
-		if !self.directory.is_dir() {
-			return false;
+		self.store.get().is_some_and(|s| s.is_stale())
+	}
+
+	/// When the configuration was monitoring (merged, Unix ms), including the run in progress.
+	fn runs(&self, now: i64) -> Intervals {
+		let mut all = self.store.get().map(|s| s.runs()).unwrap_or_default();
+		if let Some(start) = lock(&self.inner).current_run_start {
+			all.push((start, start.max(now)));
 		}
-		let inner = self.inner.lock().unwrap();
-		for path in data_file::data_files_in(&self.directory) {
-			match inner.known_files.get(&path_key(&path)) {
-				None => {
-					// Ignore files that are not this configuration's segments.
-					if let Some(f) = data_file::describe(&path, None) {
-						if f.version == data_file::CURRENT_VERSION && f.config_guid.eq_ignore_ascii_case(&self.config_guid) {
-							return true;
-						}
-					}
-				}
-				Some(&size) => {
-					if std::fs::metadata(&path).map(|m| m.len() != size).unwrap_or(false) {
-						return true;
-					}
-				}
-			}
-		}
-		false
+		merge_intervals(all, 0)
 	}
 
 	/// Records that a run is starting.
 	pub fn begin_run(&self, now_unix_ms: i64) {
-		self.inner.lock().unwrap().current_run_start = Some(now_unix_ms);
+		lock(&self.inner).current_run_start = Some(now_unix_ms);
 	}
 
-	/// Records that the run ended (at the latest data time, or now).
-	pub fn end_run(&self, end_unix_ms: i64) {
-		let mut inner = self.inner.lock().unwrap();
-		let Some(start) = inner.current_run_start else { return };
-		let mut all = inner.runs.clone();
-		all.push((start, start.max(end_unix_ms)));
-		inner.runs = clip_intervals(&merge_intervals(all, 0), inner.cutoff_unix_ms);
+	/// Records that the run ended.
+	pub fn end_run(&self, _end_unix_ms: i64) {
+		let now = clock::now_unix_ms();
+		let runs = self.runs(now);
+		let mut inner = lock(&self.inner);
 		inner.current_run_start = None;
 		for s in &inner.sessions {
-			push_history(&inner, s);
+			push_history(&inner, &runs, s);
 		}
 	}
 
 	/// Forgets a run that failed to start.
 	pub fn cancel_run(&self) {
-		self.inner.lock().unwrap().current_run_start = None;
+		lock(&self.inner).current_run_start = None;
 	}
 
-	/// Records the final size of a segment this instance wrote, so it is not mistaken for another instance's work.
-	pub fn note_segment_closed(&self, path: Option<&Path>) {
-		let Some(path) = path else { return };
-		if let Ok(m) = std::fs::metadata(path) {
-			self.inner.lock().unwrap().known_files.insert(path_key(path), m.len());
+	// ----- Saving -----
+
+	/// The writer saving the run, made if needed (with the run lock held).
+	pub fn writer(&self, flush_interval_seconds: i32, log: LogFn) -> Arc<RunWriter> {
+		let mut inner = lock(&self.inner);
+		if let Some(w) = &inner.writer {
+			return Arc::clone(w);
+		}
+		let store = self.store();
+		// After a crash, the full-resolution data written after the last summaries.
+		match store.recover_summaries(clock::now_unix_ms() - super::store::KEEP_1M_MS) {
+			Ok(0) => {}
+			Ok(n) => log(format!("Made {n} missing summaries from the saved data.")),
+			Err(e) => log(format!("Unable to make missing summaries: {e}")),
+		}
+		for p in store.take_problems() {
+			log(p);
+		}
+		let w = RunWriter::new(store, flush_interval_seconds, log);
+		inner.writer = Some(Arc::clone(&w));
+		w
+	}
+
+	pub fn current_writer(&self) -> Option<Arc<RunWriter>> {
+		lock(&self.inner).writer.clone()
+	}
+
+	/// Stops the writer, if any.  `final_flush`: the monitors have stopped (see [`RunWriter::close`]).  Blocks.
+	pub fn close_writer(&self, final_flush: bool) {
+		let w = lock(&self.inner).writer.take();
+		if let Some(w) = w {
+			w.close(final_flush);
 		}
 	}
 
-	/// Discards data beyond the newest `retention_ms` of monitoring time from memory and, if `delete_files`, deletes segment
-	/// files whose data is all older than that.  Returns the number of files deleted.
+	/// Applies the retention: while saving, rolls up summaries and deletes files past their keeping time (if
+	/// `delete_files`); otherwise discards data older than the retention from memory.  Returns the number of files deleted.
 	pub fn apply_retention(&self, retention_ms: i64, now_unix_ms: i64, delete_files: bool, log: &dyn Fn(String)) -> usize {
-		let segments = if delete_files { self.list_segments() } else { Vec::new() };
-		let (cutoff, list) = {
-			let mut inner = self.inner.lock().unwrap();
-			let mut all = inner.runs.clone();
-			all.extend(segments.iter().map(|s| (s.start_unix_ms, s.end_unix_ms)));
-			if let Some(start) = inner.current_run_start {
-				all.push((start, start.max(now_unix_ms)));
+		let runs = self.runs(now_unix_ms);
+		// Recomputed every time (not only advanced), so that raising the retention while running stops deleting files.
+		let cutoff = compute_cutoff(&runs, retention_ms);
+		let mut deleted = 0;
+		if delete_files {
+			let store = self.store();
+			if let Err(e) = store.rollup(now_unix_ms) {
+				log(format!("Unable to summarize saved data: {e}"));
 			}
-			let merged = merge_intervals(all, 0);
-			// Recomputed every time (not only advanced), so that raising the retention while running stops deleting files.
-			let cutoff = compute_cutoff(&merged, retention_ms);
-			inner.cutoff_unix_ms = cutoff;
-			inner.runs = clip_intervals(&merge_intervals(inner.runs.clone(), 0), cutoff);
-			(cutoff, inner.sessions.clone())
-		};
+			let (files, problems) = store.delete_old(cutoff, now_unix_ms);
+			deleted = files.len();
+			for p in problems.into_iter().chain(store.take_problems()) {
+				log(p);
+			}
+		}
+		let list = self.sessions();
 		for s in &list {
 			s.prune_before_unix(cutoff);
 		}
-		let mut deleted = 0;
-		for seg in segments.iter().filter(|s| s.end_unix_ms < cutoff) {
-			match std::fs::remove_file(&seg.path) {
-				Ok(()) => {
-					deleted += 1;
-					self.inner.lock().unwrap().known_files.remove(&path_key(&seg.path));
-				}
-				Err(e) => log(format!("Unable to delete old data file {}: {e}", file_name(&seg.path))),
-			}
-		}
-		let inner = self.inner.lock().unwrap();
+		let runs = self.runs(now_unix_ms);
+		let inner = lock(&self.inner);
 		for s in &list {
-			push_history(&inner, s);
+			push_history(&inner, &runs, s);
 		}
 		deleted
 	}
@@ -274,33 +275,33 @@ impl ConfigDataSet {
 	}
 }
 
+/// Gives a loaded session a route event read from disk.
+fn load_event(s: &MonitoringSession, e: &StoredEvent) {
+	let value = match e.ip {
+		Some(ip) => {
+			let id = s.load_address(ip);
+			if !e.host_name.is_empty() {
+				s.load_hostname(id, &e.host_name);
+			}
+			id
+		}
+		None => e.previous_ttl as u16,
+	};
+	s.load_route_event(RouteEvent { time_ms: e.time - s.start_unix_ms, kind: e.kind, ttl: e.ttl, value, initial: e.initial });
+}
+
 /// Gives a session its data start and the gaps between runs.
-fn push_history(inner: &Inner, s: &MonitoringSession) {
+fn push_history(inner: &Inner, runs: &[(i64, i64)], s: &MonitoringSession) {
 	let interval = s.lock().interval_ms as i64;
 	let tolerance = MIN_GAP_MS.max(2 * interval);
-	let merged = merge_intervals(inner.runs.clone(), tolerance);
-	let mut gaps = Vec::new();
-	for w in merged.windows(2) {
-		gaps.push((w[0].1, w[1].0));
-	}
-	if let (Some(start), Some(last)) = (inner.current_run_start, merged.last()) {
-		if start - last.1 > tolerance {
-			gaps.push((last.1, start));
-		}
-	}
-	let mut data_start = match (merged.first(), inner.current_run_start) {
+	let merged = merge_intervals(runs.to_vec(), tolerance);
+	let gaps: Vec<(i64, i64)> = merged.windows(2).map(|w| (w[0].1, w[1].0)).collect();
+	let data_start = match (merged.first(), inner.current_run_start) {
 		(Some(f), _) => f.0,
 		(None, Some(start)) => start,
 		(None, None) => s.start_unix_ms,
 	};
-	if inner.cutoff_unix_ms > data_start {
-		data_start = inner.cutoff_unix_ms;
-	}
 	s.set_history(data_start.max(s.start_unix_ms), gaps);
-}
-
-fn file_name(p: &Path) -> String {
-	p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// Sorts intervals and merges those that overlap or are separated by at most `tolerance`.
@@ -334,10 +335,6 @@ pub fn compute_cutoff(merged: &[(i64, i64)], retention_ms: i64) -> i64 {
 		remaining -= len;
 	}
 	i64::MIN
-}
-
-fn clip_intervals(merged: &[(i64, i64)], cutoff: i64) -> Vec<(i64, i64)> {
-	merged.iter().filter(|i| i.1 >= cutoff).map(|&(s, e)| (s.max(cutoff), e)).collect()
 }
 
 /// Exclusive ownership of a configuration's data while it runs, held as a lock file that no other process can open (on
@@ -399,8 +396,11 @@ pub fn delete_data(data_root: &Path, config_guid: &str) -> std::io::Result<bool>
 	}
 	{
 		let Some(_lock) = try_acquire_run_lock(&dir)? else { return Ok(false) };
-		for f in data_file::data_files_in(&dir) {
-			std::fs::remove_file(f)?;
+		for e in std::fs::read_dir(&dir)?.flatten() {
+			let p = e.path();
+			if p.is_file() && !p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(LOCK_FILE_NAME)) {
+				std::fs::remove_file(p)?;
+			}
 		}
 	}
 	let _ = std::fs::remove_dir_all(&dir);

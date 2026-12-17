@@ -28,12 +28,12 @@
 						{{ settings.dataDirectory }}</div>
 				</div>
 				<div class="field">
-					<label>Keep graph data for</label>
+					<label>Keep full-resolution data for</label>
 					<select v-model.number="form.dataRetentionSeconds">
 						<option v-for="o in retentionOptions" :key="o.v" :value="o.v">{{ o.label }}</option>
 					</select>
 					<div class="help">of monitoring, for every configuration that does not set its own. Time a configuration is not
-						running does not count, so stopping it never loses data; older data is deleted while it runs.</div>
+						running does not count, so stopping it never loses data; older data is deleted while it runs. Summaries for the zoomed-out graphs are kept apart from this: by the minute for 31 days, by the quarter hour for a year, and by the hour for good.</div>
 				</div>
 				<div class="field">
 					<label>Log size limit</label>

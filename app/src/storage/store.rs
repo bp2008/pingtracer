@@ -1,0 +1,1292 @@
+//! A configuration's saved data on disk, format version 5 (see `docs/storage.md`): full-resolution day files and
+//! summary files of three resolutions, in the configuration's data directory.
+//!
+//! Nothing of the history is held in memory but an index of the files' frames (their time ranges and places), the hosts'
+//! descriptions, recent route events and a cache of decoded frames (shared by all stores, of bounded size).  Graph
+//! queries read what they need.
+//!
+//! **Coverage.**  Every data frame covers a time range `[from, to)`: it holds everything the configuration recorded in that
+//! range (for the hosts it lists).  The coverage of a tier is the union of its frames' ranges, and also tells when the
+//! configuration was monitoring.  Frames of one tier never overlap; should they (a write retried after an error that left
+//! the first attempt behind, or a clock set back), a frame that contains others replaces them and any other overlapping
+//! frame is ignored, so nothing is counted twice.
+
+use super::codec::*;
+use super::frame::{self, AppendFile, FileKind, FrameInfo};
+use super::records::RouteEventKind;
+use super::session::SessionMode;
+use super::stats::{NO_ADDR, Stats};
+use crate::clock::local;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+pub const DAY_MS: i64 = 86_400_000;
+pub const RAW_EXTENSION: &str = "ptrc";
+pub const SUMMARY_EXTENSION: &str = "pts";
+/// How long 1-minute and 15-minute summaries are kept (at least; whole files are deleted).
+pub const KEEP_1M_MS: i64 = 31 * DAY_MS;
+pub const KEEP_15M_MS: i64 = 366 * DAY_MS;
+/// A UTC day is rolled up into the coarser summaries once it has been over for this long.
+pub const ROLLUP_DELAY_MS: i64 = 3_600_000;
+/// 1-minute summary frames cover this much time each.
+pub const M1_FRAME_MS: i64 = 15 * 60_000;
+/// Decoded frames kept for reuse, in (estimated) bytes.
+const CACHE_BUDGET: usize = 24 << 20;
+/// Brotli qualities: full-resolution frames are written every minute; summary frames are small and written rarely.
+pub const RAW_QUALITY: u32 = 5;
+pub const SUMMARY_QUALITY: u32 = 9;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+	m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ----- Tiers -----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Tier {
+	Raw = 0,
+	M1 = 1,
+	M15 = 2,
+	H1 = 3,
+}
+
+pub const TIERS: [Tier; 4] = [Tier::Raw, Tier::M1, Tier::M15, Tier::H1];
+
+impl Tier {
+	pub fn bucket_ms(self) -> i64 {
+		match self {
+			Tier::Raw => 0,
+			Tier::M1 => 60_000,
+			Tier::M15 => 900_000,
+			Tier::H1 => 3_600_000,
+		}
+	}
+
+	fn prefix(self) -> &'static str {
+		match self {
+			Tier::Raw => "raw",
+			Tier::M1 => "1m",
+			Tier::M15 => "15m",
+			Tier::H1 => "1h",
+		}
+	}
+
+	fn kind(self) -> FileKind {
+		if self == Tier::Raw { FileKind::Raw } else { FileKind::Summary }
+	}
+
+	/// The period of the file that holds data at `t`: a local day (full resolution), a UTC month (1 minute) or a UTC year.
+	pub fn period(self, t: i64) -> (i64, i64) {
+		match self {
+			Tier::Raw => (local::day_start_unix_ms(t), local::next_midnight_unix_ms(t)),
+			Tier::M1 => {
+				let (y, m, _) = utc_ymd(t);
+				let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+				(utc_ms(y, m, 1), utc_ms(ny, nm, 1))
+			}
+			Tier::M15 | Tier::H1 => {
+				let (y, _, _) = utc_ymd(t);
+				(utc_ms(y, 1, 1), utc_ms(y + 1, 1, 1))
+			}
+		}
+	}
+
+	pub fn file_name(self, t: i64) -> String {
+		match self {
+			Tier::Raw => {
+				let l = local::from_unix_ms(t);
+				format!("raw-{:04}-{:02}-{:02}.{RAW_EXTENSION}", l.year, l.month, l.day)
+			}
+			Tier::M1 => {
+				let (y, m, _) = utc_ymd(t);
+				format!("1m-{y:04}-{m:02}.{SUMMARY_EXTENSION}")
+			}
+			Tier::M15 | Tier::H1 => format!("{}-{:04}.{SUMMARY_EXTENSION}", self.prefix(), utc_ymd(t).0),
+		}
+	}
+
+	/// The tier and the period start of a file name this store writes.
+	fn parse_file_name(name: &str) -> Option<(Tier, i64)> {
+		let lower = name.to_ascii_lowercase();
+		let (stem, ext) = lower.rsplit_once('.')?;
+		let num = |s: &str| -> Option<u32> { (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten() };
+		let parts: Vec<&str> = stem.split('-').collect();
+		match (ext, parts.as_slice()) {
+			("ptrc", ["raw", y, m, d]) if y.len() == 4 && m.len() == 2 && d.len() == 2 => {
+				let (y, m, d) = (num(y)? as i32, num(m)?, num(d)?);
+				((1..=12).contains(&m) && (1..=31).contains(&d)).then(|| (Tier::Raw, local_noon(y, m, d)))
+			}
+			("pts", ["1m", y, m]) if y.len() == 4 && m.len() == 2 => {
+				let (y, m) = (num(y)? as i32, num(m)?);
+				(1..=12).contains(&m).then(|| (Tier::M1, utc_ms(y, m, 1)))
+			}
+			("pts", [t, y]) if y.len() == 4 => {
+				let tier = match *t {
+					"15m" => Tier::M15,
+					"1h" => Tier::H1,
+					_ => return None,
+				};
+				Some((tier, utc_ms(num(y)? as i32, 1, 1)))
+			}
+			_ => None,
+		}
+	}
+}
+
+/// Which tiers answer a query with columns of `ms`, best first.  Full resolution is read from disk only for columns
+/// narrower than a minute, where the summaries are too coarse; otherwise the finest summary that is no finer than the
+/// columns comes first, then the others in order of how well they fit.
+pub fn tier_preference(ms: i64) -> &'static [Tier] {
+	if ms < 60_000 {
+		&[Tier::Raw, Tier::M1, Tier::M15, Tier::H1]
+	} else if ms < 900_000 {
+		&[Tier::M1, Tier::M15, Tier::H1]
+	} else if ms < 3_600_000 {
+		&[Tier::M15, Tier::M1, Tier::H1]
+	} else {
+		&[Tier::H1, Tier::M15, Tier::M1]
+	}
+}
+
+// ----- UTC calendar -----
+
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+	let y = if m <= 2 { y as i64 - 1 } else { y as i64 };
+	let era = y.div_euclid(400);
+	let yoe = y - era * 400;
+	let m = m as i64;
+	let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d as i64 - 1;
+	let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+	era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+	let z = z + 719_468;
+	let era = z.div_euclid(146_097);
+	let doe = z - era * 146_097;
+	let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+	let y = yoe + era * 400;
+	let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+	let mp = (5 * doy + 2) / 153;
+	let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+	let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+	((if m <= 2 { y + 1 } else { y }) as i32, m, d)
+}
+
+pub fn utc_ymd(t: i64) -> (i32, u32, u32) {
+	civil_from_days(t.div_euclid(DAY_MS))
+}
+
+pub fn utc_ms(y: i32, m: u32, d: u32) -> i64 {
+	days_from_civil(y, m, d) * DAY_MS
+}
+
+/// A time on the given local date (its noon, which every time zone's day contains).
+fn local_noon(y: i32, m: u32, d: u32) -> i64 {
+	let guess = utc_ms(y, m, d) + DAY_MS / 2;
+	let offset = local::utc_offset_minutes(guess) as i64 * 60_000;
+	guess - offset
+}
+
+pub fn utc_day(t: i64) -> (i64, i64) {
+	let s = t.div_euclid(DAY_MS) * DAY_MS;
+	(s, s + DAY_MS)
+}
+
+// ----- Interval sets (sorted, disjoint, half-open) -----
+
+pub type Intervals = Vec<(i64, i64)>;
+
+pub fn merge(mut v: Intervals) -> Intervals {
+	v.retain(|i| i.1 > i.0);
+	v.sort();
+	let mut out: Intervals = Vec::with_capacity(v.len());
+	for (s, e) in v {
+		match out.last_mut() {
+			Some(last) if s <= last.1 => last.1 = last.1.max(e),
+			_ => out.push((s, e)),
+		}
+	}
+	out
+}
+
+pub fn intersect(a: &[(i64, i64)], b: &[(i64, i64)]) -> Intervals {
+	let (mut i, mut j, mut out) = (0, 0, Vec::new());
+	while i < a.len() && j < b.len() {
+		let s = a[i].0.max(b[j].0);
+		let e = a[i].1.min(b[j].1);
+		if s < e {
+			out.push((s, e));
+		}
+		if a[i].1 < b[j].1 { i += 1 } else { j += 1 }
+	}
+	out
+}
+
+pub fn subtract(a: &[(i64, i64)], b: &[(i64, i64)]) -> Intervals {
+	let mut out = Vec::new();
+	let mut j = 0;
+	for &(s0, e) in a {
+		let mut s = s0;
+		while j < b.len() && b[j].1 <= s {
+			j += 1;
+		}
+		let mut k = j;
+		while k < b.len() && b[k].0 < e {
+			if b[k].0 > s {
+				out.push((s, b[k].0));
+			}
+			s = s.max(b[k].1);
+			k += 1;
+		}
+		if s < e {
+			out.push((s, e));
+		}
+	}
+	out
+}
+
+/// True if [s, e) lies within one interval of the set (for a point, s == e: within means s is inside).
+pub fn contains(set: &[(i64, i64)], s: i64, e: i64) -> bool {
+	let i = set.partition_point(|iv| iv.1 <= s);
+	i < set.len() && set[i].0 <= s && (e <= set[i].1) && (s < set[i].1)
+}
+
+// ----- The index -----
+
+struct FileEntry {
+	path: PathBuf,
+	tier: Tier,
+	/// Some period time (a time inside the file's period), from the name.
+	period_t: i64,
+	/// Data frames, once the file has been scanned (full-resolution files are scanned when first needed).
+	frames: Option<Vec<FrameInfo>>,
+	/// The size it had when indexed or last appended to (to notice another PingTracer instance writing to it).
+	size: u64,
+}
+
+impl FileEntry {
+	fn period(&self) -> (i64, i64) {
+		self.tier.period(self.period_t)
+	}
+}
+
+/// A route event read from a summary file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredEvent {
+	pub key: String,
+	pub mode: SessionMode,
+	pub time: i64,
+	pub kind: RouteEventKind,
+	pub ttl: u8,
+	/// The address (HopAddress and Target events).
+	pub ip: Option<IpAddr>,
+	pub host_name: String,
+	/// The previous destination hop (DestinationTtl events).
+	pub previous_ttl: u8,
+	pub initial: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CatalogEntry {
+	pub desc: HostDesc,
+	/// When the host last had data (Unix ms; i64::MIN if unknown).
+	pub last_seen: i64,
+	/// When this entry was written, to tell which entry is newest.
+	written: i64,
+}
+
+#[derive(Clone)]
+pub enum Decoded {
+	Raw(Arc<RawBatch>),
+	Summary(Arc<SummaryBatch>),
+}
+
+impl Decoded {
+	fn size(&self) -> usize {
+		match self {
+			Decoded::Raw(b) => 256 + b.series.iter().map(|s| 64 + s.pings.len() * 16).sum::<usize>() + b.addrs.len() * 64,
+			Decoded::Summary(b) => 256 + b.series.iter().map(|s| 64 + s.buckets.len() * 48).sum::<usize>() + b.addrs.len() * 64,
+		}
+	}
+}
+
+/// A frame: its file, place and header (so that a frame written where a damaged one was cut off is not mistaken for it).
+type CacheKey = (PathBuf, u64, i64, i64, u32);
+
+fn cache_key(path: &Path, info: &FrameInfo) -> CacheKey {
+	(path.to_path_buf(), info.offset, info.header.from, info.header.to, info.header.len)
+}
+
+static CACHE: std::sync::LazyLock<Mutex<Cache>> = std::sync::LazyLock::new(|| Mutex::new(Cache::default()));
+
+#[derive(Default)]
+struct Cache {
+	map: HashMap<CacheKey, (Decoded, u64)>,
+	bytes: usize,
+	tick: u64,
+}
+
+impl Cache {
+	fn get(&mut self, key: &CacheKey) -> Option<Decoded> {
+		self.tick += 1;
+		let t = self.tick;
+		self.map.get_mut(key).map(|e| {
+			e.1 = t;
+			e.0.clone()
+		})
+	}
+
+	fn put(&mut self, key: CacheKey, d: Decoded) {
+		let size = d.size();
+		if size > CACHE_BUDGET / 4 {
+			return;
+		}
+		self.tick += 1;
+		if let Some(old) = self.map.insert(key, (d, self.tick)) {
+			self.bytes -= old.0.size();
+		}
+		self.bytes += size;
+		while self.bytes > CACHE_BUDGET {
+			let Some(oldest) = self.map.iter().min_by_key(|e| e.1.1).map(|e| e.0.clone()) else { break };
+			if let Some(e) = self.map.remove(&oldest) {
+				self.bytes -= e.0.size();
+			}
+		}
+	}
+
+	/// Forgets the frames of a file, or of every file in a directory.
+	fn forget(&mut self, path: &Path) {
+		let keys: Vec<_> = self.map.keys().filter(|k| k.0.starts_with(path)).cloned().collect();
+		for k in keys {
+			if let Some(e) = self.map.remove(&k) {
+				self.bytes -= e.0.size();
+			}
+		}
+	}
+}
+
+#[derive(Default)]
+struct Inner {
+	files: Vec<FileEntry>,
+	/// By (key, mode); in the order hosts were first seen.
+	catalog: Vec<CatalogEntry>,
+	events: Vec<StoredEvent>,
+	/// Resolved frames per tier, ordered by start (see "Coverage" above): (file index, frame).
+	resolved: [Option<Arc<Vec<(usize, FrameInfo)>>>; 4],
+	coverage: [Option<Arc<Intervals>>; 4],
+	/// Files open for appending.
+	appenders: HashMap<PathBuf, AppendFile>,
+	/// Problems found (damage, unreadable files), already logged.
+	problems: Vec<String>,
+}
+
+/// Where a host's records are in a decoded frame.
+fn host_index(hosts: &[HostDesc], key: &str, mode: SessionMode) -> Option<usize> {
+	hosts.iter().position(|h| h.key == key && h.mode == mode)
+}
+
+pub struct ConfigStore {
+	pub directory: PathBuf,
+	pub config_guid: String,
+	config_name: Mutex<String>,
+	inner: Mutex<Inner>,
+	/// Tests: how many of the next appends fail (as a full disk would make them).
+	#[cfg(test)]
+	pub fail_appends: std::sync::atomic::AtomicU32,
+	/// Tests: appends fail once this many more have succeeded (-1: never).
+	#[cfg(test)]
+	pub fail_after: std::sync::atomic::AtomicI64,
+}
+
+/// Columns of statistics read from disk for one host.  Addresses are indexes into `addrs`.
+#[derive(Default, Debug)]
+pub struct DiskColumns {
+	pub addrs: Vec<AddrEntry>,
+	pub hops: BTreeMap<u8, Vec<Stats>>,
+}
+
+impl ConfigStore {
+	/// Opens a configuration's directory (which need not exist) and indexes its summary files.  Reads only frame headers,
+	/// the catalogs and the route events.
+	pub fn open(directory: &Path, config_guid: &str, config_name: &str) -> ConfigStore {
+		let store = ConfigStore {
+			directory: directory.to_path_buf(),
+			config_guid: config_guid.to_string(),
+			config_name: Mutex::new(config_name.to_string()),
+			inner: Mutex::new(Inner::default()),
+			#[cfg(test)]
+			fail_appends: std::sync::atomic::AtomicU32::new(0),
+			#[cfg(test)]
+			fail_after: std::sync::atomic::AtomicI64::new(-1),
+		};
+		store.refresh();
+		store
+	}
+
+	pub fn set_config_name(&self, name: &str) {
+		*lock(&self.config_name) = name.to_string();
+	}
+
+	/// Indexes the directory again (after another PingTracer instance wrote to it).  Files this store has open for
+	/// appending are kept.
+	pub fn refresh(&self) {
+		let mut entries: Vec<FileEntry> = Vec::new();
+		if let Ok(rd) = std::fs::read_dir(&self.directory) {
+			for e in rd.flatten() {
+				let name = e.file_name().to_string_lossy().into_owned();
+				if let Some((tier, t)) = Tier::parse_file_name(&name) {
+					if let Some(m) = e.metadata().ok().filter(|m| m.is_file()) {
+						entries.push(FileEntry { path: e.path(), tier, period_t: t, frames: None, size: m.len() });
+					}
+				}
+			}
+		}
+		entries.sort_by_key(|f| (f.tier, f.period_t));
+		let mut catalog: Vec<CatalogEntry> = Vec::new();
+		let mut events = Vec::new();
+		let mut problems = Vec::new();
+		for f in entries.iter_mut().filter(|f| f.tier != Tier::Raw) {
+			match index_file(&f.path, f.tier) {
+				Ok((frames, extra, damage)) => {
+					if damage {
+						problems.push(format!("{} is damaged in places; the damaged parts are skipped.", file_name(&f.path)));
+					}
+					f.frames = Some(frames);
+					let file = File::open(&f.path).ok();
+					for fi in extra {
+						let Some(file) = &file else { break };
+						let Ok(payload) = frame::read_frame(file, &fi) else { continue };
+						match fi.header.kind {
+							FRAME_CATALOG => {
+								if let Ok(c) = Catalog::decode(&payload) {
+									for (d, seen) in c.hosts {
+										merge_catalog(&mut catalog, d, seen, fi.header.from);
+									}
+								}
+							}
+							FRAME_EVENTS => {
+								if let Ok(b) = EventBatch::decode(&payload, fi.header.from) {
+									events.extend(stored_events(&b));
+								}
+							}
+							_ => {}
+						}
+					}
+				}
+				Err(e) => problems.push(format!("Unable to read {}: {e}", file_name(&f.path))),
+			}
+		}
+		events.sort_by_key(|e: &StoredEvent| e.time);
+		events.dedup();
+		let mut inner = lock(&self.inner);
+		inner.files = entries;
+		inner.catalog = catalog;
+		inner.events = events;
+		inner.resolved = Default::default();
+		inner.coverage = Default::default();
+		inner.problems = problems;
+		lock(&CACHE).forget(&self.directory);
+	}
+
+	/// Problems found while indexing (each reported once).
+	pub fn take_problems(&self) -> Vec<String> {
+		std::mem::take(&mut lock(&self.inner).problems)
+	}
+
+	pub fn catalog(&self) -> Vec<CatalogEntry> {
+		lock(&self.inner).catalog.clone()
+	}
+
+	pub fn events(&self) -> Vec<StoredEvent> {
+		lock(&self.inner).events.clone()
+	}
+
+	/// When the configuration was monitoring, as far as the summaries tell (merged; Unix ms).
+	pub fn runs(&self) -> Intervals {
+		let mut inner = lock(&self.inner);
+		let mut all = Vec::new();
+		for t in [Tier::M1, Tier::M15, Tier::H1] {
+			all.extend(self.coverage_locked(&mut inner, t).iter().copied());
+		}
+		merge(all)
+	}
+
+	/// What a tier's frames cover (merged).  For full resolution, this reads the frame headers of every day file.
+	pub fn coverage(&self, tier: Tier) -> Arc<Intervals> {
+		let mut inner = lock(&self.inner);
+		if tier == Tier::Raw {
+			self.ensure_raw(&mut inner, i64::MIN, i64::MAX);
+		}
+		self.coverage_locked(&mut inner, tier)
+	}
+
+	fn coverage_locked(&self, inner: &mut Inner, tier: Tier) -> Arc<Intervals> {
+		if let Some(c) = &inner.coverage[tier as usize] {
+			return Arc::clone(c);
+		}
+		let frames = resolved(inner, tier);
+		let c = Arc::new(merge(frames.iter().map(|(_, f)| (f.header.from, f.header.to)).collect()));
+		inner.coverage[tier as usize] = Some(Arc::clone(&c));
+		c
+	}
+
+	/// The latest time any tier covers (i64::MIN if none).
+	pub fn coverage_end(&self) -> i64 {
+		let mut inner = lock(&self.inner);
+		let mut end = i64::MIN;
+		for t in TIERS {
+			if t == Tier::Raw {
+				// The newest day file decides.
+				let newest = inner.files.iter().enumerate().filter(|(_, f)| f.tier == Tier::Raw).max_by_key(|(_, f)| f.period_t).map(|(i, _)| i);
+				if let Some(i) = newest {
+					ensure_scanned(&mut inner, i);
+				}
+			}
+			if let Some(l) = self.coverage_locked(&mut inner, t).last() {
+				end = end.max(l.1);
+			}
+		}
+		end
+	}
+
+	/// Scans the full-resolution files whose day overlaps [t0, t1).
+	fn ensure_raw(&self, inner: &mut Inner, t0: i64, t1: i64) {
+		let wanted: Vec<usize> = inner
+			.files
+			.iter()
+			.enumerate()
+			.filter(|(_, f)| f.tier == Tier::Raw && f.frames.is_none() && {
+				let (s, e) = f.period();
+				s < t1 && e > t0
+			})
+			.map(|(i, _)| i)
+			.collect();
+		for i in wanted {
+			ensure_scanned(inner, i);
+		}
+	}
+
+	fn decode(&self, path: &Path, file: &File, info: &FrameInfo) -> Option<Decoded> {
+		let key = cache_key(path, info);
+		if let Some(d) = lock(&CACHE).get(&key) {
+			return Some(d);
+		}
+		let payload = frame::read_frame(file, info).ok()?;
+		let d = match info.header.kind {
+			FRAME_RAW => Decoded::Raw(Arc::new(RawBatch::decode(&payload, info.header.from).ok()?)),
+			FRAME_SUMMARY => Decoded::Summary(Arc::new(SummaryBatch::decode(&payload, info.header.from).ok()?)),
+			_ => return None,
+		};
+		lock(&CACHE).put(key, d.clone());
+		Some(d)
+	}
+
+	/// Frames of a tier that overlap a set of intervals, grouped by file: (path, frames).
+	fn frames_in(&self, tier: Tier, set: &[(i64, i64)]) -> Vec<(PathBuf, Vec<FrameInfo>)> {
+		let mut inner = lock(&self.inner);
+		if tier == Tier::Raw {
+			if let (Some(a), Some(b)) = (set.first(), set.last()) {
+				self.ensure_raw(&mut inner, a.0, b.1);
+			}
+		}
+		let frames = resolved(&mut inner, tier);
+		let mut by_file: BTreeMap<usize, Vec<FrameInfo>> = BTreeMap::new();
+		for (fi, f) in frames.iter() {
+			let (s, e) = (f.header.from, f.header.to);
+			if !intersect(&[(s, e)], set).is_empty() {
+				by_file.entry(*fi).or_default().push(*f);
+			}
+		}
+		by_file.into_iter().map(|(i, v)| (inner.files[i].path.clone(), v)).collect()
+	}
+
+	/// Reads one host's statistics for columns of `ms` starting at column `start_col`, from the data before `before`
+	/// (the part the session holds in memory is not read).
+	///
+	/// The tiers are tried in the order of [`tier_preference`]; each answers for the time its frames cover that no tier
+	/// before it answered for.  A ping, or a summary bucket no wider than a column, goes into the column holding it (its
+	/// middle); a bucket wider than the columns goes into each column whose middle it holds.  Either only where that time
+	/// is still unanswered.  A frame that cannot be read answers for nothing, so the next tier answers for its time.
+	pub fn query(&self, key: &str, mode: SessionMode, start_col: i64, ms: i64, cols: usize, before: i64) -> DiskColumns {
+		let mut out = DiskColumns::default();
+		if ms <= 0 || cols == 0 {
+			return out;
+		}
+		let t0 = start_col.saturating_mul(ms);
+		let t1 = start_col.saturating_add(cols as i64).saturating_mul(ms).min(before);
+		if t1 <= t0 {
+			return out;
+		}
+		let mut ip_ids: HashMap<IpAddr, u32> = HashMap::new();
+		let mut remaining: Intervals = vec![(t0, t1)];
+		for &tier in tier_preference(ms) {
+			if remaining.is_empty() {
+				break;
+			}
+			let mut read: Intervals = Vec::new();
+			for (path, frames) in self.frames_in(tier, &remaining) {
+				let Ok(file) = File::open(&path) else { continue };
+				for info in frames {
+					let Some(d) = self.decode(&path, &file, &info) else { continue };
+					read.push((info.header.from, info.header.to));
+					match d {
+						Decoded::Raw(b) => {
+							let Some(h) = host_index(&b.hosts, key, mode) else { continue };
+							let map = map_addrs(&b.addrs, &mut ip_ids, &mut out.addrs);
+							for s in b.series.iter().filter(|s| s.host == h) {
+								let col = out.hops.entry(s.ttl).or_insert_with(|| vec![Stats::default(); cols]);
+								for p in &s.pings {
+									if p.time >= info.header.from && p.time < info.header.to && point_in(&remaining, p.time) {
+										let c = (p.time.div_euclid(ms) - start_col) as usize;
+										col[c].add(p.rtt, if p.addr == NO_ADDR { NO_ADDR } else { map[p.addr as usize] });
+									}
+								}
+							}
+						}
+						Decoded::Summary(b) => {
+							let Some(h) = host_index(&b.hosts, key, mode) else { continue };
+							let map = map_addrs(&b.addrs, &mut ip_ids, &mut out.addrs);
+							for s in b.series.iter().filter(|s| s.host == h) {
+								let col = out.hops.entry(s.ttl).or_insert_with(|| vec![Stats::default(); cols]);
+								for (i, st) in &s.buckets {
+									let (bs, be) = b.span(*i, info.header.from, info.header.to);
+									if be <= bs {
+										continue;
+									}
+									let mut st = *st;
+									if st.addr != NO_ADDR {
+										st.addr = map[st.addr as usize];
+									}
+									add_span(col, start_col, ms, bs, be, &st, &remaining);
+								}
+							}
+						}
+					}
+				}
+			}
+			remaining = subtract(&remaining, &merge(read));
+		}
+		out.hops.retain(|_, v| v.iter().any(|s| !s.is_empty()));
+		out
+	}
+
+	/// Every frame of the full-resolution files that overlaps [t0, t1), decoded (for opening a day and for repairs).
+	pub fn read_raw(&self, t0: i64, t1: i64) -> Vec<(FrameInfo, Arc<RawBatch>)> {
+		let mut out = Vec::new();
+		for (path, frames) in self.frames_in(Tier::Raw, &[(t0, t1)]) {
+			let Ok(file) = File::open(&path) else { continue };
+			for info in frames {
+				if let Some(Decoded::Raw(b)) = self.decode(&path, &file, &info) {
+					out.push((info, b));
+				}
+			}
+		}
+		out
+	}
+
+	/// Decoded summary frames of a tier overlapping [t0, t1).  Frames that cannot be read are returned as None.
+	fn read_summaries(&self, tier: Tier, t0: i64, t1: i64) -> Vec<(FrameInfo, Option<Arc<SummaryBatch>>)> {
+		let mut out = Vec::new();
+		for (path, frames) in self.frames_in(tier, &[(t0, t1)]) {
+			let file = File::open(&path).ok();
+			for info in frames {
+				let d = file.as_ref().and_then(|f| self.decode(&path, f, &info));
+				out.push((info, match d {
+					Some(Decoded::Summary(b)) => Some(b),
+					_ => None,
+				}));
+			}
+		}
+		out
+	}
+
+	// ----- Writing -----
+
+	/// Appends frames to the file of `tier` whose period contains `t`, making the file if needed.  Every frame must lie
+	/// within that period.
+	fn append(&self, tier: Tier, t: i64, frames: &[Vec<u8>]) -> io::Result<()> {
+		#[cfg(test)]
+		#[allow(deprecated)] // fetch_update is try_update in newer Rust.
+		{
+			use std::sync::atomic::Ordering::SeqCst;
+			if self.fail_appends.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+				return Err(io::Error::other("Injected write failure."));
+			}
+			if self.fail_after.fetch_update(SeqCst, SeqCst, |n| (n > 0).then(|| n - 1)).is_err() && self.fail_after.load(SeqCst) == 0 {
+				return Err(io::Error::other("Injected write failure."));
+			}
+		}
+		let path = self.directory.join(tier.file_name(t));
+		let (period_start, period_end) = tier.period(t);
+		let mut inner = lock(&self.inner);
+		if !inner.appenders.contains_key(&path) {
+			std::fs::create_dir_all(&self.directory)?;
+			let info = FileInfo {
+				config_guid: self.config_guid.clone(),
+				config_name: lock(&self.config_name).clone(),
+				bucket_ms: tier.bucket_ms(),
+				writer: format!("PingTracer {}", env!("CARGO_PKG_VERSION")),
+			};
+			let mut first = vec![frame::encode_frame(FRAME_INFO, period_start, period_end, &info.encode(), None)];
+			if tier != Tier::Raw && !inner.catalog.is_empty() {
+				// A new summary file names every host, so it can be read without the older files.  As of the newest
+				// catalog it repeats, so that catalogs written later win.
+				let c = Catalog { hosts: inner.catalog.iter().map(|e| (e.desc.clone(), e.last_seen)).collect() };
+				let at = inner.catalog.iter().map(|e| e.written).max().unwrap_or(i64::MIN);
+				first.push(frame::encode_frame(FRAME_CATALOG, at, at, &c.encode(), Some(SUMMARY_QUALITY)));
+			}
+			let opened = AppendFile::open(&path, tier.kind(), &first)?;
+			if let Some(a) = &opened.moved_aside {
+				inner.problems.push(format!("{} could not be read and was renamed to {}.", file_name(&path), file_name(a)));
+			}
+			if !opened.damaged.is_empty() {
+				inner.problems.push(format!("{} was damaged in places; the damaged parts are skipped.", file_name(&path)));
+			}
+			let data: Vec<FrameInfo> = opened.frames.iter().filter(|f| matches!(f.header.kind, FRAME_RAW | FRAME_SUMMARY)).copied().collect();
+			let size = opened.file.len();
+			match inner.files.iter_mut().find(|f| f.path == path) {
+				Some(f) => {
+					f.frames = Some(data);
+					f.size = size;
+				}
+				None => inner.files.push(FileEntry { path: path.clone(), tier, period_t: t, frames: Some(data), size }),
+			}
+			inner.files.sort_by_key(|f| (f.tier, f.period_t));
+			inner.appenders.insert(path.clone(), opened.file);
+			lock(&CACHE).forget(&path);
+			inner.resolved[tier as usize] = None;
+			inner.coverage[tier as usize] = None;
+		}
+		for f in frames {
+			let h = frame::parse_header(f).expect("frames are built by encode_frame");
+			debug_assert!(h.kind == FRAME_CATALOG || h.kind == FRAME_EVENTS || (h.from >= period_start && h.to <= period_end));
+			let appender = inner.appenders.get_mut(&path).unwrap();
+			let info = match appender.append(f) {
+				Ok(i) => i,
+				Err(e) => {
+					// Opened again (and checked) before the next append.
+					inner.appenders.remove(&path);
+					return Err(e);
+				}
+			};
+			let len = info.end();
+			if let Some(fe) = inner.files.iter_mut().find(|fe| fe.path == path) {
+				fe.size = len;
+				if matches!(h.kind, FRAME_RAW | FRAME_SUMMARY) {
+					fe.frames.get_or_insert_with(Vec::new).push(info);
+				}
+			}
+			if matches!(h.kind, FRAME_RAW | FRAME_SUMMARY) {
+				inner.resolved[tier as usize] = None;
+				inner.coverage[tier as usize] = None;
+			}
+		}
+		Ok(())
+	}
+
+	/// Closes the files open for appending: all, or those of periods that are over.
+	pub fn close_files(&self, all: bool, now: i64) {
+		let mut inner = lock(&self.inner);
+		inner.appenders.retain(|p, _| {
+			!all && Tier::parse_file_name(&file_name(p)).is_some_and(|(tier, t)| {
+				let (s, e) = tier.period(t);
+				s <= now && now < e
+			})
+		});
+	}
+
+	pub fn append_raw(&self, from: i64, to: i64, batch: &RawBatch) -> io::Result<()> {
+		let f = frame::encode_frame(FRAME_RAW, from, to, &batch.encode(from), Some(RAW_QUALITY));
+		self.append(Tier::Raw, from, &[f])
+	}
+
+	pub fn append_summary(&self, tier: Tier, from: i64, to: i64, batch: &SummaryBatch) -> io::Result<()> {
+		debug_assert_eq!(batch.bucket_ms, tier.bucket_ms());
+		let f = frame::encode_frame(FRAME_SUMMARY, from, to, &batch.encode(from), Some(SUMMARY_QUALITY));
+		self.append(tier, from, &[f])
+	}
+
+	/// Saves route events in the 1-minute file of `from`'s month (all events must be from that month).
+	pub fn append_events(&self, from: i64, to: i64, batch: &EventBatch) -> io::Result<()> {
+		let f = frame::encode_frame(FRAME_EVENTS, from, to, &batch.encode(from), Some(SUMMARY_QUALITY));
+		self.append(Tier::M1, from, &[f])?;
+		let mut inner = lock(&self.inner);
+		inner.events.extend(stored_events(batch));
+		inner.events.sort_by_key(|e| e.time);
+		Ok(())
+	}
+
+	/// Saves host descriptions in the 1-minute file of `now`'s month, and in the store's catalog.
+	pub fn append_catalog(&self, now: i64, hosts: &[(HostDesc, i64)]) -> io::Result<()> {
+		self.append_catalog_in(Tier::M1, now, hosts)
+	}
+
+	/// Saves host descriptions as of `now` in the file of `tier` holding `now`.
+	fn append_catalog_in(&self, tier: Tier, now: i64, hosts: &[(HostDesc, i64)]) -> io::Result<()> {
+		if hosts.is_empty() {
+			return Ok(());
+		}
+		let c = Catalog { hosts: hosts.to_vec() };
+		let f = frame::encode_frame(FRAME_CATALOG, now, now, &c.encode(), Some(SUMMARY_QUALITY));
+		// Into the catalog first: a file made by this append then lists them.
+		{
+			let mut inner = lock(&self.inner);
+			for (d, seen) in hosts {
+				merge_catalog(&mut inner.catalog, d.clone(), *seen, now);
+			}
+		}
+		self.append(tier, now, &[f])
+	}
+
+	// ----- Rolling up -----
+
+	/// Makes the 15-minute and 1-hour summaries of every UTC day that has been over for [`ROLLUP_DELAY_MS`] and has
+	/// 1-minute summaries not yet rolled up.  A 1-minute frame that cannot be read is made again from the full-resolution
+	/// data when that still exists.  Returns how many frames were written.
+	pub fn rollup(&self, now: i64) -> io::Result<usize> {
+		let mut written = 0;
+		for tier in [Tier::M15, Tier::H1] {
+			let done = self.coverage(tier);
+			let m1: Vec<FrameInfo> = {
+				let mut inner = lock(&self.inner);
+				resolved(&mut inner, Tier::M1).iter().map(|(_, f)| *f).collect()
+			};
+			// Pieces: runs of contiguous 1-minute frames of one day that the tier does not cover yet.
+			let mut pieces: Vec<(i64, i64)> = Vec::new();
+			for f in m1.iter().filter(|f| f.header.to > f.header.from && !contains(&done, f.header.from, f.header.to)) {
+				let (from, to) = (f.header.from, f.header.to);
+				if utc_day(from).1 + ROLLUP_DELAY_MS > now {
+					continue;
+				}
+				match pieces.last_mut() {
+					Some(p) if p.1 == from && utc_day(p.0) == utc_day(from) => p.1 = to,
+					_ => pieces.push((from, to)),
+				}
+			}
+			for (from, to) in pieces {
+				// Written even if empty (nothing was sent), as the frame also tells that the configuration was running.
+				let batch = self.combine(tier.bucket_ms(), from, to);
+				self.append_summary(tier, from, to, &batch)?;
+				written += 1;
+				// The hosts, so that the file can tell which hosts there were (and when last) after the 1-minute files are
+				// gone.  As of the piece's end: newer catalogs win.
+				let mut seen: Vec<(HostDesc, i64)> = batch.hosts.iter().map(|h| (h.clone(), i64::MIN)).collect();
+				for s in &batch.series {
+					if let Some((i, _)) = s.buckets.last() {
+						seen[s.host].1 = seen[s.host].1.max(batch.span(*i, from, to).1);
+					}
+				}
+				self.append_catalog_in(tier, to - 1, &seen)?;
+			}
+		}
+		Ok(written)
+	}
+
+	/// The 1-minute summaries over [from, to) (falling back on full resolution for frames that cannot be read), combined
+	/// into buckets of `bucket_ms`.
+	fn combine(&self, bucket_ms: i64, from: i64, to: i64) -> SummaryBatch {
+		let mut acc = Accumulator::default();
+		for (info, b) in self.read_summaries(Tier::M1, from, to) {
+			if info.header.from < from || info.header.to > to {
+				continue;
+			}
+			match b {
+				Some(b) => acc.add_summary(&b, info.header.from, info.header.to, bucket_ms),
+				None => {
+					for (ri, rb) in self.read_raw(info.header.from, info.header.to) {
+						acc.add_raw_clipped(&rb, ri.header.from.max(info.header.from), ri.header.to.min(info.header.to), bucket_ms);
+					}
+				}
+			}
+		}
+		acc.finish(bucket_ms)
+	}
+
+	/// Makes 1-minute summaries for full-resolution data that has none (after a crash between writing the two, or for a
+	/// damaged 1-minute frame), for data since `since`.  Returns how many frames were written.
+	pub fn recover_summaries(&self, since: i64) -> io::Result<usize> {
+		let raw_cov = {
+			let mut inner = lock(&self.inner);
+			self.ensure_raw(&mut inner, since, i64::MAX);
+			// Only the files since then are scanned, which is all that is needed.
+			self.coverage_locked(&mut inner, Tier::Raw)
+		};
+		let m1_cov = self.coverage(Tier::M1);
+		let missing = subtract(&intersect(&raw_cov, &[(since, i64::MAX)]), &m1_cov);
+		let mut written = 0;
+		for (s, e) in missing {
+			// In windows aligned to the 1-minute frames.
+			let mut a = s;
+			while a < e {
+				let b = ((a.div_euclid(M1_FRAME_MS) + 1) * M1_FRAME_MS).min(e);
+				let mut acc = Accumulator::default();
+				for (ri, rb) in self.read_raw(a, b) {
+					acc.add_raw_clipped(&rb, ri.header.from.max(a), ri.header.to.min(b), Tier::M1.bucket_ms());
+				}
+				let batch = acc.finish(Tier::M1.bucket_ms());
+				self.append_summary(Tier::M1, a, b, &batch)?;
+				written += 1;
+				a = b;
+			}
+		}
+		Ok(written)
+	}
+
+	// ----- Retention -----
+
+	/// Deletes full-resolution day files that end before `raw_cutoff`, and summary files past their tier's keeping time
+	/// (1-minute files only once they are rolled up).  Returns the names of the files deleted, and the problems met.
+	pub fn delete_old(&self, raw_cutoff: i64, now: i64) -> (Vec<String>, Vec<String>) {
+		let (mut deleted, mut problems) = (Vec::new(), Vec::new());
+		let m15 = self.coverage(Tier::M15);
+		let h1 = self.coverage(Tier::H1);
+		let victims: Vec<(PathBuf, Tier)> = {
+			let mut inner = lock(&self.inner);
+			let mut v = Vec::new();
+			for i in 0..inner.files.len() {
+				let f = &inner.files[i];
+				let (_, end) = f.period();
+				let old = match f.tier {
+					Tier::Raw => end <= raw_cutoff,
+					Tier::M1 => end + KEEP_1M_MS <= now,
+					Tier::M15 => end + KEEP_15M_MS <= now,
+					Tier::H1 => false,
+				};
+				if !old {
+					continue;
+				}
+				if f.tier == Tier::M1 {
+					ensure_scanned(&mut inner, i);
+					let f = &inner.files[i];
+					let rolled = f.frames.as_ref().is_some_and(|fr| fr.iter().all(|x| contains(&m15, x.header.from, x.header.to) && contains(&h1, x.header.from, x.header.to)));
+					if !rolled {
+						continue;
+					}
+				}
+				v.push((inner.files[i].path.clone(), inner.files[i].tier));
+			}
+			v
+		};
+		for (path, tier) in victims {
+			let mut inner = lock(&self.inner);
+			inner.appenders.remove(&path);
+			match std::fs::remove_file(&path) {
+				Ok(()) => {
+					deleted.push(file_name(&path));
+					inner.files.retain(|f| f.path != path);
+					inner.resolved[tier as usize] = None;
+					inner.coverage[tier as usize] = None;
+					if tier == Tier::M1 {
+						// Its route events go with it.
+						let (s, e) = tier.period(Tier::parse_file_name(&file_name(&path)).map_or(0, |x| x.1));
+						inner.events.retain(|ev| ev.time < s || ev.time >= e);
+					}
+					lock(&CACHE).forget(&path);
+				}
+				Err(e) => problems.push(format!("Unable to delete old data file {}: {e}", file_name(&path))),
+			}
+		}
+		(deleted, problems)
+	}
+
+	/// True if files were added or changed since they were indexed (another PingTracer instance ran the configuration).
+	pub fn is_stale(&self) -> bool {
+		let inner = lock(&self.inner);
+		let Ok(rd) = std::fs::read_dir(&self.directory) else { return false };
+		for e in rd.flatten() {
+			let name = e.file_name().to_string_lossy().into_owned();
+			if Tier::parse_file_name(&name).is_none() {
+				continue;
+			}
+			let Ok(m) = e.metadata() else { continue };
+			match inner.files.iter().find(|f| f.path == e.path()) {
+				Some(f) if f.size == m.len() || inner.appenders.contains_key(&f.path) => {}
+				_ => return true,
+			}
+		}
+		false
+	}
+
+	/// The full-resolution day files, oldest first: (path, day start, day end).
+	#[cfg(test)]
+	pub fn raw_files(&self) -> Vec<(PathBuf, i64, i64)> {
+		let inner = lock(&self.inner);
+		inner.files.iter().filter(|f| f.tier == Tier::Raw).map(|f| (f.path.clone(), f.period().0, f.period().1)).collect()
+	}
+
+	/// Tests: every frame of a tier the store reads (after resolving overlaps), with its content if it can be read.
+	#[cfg(test)]
+	pub fn frame_contents(&self, tier: Tier) -> Vec<(i64, i64, Option<String>)> {
+		let mut out = Vec::new();
+		for (path, frames) in self.frames_in(tier, &[(i64::MIN, i64::MAX)]) {
+			let file = File::open(&path).ok();
+			for info in frames {
+				let d = file.as_ref().and_then(|f| self.decode(&path, f, &info));
+				out.push((info.header.from, info.header.to, d.map(|d| match d {
+					Decoded::Raw(b) => format!("{b:?}"),
+					Decoded::Summary(b) => format!("{b:?}"),
+				})));
+			}
+		}
+		out
+	}
+
+	/// The total size of the files, and how many there are.
+	pub fn disk_usage(&self) -> (u64, usize) {
+		let inner = lock(&self.inner);
+		let size = inner.files.iter().filter_map(|f| std::fs::metadata(&f.path).ok()).map(|m| m.len()).sum();
+		(size, inner.files.len())
+	}
+}
+
+fn file_name(p: &Path) -> String {
+	p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Scans a file: (data frames, catalog and event frames, whether damage was found).
+fn index_file(path: &Path, tier: Tier) -> io::Result<(Vec<FrameInfo>, Vec<FrameInfo>, bool)> {
+	let file = File::open(path)?;
+	let s = frame::scan(&file, false)?;
+	if s.kind != Some(tier.kind()) {
+		return Err(io::Error::new(io::ErrorKind::InvalidData, "Wrong kind of data file."));
+	}
+	let damaged = !s.damaged.is_empty();
+	let (data, extra): (Vec<FrameInfo>, Vec<FrameInfo>) =
+		s.frames.into_iter().filter(|f| f.header.kind != FRAME_INFO).partition(|f| matches!(f.header.kind, FRAME_RAW | FRAME_SUMMARY));
+	Ok((data, extra, damaged))
+}
+
+fn ensure_scanned(inner: &mut Inner, i: usize) {
+	if inner.files[i].frames.is_some() {
+		return;
+	}
+	let (path, tier) = (inner.files[i].path.clone(), inner.files[i].tier);
+	let frames = match index_file(&path, tier) {
+		Ok((d, _, damaged)) => {
+			if damaged {
+				inner.problems.push(format!("{} is damaged in places; the damaged parts are skipped.", file_name(&path)));
+			}
+			d
+		}
+		Err(e) => {
+			inner.problems.push(format!("Unable to read {}: {e}", file_name(&path)));
+			Vec::new()
+		}
+	};
+	inner.files[i].frames = Some(frames);
+	inner.resolved[tier as usize] = None;
+	inner.coverage[tier as usize] = None;
+}
+
+/// The frames of a tier with overlaps resolved (see "Coverage" in the module notes), ordered by start.
+fn resolved(inner: &mut Inner, tier: Tier) -> Arc<Vec<(usize, FrameInfo)>> {
+	if let Some(r) = &inner.resolved[tier as usize] {
+		return Arc::clone(r);
+	}
+	let mut all: Vec<(usize, FrameInfo)> = Vec::new();
+	for (i, f) in inner.files.iter().enumerate().filter(|(_, f)| f.tier == tier) {
+		let Some(frames) = &f.frames else { continue };
+		let (ps, pe) = f.period();
+		for fr in frames {
+			let h = &fr.header;
+			// A frame must lie in its file's period and have a sensible range.
+			if h.to < h.from || h.from < ps || h.to > pe {
+				continue;
+			}
+			all.push((i, *fr));
+		}
+	}
+	// Longest first among equal starts, so a containing frame is met before what it contains.
+	all.sort_by(|a, b| a.1.header.from.cmp(&b.1.header.from).then(b.1.header.to.cmp(&a.1.header.to)).then(b.1.offset.cmp(&a.1.offset)));
+	let mut out: Vec<(usize, FrameInfo)> = Vec::with_capacity(all.len());
+	let mut covered_to = i64::MIN;
+	for x in all {
+		let (s, e) = (x.1.header.from, x.1.header.to);
+		// Frames that overlap one already taken are ignored.  Sorting puts a frame that contains others (a retried write that
+		// took in more data) before them, so it is the one taken.
+		if s >= covered_to {
+			covered_to = e;
+			out.push(x);
+		}
+	}
+	let r = Arc::new(out);
+	inner.resolved[tier as usize] = Some(Arc::clone(&r));
+	r
+}
+
+fn merge_catalog(catalog: &mut Vec<CatalogEntry>, desc: HostDesc, last_seen: i64, written: i64) {
+	match catalog.iter_mut().find(|e| e.desc.key == desc.key && e.desc.mode == desc.mode) {
+		Some(e) => {
+			e.last_seen = e.last_seen.max(last_seen);
+			if written >= e.written {
+				// Keep everything ever known of the host's targets and replying hops.
+				let mut d = desc;
+				for t in &e.desc.targets {
+					if !d.targets.contains(t) {
+						d.targets.insert(0, *t);
+					}
+				}
+				for t in &e.desc.replied {
+					if !d.replied.contains(t) {
+						d.replied.push(*t);
+					}
+				}
+				d.replied.sort();
+				e.desc = d;
+				e.written = written;
+			}
+		}
+		None => catalog.push(CatalogEntry { desc, last_seen, written }),
+	}
+}
+
+fn stored_events(b: &EventBatch) -> Vec<StoredEvent> {
+	b.events
+		.iter()
+		.filter_map(|e| {
+			let h = b.hosts.get(e.host)?;
+			let (ip, host_name, previous_ttl) = if e.kind == RouteEventKind::DestinationTtl {
+				(None, String::new(), e.value as u8)
+			} else {
+				let a = b.addrs.get(e.value as usize)?;
+				(Some(a.ip), a.host.clone(), 0)
+			};
+			Some(StoredEvent { key: h.key.clone(), mode: h.mode, time: e.time, kind: e.kind, ttl: e.ttl, ip, host_name, previous_ttl, initial: e.initial })
+		})
+		.collect()
+}
+
+/// Maps a frame's address ids to a query's.
+fn map_addrs(frame_addrs: &[AddrEntry], ids: &mut HashMap<IpAddr, u32>, out: &mut Vec<AddrEntry>) -> Vec<u32> {
+	frame_addrs
+		.iter()
+		.map(|a| {
+			*ids.entry(a.ip).or_insert_with(|| {
+				out.push(a.clone());
+				(out.len() - 1) as u32
+			})
+		})
+		.collect()
+}
+
+/// True if `t` lies in one of the intervals.
+pub fn point_in(set: &[(i64, i64)], t: i64) -> bool {
+	let i = set.partition_point(|iv| iv.1 <= t);
+	i < set.len() && set[i].0 <= t
+}
+
+/// Adds statistics that cover [s, e) to columns of `ms` starting at `start_col` (see [`ConfigStore::query`]), where the
+/// time is in `open`.
+fn add_span(cols: &mut [Stats], start_col: i64, ms: i64, s: i64, e: i64, st: &Stats, open: &[(i64, i64)]) {
+	let n = cols.len() as i64;
+	if e - s <= ms {
+		let mid = s + (e - s) / 2;
+		let c = mid.div_euclid(ms) - start_col;
+		if (0..n).contains(&c) && point_in(open, mid) {
+			cols[c as usize].merge(st);
+		}
+	} else {
+		let c0 = (s.div_euclid(ms) - start_col).max(0);
+		let c1 = ((e - 1).div_euclid(ms) - start_col).min(n - 1);
+		for c in c0..=c1 {
+			let mid = (start_col + c) * ms + ms / 2;
+			if mid >= s && mid < e && point_in(open, mid) {
+				cols[c as usize].merge(st);
+			}
+		}
+	}
+}
+
+// ----- Building summaries -----
+
+/// Combines pings or buckets into buckets, keyed by host and TTL, with addresses as IPs.
+#[derive(Default)]
+pub struct Accumulator {
+	hosts: Vec<HostDesc>,
+	/// (host, ttl) -> bucket index -> statistics (addresses as indexes into `addrs`).
+	series: BTreeMap<(usize, u8), BTreeMap<i64, Stats>>,
+	addrs: AddrTable,
+}
+
+impl Accumulator {
+	/// Registers a host (its latest description wins) and returns its index for [`add_ping`](Self::add_ping).
+	pub fn host(&mut self, d: &HostDesc) -> usize {
+		match host_index(&self.hosts, &d.key, d.mode) {
+			Some(i) => {
+				if self.hosts[i] != *d {
+					self.hosts[i] = d.clone();
+				}
+				i
+			}
+			None => {
+				self.hosts.push(d.clone());
+				self.hosts.len() - 1
+			}
+		}
+	}
+
+	pub fn add_summary(&mut self, b: &SummaryBatch, from: i64, to: i64, bucket_ms: i64) {
+		let hosts: Vec<usize> = b.hosts.iter().map(|h| self.host(h)).collect();
+		let addr_map: Vec<u32> = b.addrs.iter().map(|a| self.addrs.id(a.ip, Some(&a.host))).collect();
+		for s in &b.series {
+			let target = self.series.entry((hosts[s.host], s.ttl)).or_default();
+			for (i, st) in &s.buckets {
+				let (bs, be) = b.span(*i, from, to);
+				if be <= bs {
+					continue;
+				}
+				let mut st = *st;
+				if st.addr != NO_ADDR {
+					st.addr = addr_map[st.addr as usize];
+				}
+				target.entry(bs.div_euclid(bucket_ms)).or_default().merge(&st);
+			}
+		}
+	}
+
+	/// Adds the pings of a full-resolution frame sent in [from, to).
+	pub fn add_raw_clipped(&mut self, b: &RawBatch, from: i64, to: i64, bucket_ms: i64) {
+		let hosts: Vec<usize> = b.hosts.iter().map(|h| self.host(h)).collect();
+		let addr_map: Vec<u32> = b.addrs.iter().map(|a| self.addrs.id(a.ip, Some(&a.host))).collect();
+		for s in &b.series {
+			let target = self.series.entry((hosts[s.host], s.ttl)).or_default();
+			for p in s.pings.iter().filter(|p| p.time >= from && p.time < to) {
+				target.entry(p.time.div_euclid(bucket_ms)).or_default().add(p.rtt, if p.addr == NO_ADDR { NO_ADDR } else { addr_map[p.addr as usize] });
+			}
+		}
+	}
+
+	/// Adds one ping of host `h` (from [`host`](Self::host)).
+	pub fn add_ping(&mut self, h: usize, ttl: u8, time: i64, rtt: u16, addr: Option<(IpAddr, Option<&str>)>, bucket_ms: i64) {
+		let a = addr.map_or(NO_ADDR, |(ip, name)| self.addrs.id(ip, name));
+		self.series.entry((h, ttl)).or_default().entry(time.div_euclid(bucket_ms)).or_default().add(rtt, a);
+	}
+
+	/// The batch, with only the addresses it uses.
+	pub fn finish(self, bucket_ms: i64) -> SummaryBatch {
+		let mut used = AddrTable::default();
+		let mut series = Vec::new();
+		for ((host, ttl), buckets) in self.series {
+			let buckets: Vec<(i64, Stats)> = buckets
+				.into_iter()
+				.filter(|(_, s)| !s.is_empty())
+				.map(|(i, mut s)| {
+					if s.addr != NO_ADDR {
+						let a = &self.addrs.entries[s.addr as usize];
+						s.addr = used.id(a.ip, Some(&a.host));
+					}
+					(i, s)
+				})
+				.collect();
+			if !buckets.is_empty() {
+				series.push(SummarySeries { host, ttl, buckets });
+			}
+		}
+		SummaryBatch { bucket_ms, hosts: self.hosts, addrs: used.entries, series }
+	}
+}

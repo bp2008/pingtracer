@@ -32,14 +32,6 @@ pub fn load(path: &Path) -> io::Result<LoadResult> {
 	read_body(session, r, h)
 }
 
-/// Appends a file's data to `session`.  Addresses are matched by IP, so the file's address ids need not agree with the
-/// session's.  Records must be appended in time order, so call this for a session's files oldest first.
-pub fn load_into(session: &Arc<MonitoringSession>, path: &Path) -> io::Result<LoadResult> {
-	let mut r = BufReader::with_capacity(1 << 16, open_read(path)?);
-	let h = read_header(&mut r)?;
-	read_body(Arc::clone(session), r, h)
-}
-
 fn read_body<R: Read>(session: Arc<MonitoringSession>, after_header: R, h: Header) -> io::Result<LoadResult> {
 	if let Some(t) = h.target.filter(|t| !t.is_unspecified()) {
 		session.note_target(t);

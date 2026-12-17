@@ -27,7 +27,7 @@ use crate::process_net;
 use crate::settings::{MAX_LOG_SIZE_LIMIT_MB, MAX_RETENTION_SECONDS, MIN_RETENTION_SECONDS, Settings, SharedSettings};
 use crate::storage::config_data::{self, ConfigDataSet};
 use crate::storage::data_file::{self, FILE_EXTENSION};
-use crate::storage::reader;
+use crate::storage::{day_file, reader};
 use crate::storage::records::RouteEvent;
 use crate::storage::session::{MonitoringSession, SessionEvent, SessionListener, SessionState};
 use crate::web_server::WebServer;
@@ -387,9 +387,9 @@ impl Hub {
 		crate::rt::spawn_blocking(move || {
 			let rt = rt2;
 			let started = std::time::Instant::now();
-			let empty = || ConfigDataSet::new(&root, &guid).expect("configuration ids are validated");
+			let empty = || ConfigDataSet::new(&root, &guid, &display_name).expect("configuration ids are validated");
 			let d = if save {
-				match ConfigDataSet::load(&root, &guid, &keys, all_of_mode, retention_ms, &|m| hub.on_log(m)) {
+				match ConfigDataSet::load(&root, &guid, &display_name, &keys, all_of_mode, retention_ms, &|m| hub.on_log(m)) {
 					Ok(d) => d,
 					Err(e) => {
 						hub.on_log(format!("Unable to load the saved data for {display_name}: {e}"));
@@ -413,12 +413,12 @@ impl Hub {
 				current
 			};
 			if current {
-				let loaded = d.sessions();
-				if !loaded.is_empty() {
-					let records: u64 = loaded.iter().map(|s| s.lock().hops().map(|h| h.count as u64).sum::<u64>()).sum();
+				if !d.sessions().is_empty() {
+					let (bytes, files) = d.store().disk_usage();
 					hub.on_log(format!(
-						"Loaded the saved data for {display_name} ({} pings) in {} ms.",
-						thousands(records),
+						"Opened the saved data for {display_name} ({} files, {} KB) in {} ms.",
+						files,
+						thousands(bytes / 1024),
 						started.elapsed().as_millis()
 					));
 				}
@@ -697,18 +697,26 @@ impl Hub {
 	}
 
 	fn load_file_channel(&self, key: &str, generation: u64, path: &Path, file_name: &str) {
-		match reader::load(path) {
-			Ok(result) => {
+		// A day file of the current format (all hosts of a configuration), or an older format's file (one host).
+		let loaded = match day_file::open(path) {
+			Ok(o) => Ok((o.sessions, if o.damaged { " (damaged parts of the file were skipped)" } else { "" })),
+			Err(e) if e.kind() == std::io::ErrorKind::InvalidData && day_file::describe(path).is_none() => reader::load(path)
+				.map(|r| (vec![r.session], if r.truncated { " (the file ends with an incomplete block, which was ignored)" } else { "" })),
+			Err(e) => Err(e),
+		};
+		match loaded {
+			Ok((sessions, note)) => {
 				{
 					let mut h = lock(&self.hub);
 					// Everyone may have left while it loaded.
 					if h.channels.get(key).is_none_or(|c| c.generation != generation) {
 						return;
 					}
-					add_to_channel_locked(&mut h, key, &result.session);
+					for s in &sessions {
+						add_to_channel_locked(&mut h, key, s);
+					}
 				}
-				let note = if result.truncated { " (the file ends with an incomplete block, which was ignored)" } else { "" };
-				self.on_log(format!("Opened saved session {file_name}{note}"));
+				self.on_log(format!("Opened saved data {file_name}{note}"));
 			}
 			Err(e) => {
 				let json = json!({ "type": "channelError", "channel": key, "message": format!("Unable to open {file_name}: {e}") }).to_string();
@@ -860,11 +868,11 @@ impl Hub {
 			client.enqueue_binary(frames::build_query_frame(query_id, session_id, ms_per_col, start_col, col_count, &[]));
 			return;
 		};
-		let s = &feed.session;
-		// Queued with the session locked: see "Consistency" at the top.
-		let mut st = s.lock();
-		let results = s.query(&mut st, start_col, ms_per_col, col_count);
-		client.enqueue_binary(frames::build_query_frame(query_id, session_id, ms_per_col, start_col, col_count, &results));
+		// Saved data is read from disk without the session locked; the results are queued with it locked: see
+		// "Consistency" at the top.
+		feed.session.query_all(start_col, ms_per_col, col_count, |_, results| {
+			client.enqueue_binary(frames::build_query_frame(query_id, session_id, ms_per_col, start_col, col_count, results));
+		});
 	}
 
 	fn handle_start(self: &Arc<Self>, guid: &str) {
@@ -1080,6 +1088,10 @@ impl Hub {
 
 		configs::save_one(&cfg);
 		let rt = self.find_runtime(&cfg.guid);
+		// New data files name the configuration as it is called now.
+		if let Some(d) = rt.as_ref().and_then(|rt| lock(&rt.inner).data.clone()) {
+			d.store().set_config_name(&cfg.display_name);
+		}
 		// A running configuration pings at the saved rate from now on (the editor's preview has usually set it already).
 		if let Some(run) = rt.as_ref().and_then(|rt| lock(&rt.inner).run.clone()).filter(|r| r.is_running()) {
 			let _ = run.set_ping_interval(cfg.ping_interval_ms);
@@ -1219,10 +1231,10 @@ impl Hub {
 
 	fn history_json(&self) -> String {
 		let root = self.data_root();
-		let files: Vec<Value> = data_file::list_session_files(&root, true)
+		let mut files: Vec<(i64, Value)> = data_file::list_session_files(&root, true)
 			.iter()
 			.map(|f| {
-				json!({
+				(f.start_unix_ms, json!({
 					"fileName": f.file_name,
 					"sizeBytes": f.size_bytes,
 					"startMs": f.start_unix_ms,
@@ -1231,9 +1243,40 @@ impl Hub {
 					"displayName": f.display_name,
 					"target": f.target,
 					"mode": f.mode.json_name(),
-				})
+				}))
 			})
 			.collect();
+		// Day files: one per configuration and day, holding all of its hosts.
+		let configs: HashMap<String, PingConfiguration> = configs::load_all().into_iter().map(|c| (c.guid.to_ascii_lowercase(), c)).collect();
+		if let Ok(dirs) = std::fs::read_dir(&root) {
+			for dir in dirs.flatten().filter(|d| d.file_type().is_ok_and(|t| t.is_dir())) {
+				let Ok(list) = std::fs::read_dir(dir.path()) else { continue };
+				for e in list.flatten() {
+					let name = e.file_name().to_string_lossy().into_owned();
+					if !(name.starts_with("raw-") && name.ends_with(FILE_EXTENSION)) {
+						continue;
+					}
+					let Some(info) = day_file::describe(&e.path()) else { continue };
+					let meta = e.metadata().ok();
+					let modified = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
+					let cfg = configs.get(&info.config_guid.to_ascii_lowercase());
+					let display = cfg.map_or(info.config_name.clone(), |c| c.display_name.clone());
+					let trace = cfg.is_some_and(|c| c.do_trace_route);
+					files.push((info.start_unix_ms, json!({
+						"fileName": format!("{}/{}", dir.file_name().to_string_lossy(), name),
+						"sizeBytes": meta.map_or(0, |m| m.len()),
+						"startMs": info.start_unix_ms,
+						"lastWriteMs": modified,
+						"endMs": modified.clamp(info.start_unix_ms, info.end_unix_ms),
+						"displayName": display,
+						"target": "",
+						"mode": if trace { "trace" } else { "direct" },
+					})));
+				}
+			}
+		}
+		files.sort_by(|a, b| b.0.cmp(&a.0));
+		let files: Vec<Value> = files.into_iter().map(|f| f.1).collect();
 		json!({ "type": "history", "directory": full_path(&root), "files": files }).to_string()
 	}
 
