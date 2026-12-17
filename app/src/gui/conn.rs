@@ -110,6 +110,8 @@ pub struct Connection {
 	next_sync: Option<Instant>,
 	syncs_sent: usize,
 	subs: HashMap<String, Sub>,
+	/// Channels whose data the window must forget: see [`Connection::end_frame`].
+	dropped: Vec<String>,
 	frame: u64,
 }
 
@@ -130,6 +132,7 @@ impl Connection {
 			next_sync: None,
 			syncs_sent: 0,
 			subs: HashMap::new(),
+			dropped: Vec::new(),
 			frame: 0,
 		}
 	}
@@ -161,6 +164,9 @@ impl Connection {
 			None => {
 				self.subs.insert(channel.to_string(), Sub { frame: self.frame, unwanted_since: None });
 				self.send(json!({ "action": "subscribe", "channel": channel }));
+				// The server sends the channel's sessions again.  Anything left of an earlier subscription (messages that
+				// were on their way when it ended) is dropped before they arrive.
+				self.dropped.push(channel.to_string());
 			}
 		}
 	}
@@ -246,7 +252,12 @@ impl Connection {
 	}
 
 	/// Unsubscribes from the channels no view has asked for since [`UNSUBSCRIBE_DELAY`].  Call at the end of each frame.
-	pub fn end_frame(&mut self, ctx: &egui::Context) {
+	///
+	/// Returns the channels whose sessions the window must drop: those unsubscribed, and those subscribed this frame.
+	/// Without a subscription nothing about a channel arrives (live results, a session's end, the server unloading the
+	/// data and loading it again later with new session ids), so data kept from before would have gaps, or show a session
+	/// twice.  The server sends everything again when the channel is subscribed again.
+	pub fn end_frame(&mut self, ctx: &egui::Context) -> Vec<String> {
 		let now = Instant::now();
 		let frame = self.frame;
 		let mut gone = Vec::new();
@@ -264,7 +275,9 @@ impl Connection {
 		for channel in gone {
 			self.subs.remove(&channel);
 			self.send(json!({ "action": "unsubscribe", "channel": channel }));
+			self.dropped.push(channel);
 		}
+		std::mem::take(&mut self.dropped)
 	}
 
 	fn wait_and_retry(&mut self, ctx: &egui::Context) {

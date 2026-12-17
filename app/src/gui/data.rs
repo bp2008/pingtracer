@@ -519,6 +519,20 @@ impl DataStore {
 		}
 	}
 
+	/// Drops a channel's sessions and their data.  Answers to their queries still on the way are ignored (a session that
+	/// comes back with the same id must not take them for answers to its own).
+	pub fn reset_channel(&mut self, channel: &str) {
+		if !self.sessions.values().any(|s| s.meta.channel == channel) {
+			return;
+		}
+		self.sessions.retain(|_, s| s.meta.channel != channel);
+		let sessions = &self.sessions;
+		self.order.retain(|id| sessions.contains_key(id));
+		self.queue.retain(|q| sessions.contains_key(&q.session));
+		self.active.retain(|_, q| sessions.contains_key(&q.session));
+		self.bump_meta(channel);
+	}
+
 	/// The sessions of a channel, in order.
 	pub fn sessions_of(&self, channel: &str) -> Vec<&Session> {
 		self.order.iter().filter_map(|id| self.sessions.get(id)).filter(|s| s.meta.channel == channel).collect()
@@ -539,12 +553,8 @@ impl DataStore {
 	pub fn on_json(&mut self, v: &Value) -> bool {
 		match v.get("type").and_then(Value::as_str).unwrap_or("") {
 			"channelReset" => {
-				let channel = v.get("channel").and_then(Value::as_str).unwrap_or("").to_string();
-				self.sessions.retain(|_, s| s.meta.channel != channel);
-				let sessions = &self.sessions;
-				self.order.retain(|id| sessions.contains_key(id));
-				self.queue.retain(|q| sessions.contains_key(&q.session));
-				self.bump_meta(&channel);
+				let channel = v.get("channel").and_then(Value::as_str).unwrap_or("");
+				self.reset_channel(channel);
 			}
 			"session" => {
 				let meta = SessionMeta::from_json(v);

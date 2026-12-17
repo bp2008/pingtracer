@@ -1123,7 +1123,9 @@ impl App {
 		}
 		self.single.1.preview = preview.filter(|(p, _)| p.is_none()).map(|(_, c)| c);
 		self.toasts(&ctx);
-		self.conn.end_frame(&ctx);
+		for channel in self.conn.end_frame(&ctx) {
+			self.data.reset_channel(&channel);
+		}
 		self.report_state();
 		if let Some(d) = self.prefs.tick() {
 			ctx.request_repaint_after(d);
