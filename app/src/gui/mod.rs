@@ -46,9 +46,28 @@ use std::time::{Duration, Instant};
 /// How the window was when it closed, for the next one.
 #[derive(Default, Clone, Copy)]
 pub struct Outcome {
-	/// Position and inner size in logical pixels, while it was last in its normal state.
+	/// Where it was while it was last in its normal state: see [`PLACED_IN_PHYSICAL_PIXELS`].
 	pub params: Option<WindowParams>,
 	pub maximized: bool,
+}
+
+/// True where the window's saved position is its visible bounds in physical pixels (the same as `-l`), placed exactly
+/// on its first frames (window_frame.rs); false where it is the outer position and inner size in logical pixels, given
+/// to egui when the window is created.
+///
+/// Not logical pixels on Windows: winit converts a new window's logical position to physical pixels with the scale of
+/// the monitor the window is created on (the primary one), not the scale of the monitor the position is on, and egui
+/// measured it with the scale of the monitor the window was on.  With monitors of different scales, a window closed on
+/// a 100% monitor next to a 125% primary opened 25% further from the origin: off the screen.
+const PLACED_IN_PHYSICAL_PIXELS: bool = cfg!(windows);
+
+/// What the first frames do (see App::place_window).
+#[derive(Clone, Copy)]
+struct Opening {
+	/// Visible bounds in physical pixels: `-l`, or the saved position where [`PLACED_IN_PHYSICAL_PIXELS`].
+	place: Option<crate::window_args::Rect>,
+	/// Maximize the window once placed (so that it is maximized on the monitor it was on).
+	maximize: bool,
 }
 
 /// Opens the window and returns when it has closed.
@@ -70,14 +89,25 @@ pub fn run(host: Arc<Host>, saved: Option<WindowParams>) -> Outcome {
 		.with_decorations(!graphs_only)
 		.with_icon(icon());
 	let mut placed = false;
+	// Where the first frames put the window, and whether they maximize it (see App::place_window).
+	let mut opening = Opening { place: host.options.location, maximize: false };
 	if host.options.location.is_none() {
+		let maximized = host.restore.as_ref().is_some_and(|r| r.maximized);
 		let monitors = crate::window_frame::monitors();
-		let on_screen = |p: &WindowParams| crate::window_frame::is_on_a_monitor(&monitors, crate::window_args::Rect { x: p.x, y: p.y, w: p.w, h: 0 });
-		if let Some(p) = saved.filter(on_screen) {
-			viewport = viewport.with_position([p.x as f32, p.y as f32]).with_inner_size([p.w.max(480) as f32, p.h.max(320) as f32]);
-			placed = true;
+		if let Some(p) = saved {
+			let r = crate::window_args::Rect { x: p.x, y: p.y, w: p.w.max(480), h: p.h.max(320) };
+			if !crate::window_frame::is_on_a_monitor(&monitors, r) {
+				crate::logger::info(format!("The window's saved position ({}, {}, {} x {}) is not on any monitor: it opens in the middle of the screen instead.", p.x, p.y, p.w, p.h));
+			} else if PLACED_IN_PHYSICAL_PIXELS {
+				opening.place = Some(r);
+			} else {
+				viewport = viewport.with_position([r.x as f32, r.y as f32]).with_inner_size([r.w as f32, r.h as f32]);
+				placed = true;
+			}
 		}
-		if host.restore.as_ref().is_some_and(|r| r.maximized) {
+		if maximized && PLACED_IN_PHYSICAL_PIXELS {
+			opening.maximize = true;
+		} else if maximized {
 			viewport = viewport.with_maximized(true);
 		}
 	}
@@ -107,7 +137,7 @@ pub fn run(host: Arc<Host>, saved: Option<WindowParams>) -> Outcome {
 					std::process::exit(1);
 				});
 			}
-			Ok(Box::new(App::new(cc, host, out, graphs_only)))
+			Ok(Box::new(App::new(cc, host, out, graphs_only, opening)))
 		}),
 	);
 	if let Err(e) = result {
@@ -169,7 +199,12 @@ pub struct App {
 	wanted: Vec<Wanted>,
 	last_state: Option<(WindowState, bool)>,
 	state_check: Instant,
-	location_applied: u32,
+	/// Placing the window on its first frames (see place_window).
+	opening: Opening,
+	opening_frames: u32,
+	/// When the window was created, and whether it has been checked to be on a monitor since.
+	created: Instant,
+	checked_on_screen: bool,
 	/// Frames the dark title bar was set on (see window_frame::dark_title_bar).
 	title_bar_frames: u32,
 	/// A pane border being dragged: (split id, index of the border, start sizes, total length, start position).
@@ -179,7 +214,7 @@ pub struct App {
 }
 
 impl App {
-	fn new(cc: &eframe::CreationContext<'_>, host: Arc<Host>, outcome: Arc<Mutex<Outcome>>, graphs_only: bool) -> App {
+	fn new(cc: &eframe::CreationContext<'_>, host: Arc<Host>, outcome: Arc<Mutex<Outcome>>, graphs_only: bool, opening: Opening) -> App {
 		theme::apply(&cc.egui_ctx);
 		let conn = Connection::new(Arc::clone(&host), cc.egui_ctx.clone());
 		let prefs = Prefs::load(host.folder());
@@ -211,7 +246,10 @@ impl App {
 			wanted: Vec::new(),
 			last_state: None,
 			state_check: Instant::now(),
-			location_applied: 0,
+			opening,
+			opening_frames: 0,
+			created: Instant::now(),
+			checked_on_screen: false,
 			title_bar_frames: 0,
 			border_drag: None,
 			fps: std::env::var_os("PINGTRACER_FPS").map(|_| (Instant::now(), 0, Duration::ZERO)),
@@ -361,31 +399,84 @@ impl App {
 		}
 	}
 
+	/// Puts the window where `-l` or the saved position says, on its first frames (the first is drawn before the window is
+	/// shown; the next ones correct for its borders, which Windows reports only once it is), then maximizes it if it was.
+	/// Then makes sure it is on a monitor: if it is not, moves it onto one and logs that.
+	fn place_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame, maximized: bool, minimized: bool) {
+		if self.opening_frames < 3 {
+			self.opening_frames += 1;
+			if let Some(r) = self.opening.place {
+				crate::window_frame::set_visible_rect(frame, r);
+				// Maximized: placed once, before it is shown, so that it is maximized on that monitor.
+				if self.opening.maximize {
+					self.opening.place = None;
+				}
+			}
+			if self.opening.maximize {
+				self.opening.maximize = false;
+				ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+			}
+			return;
+		}
+		if self.checked_on_screen {
+			return;
+		}
+		// Once it has been shown and has settled (a move to a monitor of another scale resizes it).
+		let wait = Duration::from_millis(500).saturating_sub(self.created.elapsed());
+		if !wait.is_zero() || minimized {
+			ctx.request_repaint_after(wait.max(Duration::from_millis(100)));
+			return;
+		}
+		self.checked_on_screen = true;
+		if maximized {
+			return;
+		}
+		if let Some((from, to)) = crate::window_frame::bring_on_screen(frame) {
+			crate::logger::info(format!(
+				"The window opened off the screen, at ({}, {}, {} x {}); moved it onto a monitor, to ({}, {}, {} x {}).  Monitors: {}.",
+				from.x,
+				from.y,
+				from.w,
+				from.h,
+				to.x,
+				to.y,
+				to.w,
+				to.h,
+				crate::window_frame::monitors().iter().map(|m| format!("({}, {}, {} x {})", m.x, m.y, m.w, m.h)).collect::<Vec<_>>().join(", ")
+			));
+		}
+	}
+
 	/// Remembers the window's position and size while it is in its normal state.
 	fn track_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
 		let (outer, inner, maximized, minimized) = ctx.input(|i| {
 			let v = i.viewport();
 			(v.outer_rect, v.inner_rect, v.maximized.unwrap_or(false), v.minimized.unwrap_or(false))
 		});
-		let mut o = lock(&self.outcome);
+		self.place_window(ctx, frame, maximized, minimized);
+		// Not while it is being placed (its first frame is before it is shown, where it was created).
+		if self.opening_frames >= 3 && !maximized && !minimized {
+			let params = if PLACED_IN_PHYSICAL_PIXELS {
+				crate::window_frame::visible_rect(frame).map(|r| WindowParams { x: r.x, y: r.y, w: r.w, h: r.h })
+			} else {
+				outer.zip(inner).map(|(outer, inner)| WindowParams {
+					x: outer.min.x.round() as i32,
+					y: outer.min.y.round() as i32,
+					w: inner.width().round() as i32,
+					h: inner.height().round() as i32,
+				})
+			};
+			if params.is_some() {
+				lock(&self.outcome).params = params;
+			}
+		}
 		if !minimized {
-			o.maximized = maximized;
+			lock(&self.outcome).maximized = maximized;
 		}
-		if let (Some(outer), Some(inner), false, false) = (outer, inner, maximized, minimized) {
-			o.params = Some(WindowParams { x: outer.min.x.round() as i32, y: outer.min.y.round() as i32, w: inner.width().round() as i32, h: inner.height().round() as i32 });
-		}
-		drop(o);
 		self.hwnd = crate::window_frame::handle_number(frame);
 		// The dark title bar, from before the window is first shown until a few frames after.
 		if self.title_bar_frames < 3 && crate::window_frame::dark_title_bar(frame) {
 			self.title_bar_frames += 1;
-		}
-		// `-l`: the window's visible bounds, from the command line (on the first frames, once the window exists).
-		if let Some(r) = self.host.options.location {
-			if self.location_applied < 3 {
-				self.location_applied += 1;
-				crate::window_frame::set_visible_rect(frame, r);
-			}
 		}
 		// The window's visible bounds, for shortcuts that open a window in the same place (physical pixels).
 		if self.state_check.elapsed() > Duration::from_millis(250) {

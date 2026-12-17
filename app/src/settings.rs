@@ -87,8 +87,9 @@ pub struct Settings {
 	/// computer can reach it.  Each entry is `loopback`, `any` (all network interfaces), `nic:{network adapter id}`
 	/// (whatever addresses that adapter has at the time), or an IP address.
 	pub web_listen_interfaces: Vec<String>,
-	/// `appWindowParams`: the position and size of this build's window.  (The .NET build's `lastWindowParams` is its small
-	/// control window.)
+	/// `appWindowParams`: the position and size of this build's window: on Windows its visible bounds in physical pixels,
+	/// elsewhere its outer position and inner size in logical pixels (see gui::PLACED_IN_PHYSICAL_PIXELS).  (The .NET
+	/// build's `lastWindowParams` is its small control window.)
 	pub app_window: Option<WindowParams>,
 	/// `appWindowState`: what that window showed (see [`WindowState`]).
 	pub app_window_state: Option<WindowState>,
