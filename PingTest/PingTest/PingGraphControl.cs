@@ -25,6 +25,8 @@ namespace PingTracer
 		public static Pen penSuccessWorse = new Pen(brushSuccessWorse, 1);
 		public static Brush brushFailure = new SolidBrush(Color.FromArgb(255, 0, 0));
 		public static Pen penFailure = new Pen(brushFailure, 1);
+		public static Brush brushLateReply = new SolidBrush(Color.FromArgb(255, 140, 0));
+		public static Pen penLateReply = new Pen(brushLateReply, 1);
 		public static Brush brushText = new SolidBrush(Color.FromArgb(255, 255, 255));
 		public static Color colorBackground = Color.FromArgb(0, 0, 0);
 		public static Brush brushBackgroundBad = new SolidBrush(Color.FromArgb(35, 35, 0));
@@ -239,12 +241,21 @@ namespace PingTracer
 				writer.Write(p.startTime.ToString(csvTimeFormat, invariant));
 				writer.Write(',');
 				bool success = p.result == IPStatus.Success;
-				DateTime? received = success ? p.ReceivedTime : null;
+				DateTime? received = success || p.late ? p.ReceivedTime : null;
 				if (received.HasValue)
 					writer.Write(received.Value.ToString(csvTimeFormat, invariant));
 				if (success)
 				{
 					writer.Write(",Success,");
+					writer.Write(p.pingTime.ToString(invariant));
+					writer.Write(',');
+					if (received.HasValue)
+						writer.Write((p.measuredMicroseconds / 1000.0).ToString("0.000", invariant));
+				}
+				else if (p.late)
+				{
+					// Counted as timed out, but the reply did come, this long after it was sent.
+					writer.Write(",Late,");
 					writer.Write(p.pingTime.ToString(invariant));
 					writer.Write(',');
 					if (received.HasValue)
@@ -342,6 +353,7 @@ namespace PingTracer
 			int sum = 0;
 			int successCount = 0;
 			int completedCount = 0;
+			int lateCount = 0; // Timed out, but the reply came later.
 			long jitterSum = 0;
 			int jitterSamples = 0;
 			int previousTime = -1; // Response time of the previous ping, or -1 if it did not get a response.
@@ -372,15 +384,23 @@ namespace PingTracer
 					previousTime = last;
 				}
 				else
+				{
 					previousTime = -1;
+					if (p.late)
+						lateCount++;
+				}
 			}
 
 			// Jitter is the mean absolute difference between the response times of consecutive pings.
 			jitter = jitterSamples == 0 ? 0 : (int)Math.Round((double)jitterSum / jitterSamples);
 
 			decimal packetLoss = 0;
+			decimal lateShare = 0;
 			if (completedCount > 0)
+			{
 				packetLoss = ((completedCount - successCount) / (decimal)completedCount) * 100;
+				lateShare = (lateCount / (decimal)completedCount) * 100;
+			}
 
 			avg = sum == 0 || successCount == 0 ? 0 : (int)((double)sum / (double)successCount);
 			if (min == int.MaxValue)
@@ -493,8 +513,9 @@ namespace PingTracer
 					else
 					{
 						drawMyLine = true;
-						lineBrush = brushFailure;
-						linePen = penFailure;
+						// A timeout whose reply came later is drawn in its own color: it counts as timed out, but it was late, not lost.
+						lineBrush = p.late ? brushLateReply : brushFailure;
+						linePen = p.late ? penLateReply : penFailure;
 						if (height > settings.maxHeightOfPingTimeoutLine)
 							pStart.Y = height - settings.maxHeightOfPingTimeoutLine;
 						else
@@ -572,7 +593,12 @@ namespace PingTracer
 			if (scrollXOffset != 0 && settings.warnGraphNotLive)
 				statusStr += "NOT LIVE -" + scrollXOffset + ": ";
 			if (ShowPacketLoss)
+			{
 				statusStr += packetLoss.ToString("0.00") + "% ";
+				// Of the loss, the share whose replies came after the timeout: late, not lost.
+				if (lateCount > 0)
+					statusStr += "(" + lateShare.ToString("0.00") + "% late) ";
+			}
 
 			List<int> intVals = new List<int>();
 			if (ShowLastPing)
@@ -706,6 +732,8 @@ namespace PingTracer
 				PingLog pingLog = pings[i];
 				if (pingLog == null)
 					return "Waiting for response, Mouse ms: " + mouseMs;
+				if (pingLog.late)
+					return GetTimestamp(pingLog.startTime) + ": Timed out, late reply in " + pingLog.pingTime + " ms, Mouse ms: " + mouseMs;
 				if (pingLog.result != IPStatus.Success)
 					return GetTimestamp(pingLog.startTime) + ": " + pingLog.result.ToString() + ", Mouse ms: " + mouseMs;
 				return GetTimestamp(pingLog.startTime) + ": " + pingLog.pingTime + " ms, Mouse ms: " + mouseMs;

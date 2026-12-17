@@ -20,6 +20,10 @@ namespace PingTracer
 		/// Microseconds from sending the ping until this program was told the result, or 0 if that was not measured.  This is finer than <see cref="pingTime"/> but includes the delay before the program was notified.
 		/// </summary>
 		public int measuredMicroseconds;
+		/// <summary>
+		/// True if no reply had come by the timeout, so the ping was counted as timed out, but a reply arrived afterwards.  <see cref="result"/> stays <see cref="IPStatus.TimedOut"/>, and <see cref="pingTime"/> and <see cref="measuredMicroseconds"/> hold when the reply really came.
+		/// </summary>
+		public bool late;
 		public PingLog(DateTime startTime, short pingTime, IPStatus result)
 		{
 			this.startTime = startTime;

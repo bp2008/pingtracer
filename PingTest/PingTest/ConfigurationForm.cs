@@ -269,6 +269,7 @@ namespace PingTracer
 				cbStopMonitoringIntermediateHopsThatDoNotRepondToRegularPings.Checked = !cfg.monitorUnresponsiveHops;
 				UpdateRateLabel();
 				nudPingTimeout.Value = cfg.GetPingTimeoutMs();
+				nudLateReplyWait.Value = Math.Max(nudLateReplyWait.Minimum, Math.Min(nudLateReplyWait.Maximum, cfg.lateReplyWaitMs));
 				nudPingPayloadSize.Value = cfg.GetPingPayloadSizeBytes(mainForm != null ? mainForm.settings.pingPayloadSizeBytes : 32);
 
 				// Graph options
@@ -348,6 +349,7 @@ namespace PingTracer
 			}
 
 			cfg.pingTimeoutMs = (int)nudPingTimeout.Value;
+			cfg.lateReplyWaitMs = (int)nudLateReplyWait.Value;
 			cfg.pingPayloadSizeBytes = (int)nudPingPayloadSize.Value;
 
 			cfg.drawServerNames = cbAlwaysShowServerNames.Checked;
@@ -384,6 +386,7 @@ namespace PingTracer
 				cbReverseDNS.Checked,
 				trackBarRate.Value,
 				nudPingTimeout.Value,
+				nudLateReplyWait.Value,
 				nudPingPayloadSize.Value,
 				cbStopMonitoringIntermediateHopsThatDoNotRepondToRegularPings.Checked,
 				cbAlwaysShowServerNames.Checked,

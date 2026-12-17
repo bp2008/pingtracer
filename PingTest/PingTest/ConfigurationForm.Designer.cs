@@ -39,6 +39,9 @@
 			this.lblPingTimeout = new System.Windows.Forms.Label();
 			this.nudPingTimeout = new System.Windows.Forms.NumericUpDown();
 			this.lblPingTimeoutUnit = new System.Windows.Forms.Label();
+			this.lblLateReplyWait = new System.Windows.Forms.Label();
+			this.nudLateReplyWait = new System.Windows.Forms.NumericUpDown();
+			this.lblLateReplyWaitUnit = new System.Windows.Forms.Label();
 			this.lblPingPayload = new System.Windows.Forms.Label();
 			this.nudPingPayloadSize = new System.Windows.Forms.NumericUpDown();
 			this.lblPingPayloadUnit = new System.Windows.Forms.Label();
@@ -79,6 +82,7 @@
 			this.grpMonitoring.SuspendLayout();
 			((System.ComponentModel.ISupportInitialize)(this.trackBarRate)).BeginInit();
 			((System.ComponentModel.ISupportInitialize)(this.nudPingTimeout)).BeginInit();
+			((System.ComponentModel.ISupportInitialize)(this.nudLateReplyWait)).BeginInit();
 			((System.ComponentModel.ISupportInitialize)(this.nudPingPayloadSize)).BeginInit();
 			this.grpGraphOptions.SuspendLayout();
 			((System.ComponentModel.ISupportInitialize)(this.nudBadThreshold)).BeginInit();
@@ -226,6 +230,9 @@
 			this.grpMonitoring.Controls.Add(this.lblPingTimeout);
 			this.grpMonitoring.Controls.Add(this.nudPingTimeout);
 			this.grpMonitoring.Controls.Add(this.lblPingTimeoutUnit);
+			this.grpMonitoring.Controls.Add(this.lblLateReplyWait);
+			this.grpMonitoring.Controls.Add(this.nudLateReplyWait);
+			this.grpMonitoring.Controls.Add(this.lblLateReplyWaitUnit);
 			this.grpMonitoring.Controls.Add(this.lblPingPayload);
 			this.grpMonitoring.Controls.Add(this.nudPingPayloadSize);
 			this.grpMonitoring.Controls.Add(this.lblPingPayloadUnit);
@@ -377,6 +384,53 @@
 			this.lblPingTimeoutUnit.Size = new System.Drawing.Size(20, 13);
 			this.lblPingTimeoutUnit.TabIndex = 28;
 			this.lblPingTimeoutUnit.Text = "ms";
+			// 
+			// lblLateReplyWait
+			// 
+			this.lblLateReplyWait.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
+			this.lblLateReplyWait.AutoSize = true;
+			this.lblLateReplyWait.Location = new System.Drawing.Point(398, 91);
+			this.lblLateReplyWait.Name = "lblLateReplyWait";
+			this.lblLateReplyWait.Size = new System.Drawing.Size(70, 13);
+			this.lblLateReplyWait.TabIndex = 34;
+			this.lblLateReplyWait.Text = "Late replies:";
+			this.toolTip1.SetToolTip(this.lblLateReplyWait, "After a ping is shown as timed out, keep listening this much longer for its reply.\r\n" +
+        "A reply that arrives in that time is marked as late, with its real round trip time,\r\n" +
+        "so a late packet can be told apart from a lost one.  0 turns this off.\r\n" +
+        "Timeout plus this wait cannot exceed 30000 ms.");
+			// 
+			// nudLateReplyWait
+			// 
+			this.nudLateReplyWait.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
+			this.nudLateReplyWait.Increment = new decimal(new int[] {
+            1000,
+            0,
+            0,
+            0});
+			this.nudLateReplyWait.Location = new System.Drawing.Point(476, 88);
+			this.nudLateReplyWait.Maximum = new decimal(new int[] {
+            29900,
+            0,
+            0,
+            0});
+			this.nudLateReplyWait.Name = "nudLateReplyWait";
+			this.nudLateReplyWait.Size = new System.Drawing.Size(64, 20);
+			this.nudLateReplyWait.TabIndex = 35;
+			this.toolTip1.SetToolTip(this.nudLateReplyWait, "After a ping is shown as timed out, keep listening this much longer for its reply.\r\n" +
+        "A reply that arrives in that time is marked as late, with its real round trip time,\r\n" +
+        "so a late packet can be told apart from a lost one.  0 turns this off.\r\n" +
+        "Timeout plus this wait cannot exceed 30000 ms.");
+			this.nudLateReplyWait.ValueChanged += new System.EventHandler(this.AnyControl_Changed);
+			// 
+			// lblLateReplyWaitUnit
+			// 
+			this.lblLateReplyWaitUnit.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
+			this.lblLateReplyWaitUnit.AutoSize = true;
+			this.lblLateReplyWaitUnit.Location = new System.Drawing.Point(544, 91);
+			this.lblLateReplyWaitUnit.Name = "lblLateReplyWaitUnit";
+			this.lblLateReplyWaitUnit.Size = new System.Drawing.Size(20, 13);
+			this.lblLateReplyWaitUnit.TabIndex = 36;
+			this.lblLateReplyWaitUnit.Text = "ms";
 			//
 			// lblPingPayload
 			//
@@ -823,6 +877,7 @@
 			this.grpMonitoring.PerformLayout();
 			((System.ComponentModel.ISupportInitialize)(this.trackBarRate)).EndInit();
 			((System.ComponentModel.ISupportInitialize)(this.nudPingTimeout)).EndInit();
+			((System.ComponentModel.ISupportInitialize)(this.nudLateReplyWait)).EndInit();
 			((System.ComponentModel.ISupportInitialize)(this.nudPingPayloadSize)).EndInit();
 			this.grpGraphOptions.ResumeLayout(false);
 			this.grpGraphOptions.PerformLayout();
@@ -886,6 +941,9 @@
 		private System.Windows.Forms.Label lblPingTimeout;
 		private System.Windows.Forms.NumericUpDown nudPingTimeout;
 		private System.Windows.Forms.Label lblPingTimeoutUnit;
+		private System.Windows.Forms.Label lblLateReplyWait;
+		private System.Windows.Forms.NumericUpDown nudLateReplyWait;
+		private System.Windows.Forms.Label lblLateReplyWaitUnit;
 		private System.Windows.Forms.Label lblPingPayload;
 		private System.Windows.Forms.NumericUpDown nudPingPayloadSize;
 		private System.Windows.Forms.Label lblPingPayloadUnit;
