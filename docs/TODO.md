@@ -44,6 +44,35 @@ configuration list in a narrow pane's bar shrinking first, and the mouse's back 
 - Go through every screen side by side with the web interface for other differences in spacing, colors, fonts and
   states (disabled, hovered, pressed, focused).
 
+## Late replies: orange until a later timeout
+
+To do once the app is more stable. PingTracer 2.x got this in [pull request 77](https://github.com/bp2008/pingtracer/pull/77)
+(a "Late replies" setting under Ping Timeout); PingTracer 3 does not have it yet.
+
+A ping that misses its timeout is drawn red as lost, so a late packet cannot be told from a lost one. Instead:
+
+- At the ping timeout, draw the ping **orange** (and count it as a failure, as now), but keep waiting for its reply.
+- Only when a much later timeout expires with no reply does it turn **red**, lost for good.
+- If the reply does arrive, it stays orange and keeps its real round trip time (for the hover text, export and
+  statistics).
+- Late replies are outliers (often several seconds), so on the graphs they are **height-limited like red lost pings**:
+  drawn at the same capped height rather than on the response-time scale. The scale is therefore not linear all the
+  way up; a multi-second reply must not stretch the scale and flatten every other difference in response time.
+
+Starting points (December 2026):
+
+- `PingOutcomeKind` (`app/src/ping/mod.rs`) has only `Lost`, `EchoReply` and `TtlExpired`. Each `Pinger` (Windows'
+  IcmpSendEcho2, Linux ping sockets, the simulated network) is given one `timeout_ms` and resolves once; it would need
+  the longer wait passed to the OS and the result reported at the shorter timeout and again when the reply or the
+  longer timeout comes. The 2.x pull request decided "reply or timeout first" with one compare-exchange so a ping is
+  never recorded twice.
+- The record format (`app/src/storage/records.rs`), the graph renderer (`app/src/gui/graph/render.rs`, which already
+  hangs partial loss from the top of a column), the event log analyzer, the legend in `app/src/gui/dialogs.rs`, and
+  the web interface all need a late state. Orange is already the LIVE strip's paused flash, so check the two can be
+  told apart.
+- Decide the later timeout: a setting per configuration like 2.x's, or a fixed multiple of the ping timeout (2.x caps
+  the total at 30000 ms).
+
 ## Read-only web access for other computers
 
 Add a setting to the **Web & service** dialog that gives non-local connections a read-only view of PingTracer.
