@@ -600,7 +600,7 @@ impl GraphView {
 
 	fn row_name(&self, row: &render::Row, data: &DataStore, cfg: &Config) -> String {
 		let Some(s) = data.sessions.get(&row.sid) else { return String::new() };
-		if row.ttl == 0 {
+		if row.direct {
 			return s.meta.display_name.clone();
 		}
 		if row.unreached {
@@ -699,7 +699,7 @@ impl GraphView {
 				continue;
 			}
 			let font = FontId::proportional(12.0 * k);
-			let prefix = if row.ttl == 0 { String::new() } else { format!("{}  ", row.ttl) };
+			let prefix = if row.direct { String::new() } else { format!("{}  ", row.ttl) };
 			let others = row.votes.len().saturating_sub(1);
 			let others_text = if others > 0 { format!("  +{others}") } else { String::new() };
 			let measure = |t: &str| painter.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x;
@@ -741,7 +741,7 @@ impl GraphView {
 				clip.text(pos2(rect.right() - 4.0, y + plot_h - 1.0), Align2::RIGHT_BOTTOM, format!("{}", row.lo.round()), small, hex(0xc0c0c0));
 			}
 			// Where one traced route's rows end and the next one's begin.
-			if i > 0 && rows[i - 1].sid != row.sid && data.sessions.get(&rows[i - 1].sid).is_some_and(|s| s.meta.mode != "direct") {
+			if i > 0 && rows[i - 1].sid != row.sid && !rows[i - 1].direct {
 				let lh = (ppp.round().max(1.0)) / ppp;
 				painter.rect_filled(Rect::from_min_size(pos2(rect.left(), y - lh), vec2(w, lh)), 0.0, SESSION_BOUNDARY);
 			}
@@ -783,7 +783,7 @@ impl GraphView {
 		let y_dev = ((p.y - rect.top()) * ppp).floor() as i32;
 		let Some(row) = self.r.row_at(y_dev) else { return };
 		let Some(info) = self.r.cell_info(row, self.r.col_at_x(x_dev), data) else { return };
-		let title = if info.ttl == 0 {
+		let title = if info.direct {
 			info.session_name.clone()
 		} else if info.unreached {
 			format!("Hop {} and beyond: {} has not answered", info.ttl, info.target)
@@ -848,7 +848,7 @@ impl GraphView {
 								let (r, _) = ui.allocate_exact_size(vec2(9.0, 9.0), Sense::hover());
 								ui.painter().rect_filled(r, 1.0, c);
 							}
-							let dest = if info.is_destination && info.ttl != 0 { "  (destination)" } else { "" };
+							let dest = if info.is_destination && !info.direct { "  (destination)" } else { "" };
 							ui.label(egui::RichText::new(format!("{a}{dest}")).color(hex(0x8fd8ff)));
 							if !info.host.is_empty() {
 								ui.label(egui::RichText::new(&info.host).color(Color32::from_gray(170)));
@@ -962,8 +962,13 @@ impl GraphView {
 					continue;
 				}
 				let x = rect.left() + ((e.t - start) / ms).floor() as f32 / ppp;
-				let c = if e.kind == crate::gui::data::RouteKind::Addr { bars::c::MARKER } else { bars::c::DEST_MARKER };
-				let tri = 4.0;
+				let configured = e.kind == crate::gui::data::RouteKind::Host && e.value & crate::gui::data::HOST_CONFIGURED != 0;
+				let c = match e.kind {
+					crate::gui::data::RouteKind::Addr => bars::c::MARKER,
+					_ if configured => bars::c::HOST_MARKER,
+					_ => bars::c::DEST_MARKER,
+				};
+				let tri = if configured { 5.5 } else { 4.0 };
 				painter.add(egui::Shape::convex_polygon(
 					vec![pos2(x - tri, rect.top() + 1.0), pos2(x + tri + 1.0 / ppp, rect.top() + 1.0), pos2(x + 0.5 / ppp, rect.top() + 1.0 + tri * 1.5)],
 					c,
@@ -1040,7 +1045,7 @@ impl GraphView {
 					}
 					(v, c)
 				};
-				let name = if info.ttl == 0 {
+				let name = if info.direct {
 					info.session_name.clone()
 				} else if info.unreached {
 					"and beyond".into()
@@ -1049,7 +1054,7 @@ impl GraphView {
 				} else {
 					info.address.clone().unwrap_or_default()
 				};
-				rows.push((if info.ttl == 0 { String::new() } else { info.ttl.to_string() }, name, value, color));
+				rows.push((if info.direct { String::new() } else { info.ttl.to_string() }, name, value, color));
 			}
 			let time = format::column_range(c as f64 * ms, (c + 1) as f64 * ms, ms, crate::gui::conn::local_now_ms());
 			self.focus_tip = Some((Instant::now(), col, time, rows));

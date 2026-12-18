@@ -29,6 +29,8 @@ const RECENT_KEEP_MS: f64 = 120_000.0;
 pub const ADDR_NONE: u16 = 0xFFFF;
 pub const RTT_LOST: u16 = 0xFFFF;
 pub const FLAG_MULTI_ADDR: u8 = 1;
+/// In the value of a [`RouteKind::Host`] event: the configuration was edited.
+pub const HOST_CONFIGURED: i64 = 1;
 
 /// Aggregated statistics for [`CHUNK_COLS`] columns of one hop.
 #[derive(Clone)]
@@ -181,9 +183,44 @@ pub struct SessionMeta {
 	pub replied_ttls: Vec<u8>,
 	pub running: bool,
 	pub paused: bool,
+	/// The configuration's graph slot (from 1): the configuration's sessions are shown in this order.
+	pub slot: u32,
+	/// The hosts the slot had, oldest first (the last is the current one).
+	pub occupants: Vec<Occupant>,
+}
+
+/// A host that was in a graph slot, from a time on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Occupant {
+	pub since_ms: f64,
+	pub key: String,
+	/// "trace" or "direct".
+	pub mode: String,
+	pub display_name: String,
+	/// The change was an edit of the configuration.
+	pub configured: bool,
 }
 
 impl SessionMeta {
+	/// The host in the slot at a time.
+	pub fn occupant_at(&self, t: f64) -> Option<&Occupant> {
+		let i = self.occupants.partition_point(|o| o.since_ms <= t);
+		self.occupants.get(i.saturating_sub(1))
+	}
+
+	/// The name of the host in the slot at a time.
+	pub fn name_at(&self, t: f64) -> &str {
+		match self.occupant_at(t) {
+			Some(o) if self.occupants.len() > 1 && !o.display_name.is_empty() => &o.display_name,
+			_ => &self.display_name,
+		}
+	}
+
+	/// The slot had a traced route at some time (its rows are hops), though its host may be pinged directly now.
+	pub fn ever_traced(&self) -> bool {
+		self.mode == "trace" || self.occupants.iter().any(|o| o.mode == "trace")
+	}
+
 	pub fn from_json(v: &Value) -> SessionMeta {
 		let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
 		let f = |k: &str| v.get(k).and_then(Value::as_f64);
@@ -208,6 +245,22 @@ impl SessionMeta {
 			replied_ttls: v.get("repliedTtls").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|t| t as u8).collect()).unwrap_or_default(),
 			running: b("running"),
 			paused: b("paused"),
+			slot: f("slot").unwrap_or(0.0) as u32,
+			occupants: v
+				.get("occupants")
+				.and_then(Value::as_array)
+				.map(|a| {
+					a.iter()
+						.map(|o| Occupant {
+							since_ms: o.get("sinceMs").and_then(Value::as_f64).unwrap_or(0.0),
+							key: o.get("key").and_then(Value::as_str).unwrap_or("").to_string(),
+							mode: o.get("mode").and_then(Value::as_str).unwrap_or("").to_string(),
+							display_name: o.get("displayName").and_then(Value::as_str).unwrap_or("").to_string(),
+							configured: o.get("configured").and_then(Value::as_bool).unwrap_or(false),
+						})
+						.collect()
+				})
+				.unwrap_or_default(),
 		}
 	}
 }
@@ -233,6 +286,8 @@ pub enum RouteKind {
 	Dest,
 	/// The destination address changed; `value` is the address id.
 	Target,
+	/// Another host took the slot; `value` has [`HOST_CONFIGURED`] if the configuration was edited.
+	Host,
 	Other(String),
 }
 
@@ -567,6 +622,9 @@ impl DataStore {
 						s.update_targets();
 						self.sessions.insert(id, s);
 						self.order.push(id);
+						// A configuration's sessions in slot order (stable: those of other channels keep theirs).
+						let sessions = &self.sessions;
+						self.order.sort_by_key(|id| sessions.get(id).map_or(0, |s| s.meta.slot));
 					}
 					Some(s) => {
 						let end_changed = s.meta.end_ms != meta.end_ms;
@@ -613,6 +671,7 @@ impl DataStore {
 						"addr" => RouteKind::Addr,
 						"dest" => RouteKind::Dest,
 						"target" => RouteKind::Target,
+						"host" => RouteKind::Host,
 						other => RouteKind::Other(other.to_string()),
 					};
 					let ev = RouteEvent {

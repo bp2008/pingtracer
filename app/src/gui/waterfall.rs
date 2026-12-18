@@ -203,6 +203,8 @@ pub struct WfRow {
 	pub sid: u32,
 	pub ttl: u8,
 	pub dest: bool,
+	/// A host pinged directly (row 1 of a slot whose rows are not hops).
+	pub direct: bool,
 	pub unreached: bool,
 	pub silent: bool,
 	succ: u32,
@@ -646,7 +648,7 @@ impl Waterfall {
 		let s = data.sessions.get(&row.sid)?;
 		let st = combine(s, row.ttl, ms, a, b);
 		let addr = st.as_ref().map_or(ADDR_NONE, |x| x.addr);
-		let host = if row.ttl == 0 {
+		let host = if row.direct {
 			let m = &s.meta;
 			if !m.target.is_empty() && m.target != m.display_name { format!("{} [{}]", m.display_name, m.target) } else { m.display_name.clone() }
 		} else if row.unreached {
@@ -656,8 +658,8 @@ impl Waterfall {
 		} else {
 			s.hop_name(row.ttl).unwrap_or_else(|| "No reply".into())
 		};
-		let title = if row.ttl == 0 { host } else { format!("Hop {}{}: {}", row.ttl, if row.dest { " (destination)" } else { "" }, host) };
-		let group = (data.sessions_of(&self.channel).len() > 1 && row.ttl != 0).then(|| s.meta.display_name.clone());
+		let title = if row.direct { host } else { format!("Hop {}{}: {}", row.ttl, if row.dest { " (destination)" } else { "" }, host) };
+		let group = (data.sessions_of(&self.channel).len() > 1 && !row.direct).then(|| s.meta.display_name.clone());
 		let (value, bad) = match st {
 			None => ("No results".to_string(), false),
 			Some(st) if st.n == st.lost => {
@@ -682,10 +684,7 @@ impl Waterfall {
 
 /// The rows of a session for the columns of `ranges` (ms, lo, hi).
 fn session_rows(s: &Session, ranges: &[(i64, i64, i64)]) -> Vec<WfRow> {
-	let row = |ttl: u8, dest: bool, unreached: bool| WfRow { sid: s.id, ttl, dest, unreached, silent: false, succ: 0, last: f64::NEG_INFINITY, y0: 0, h: 0 };
-	if s.meta.mode == "direct" {
-		return vec![row(0, true, false)];
-	}
+	let row = |ttl: u8, dest: bool, unreached: bool| WfRow { sid: s.id, ttl, dest, direct: false, unreached, silent: false, succ: 0, last: f64::NEG_INFINITY, y0: 0, h: 0 };
 	let mut max_ttl = 0u8;
 	let cc = CHUNK_COLS as i64;
 	for &(ms, lo, hi) in ranges {
@@ -699,6 +698,10 @@ fn session_rows(s: &Session, ranges: &[(i64, i64, i64)]) -> Vec<WfRow> {
 				}
 			}
 		}
+	}
+	// A host pinged directly is in row 1; but where the slot had a traced route in view, its rows are hops.
+	if s.meta.mode == "direct" && !(s.meta.ever_traced() && max_ttl > 1) {
+		return vec![WfRow { direct: true, ..row(1, true, false) }];
 	}
 	let dest = s.meta.dest_ttl;
 	let last = if dest > 0 { dest } else { max_ttl };

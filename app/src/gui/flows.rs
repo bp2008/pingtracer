@@ -288,7 +288,7 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, model: &Model, data: &DataStore, cfg:
 				clip.rect_stroke(lamp, 2.0, Stroke::new(1.0, Color32::from_gray(80).gamma_multiply(alpha)), egui::StrokeKind::Inside);
 			}
 			Some(s) => {
-				let ttl = if s.meta.mode == "trace" { if s.meta.dest_ttl > 0 { s.meta.dest_ttl } else { s.replied_ttls.iter().copied().max().unwrap_or(0) } } else { 0 };
+				let ttl = if s.meta.mode == "trace" { if s.meta.dest_ttl > 0 { s.meta.dest_ttl } else { s.replied_ttls.iter().copied().max().unwrap_or(0) } } else { 1 };
 				let (c, lost) = super::graph::lamp(s.recent_health(ttl, now), cfg);
 				let red = if lost > 0.0 { (lost * 12.0).max(2.4).min(12.0) } else { 0.0 };
 				clip.rect_filled(lamp, 2.0, c.gamma_multiply(alpha));

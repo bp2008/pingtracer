@@ -21,7 +21,7 @@ export const KIND_EMPTY = 0, KIND_DATA = 1, KIND_OUTSIDE = 2, KIND_LOST = 3;
 export const STATE_KIND_MASK = 3;
 export const STATE_STRIP_SHIFT = 2; // 4 bits: address palette index + 1 (0 = no address)
 export const STATE_DIM = 64; // strip drawn dimmed (multi-address column, odd absolute column)
-export const STATE_MARKER_SHIFT = 7; // 2 bits: 0 none, 1 hop address change, 2 destination change
+export const STATE_MARKER_SHIFT = 7; // 2 bits: 0 none, 1 hop address change, 2 route change, 3 host change by an edit
 export const STATE_LEVEL_SHIFT = 9; // 2 bits: 0 good, 1 bad, 2 worse (bar color)
 
 export function rgb(r, g, b) { return ((0xFF << 24) | (b << 16) | (g << 8) | r) >>> 0; }
@@ -51,6 +51,8 @@ export const C = {
 	separator: rgb(48, 48, 58),
 	marker: rgb(0, 200, 255),
 	destMarker: rgb(230, 0, 230),
+	// A change of host made by editing the configuration (a solid line, where other markers are dashed).
+	hostMarker: rgb(255, 140, 255),
 };
 const RANGE_DIM = 0.42;
 const BAR_COLORS = [C.good, C.bad, C.worse];
@@ -122,6 +124,7 @@ void main()
 		return;
 	}
 	int marker = (st >> ${STATE_MARKER_SHIFT}) & 3;
+	if (marker == 3) { o = ${glColor(C.hostMarker)}; return; }
 	if (marker != 0 && ((y - uStrip) / uDash) % 2 == 0) { o = marker == 1 ? ${glColor(C.marker)} : ${glColor(C.destMarker)}; return; }
 	if (kind == ${KIND_OUTSIDE}) { o = (x + uHatchOff + uH - 1 - int(gl_FragCoord.y)) % uHatchP < uHatchW ? ${glColor(C.outsideHatch)} : ${glColor(C.outside)}; return; }
 	if (kind == ${KIND_LOST}) { o = ${glColor(C.lost)}; return; }
@@ -425,7 +428,7 @@ export class CpuBars
 			const pi = (st >> STATE_STRIP_SHIFT) & 15;
 			s.strip[x] = (kind === KIND_DATA || kind === KIND_LOST) && pi !== 0 ? ((st & STATE_DIM) ? ADDRESS_PALETTE_DIM : ADDRESS_PALETTE)[(pi - 1) & 7] : C.bg;
 			const marker = (st >> STATE_MARKER_SHIFT) & 3;
-			s.marker[x] = marker === 1 ? C.marker : marker === 2 ? C.destMarker : 0;
+			s.marker[x] = marker === 1 ? C.marker : marker === 2 ? C.destMarker : marker === 3 ? C.hostMarker : 0;
 			s.empty[x] = 0;
 			s.solid[x] = 0;
 			if (kind === KIND_OUTSIDE) s.solid[x] = C.outside;
@@ -529,8 +532,9 @@ export class CpuBars
 		{
 			const m = marker[x];
 			if (m === 0) continue;
+			const solid = m === C.hostMarker;
 			for (let y = plotTop; y < plotBottom; y++)
-				if ((((y - plotTop) / dash) | 0) % 2 === 0) px[(top + y) * w + x] = m;
+				if (solid || (((y - plotTop) / dash) | 0) % 2 === 0) px[(top + y) * w + x] = m;
 		}
 	}
 

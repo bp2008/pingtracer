@@ -1,4 +1,4 @@
-//! A configuration's saved data on disk, format version 5 (see `docs/storage.md`): full-resolution day files and
+//! A configuration's saved data on disk, format version 6 (see `docs/storage.md`): full-resolution day files and
 //! summary files of three resolutions, in the configuration's data directory.
 //!
 //! Nothing of the history is held in memory but an index of the files' frames (their time ranges and places), the hosts'
@@ -25,8 +25,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const DAY_MS: i64 = 86_400_000;
-pub const RAW_EXTENSION: &str = "ptrc";
-pub const SUMMARY_EXTENSION: &str = "pts";
+pub const RAW_EXTENSION: &str = "ptday";
+pub const SUMMARY_EXTENSION: &str = "ptsum";
+/// The extensions of version 5 files (converted when found).
+pub const V5_RAW_EXTENSION: &str = "ptrc";
+pub const V5_SUMMARY_EXTENSION: &str = "pts";
 /// How long 1-minute and 15-minute summaries are kept (at least; whole files are deleted).
 pub const KEEP_1M_MS: i64 = 31 * DAY_MS;
 pub const KEEP_15M_MS: i64 = 366 * DAY_MS;
@@ -104,22 +107,39 @@ impl Tier {
 	}
 
 	/// The tier and the period start of a file name this store writes.
-	fn parse_file_name(name: &str) -> Option<(Tier, i64)> {
+	pub fn parse_file_name(name: &str) -> Option<(Tier, i64)> {
+		Self::parse_name(name, RAW_EXTENSION, SUMMARY_EXTENSION)
+	}
+
+	/// The tier and period start of a version 5 file's name.
+	pub fn parse_v5_file_name(name: &str) -> Option<(Tier, i64)> {
+		Self::parse_name(name, V5_RAW_EXTENSION, V5_SUMMARY_EXTENSION)
+	}
+
+	fn parse_name(name: &str, raw_ext: &str, summary_ext: &str) -> Option<(Tier, i64)> {
 		let lower = name.to_ascii_lowercase();
 		let (stem, ext) = lower.rsplit_once('.')?;
 		let num = |s: &str| -> Option<u32> { (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten() };
 		let parts: Vec<&str> = stem.split('-').collect();
-		match (ext, parts.as_slice()) {
-			("ptrc", ["raw", y, m, d]) if y.len() == 4 && m.len() == 2 && d.len() == 2 => {
-				let (y, m, d) = (num(y)? as i32, num(m)?, num(d)?);
-				((1..=12).contains(&m) && (1..=31).contains(&d)).then(|| (Tier::Raw, local_noon(y, m, d)))
-			}
-			("pts", ["1m", y, m]) if y.len() == 4 && m.len() == 2 => {
+		if ext == raw_ext {
+			return match parts.as_slice() {
+				["raw", y, m, d] if y.len() == 4 && m.len() == 2 && d.len() == 2 => {
+					let (y, m, d) = (num(y)? as i32, num(m)?, num(d)?);
+					((1..=12).contains(&m) && (1..=31).contains(&d)).then(|| (Tier::Raw, local_noon(y, m, d)))
+				}
+				_ => None,
+			};
+		}
+		if ext != summary_ext {
+			return None;
+		}
+		match parts.as_slice() {
+			["1m", y, m] if y.len() == 4 && m.len() == 2 => {
 				let (y, m) = (num(y)? as i32, num(m)?);
 				(1..=12).contains(&m).then(|| (Tier::M1, utc_ms(y, m, 1)))
 			}
-			("pts", ["15m", y]) if y.len() == 4 => Some((Tier::M15, utc_ms(num(y)? as i32, 1, 1))),
-			("pts", ["1h"]) => Some((Tier::H1, 0)),
+			["15m", y] if y.len() == 4 => Some((Tier::M15, utc_ms(num(y)? as i32, 1, 1))),
+			["1h"] => Some((Tier::H1, 0)),
 			_ => None,
 		}
 	}
@@ -272,16 +292,19 @@ impl FileEntry {
 /// A route event read from a summary file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoredEvent {
+	/// The slot, and the host that was in it.
+	pub slot: u32,
 	pub key: String,
 	pub mode: SessionMode,
+	pub display_name: String,
 	pub time: i64,
 	pub kind: RouteEventKind,
 	pub ttl: u8,
 	/// The address (HopAddress and Target events).
 	pub ip: Option<IpAddr>,
 	pub host_name: String,
-	/// The previous destination hop (DestinationTtl events).
-	pub previous_ttl: u8,
+	/// The previous destination hop (DestinationTtl events), or the flags (Host events).
+	pub value: u16,
 	pub initial: bool,
 }
 
@@ -317,19 +340,12 @@ impl Cached {
 	}
 }
 
-/// A summary frame's statistics added up per series, in bucket order: what a query with columns so wide that the frame
-/// lies in one of them takes from it (a daily 1-hour frame, in columns of a day or more).  Only numbers (hosts by a hash
-/// of their key, addresses by an id of [`ADDRS`]), about 50 bytes a series, so that the cache holds decades of them.
+/// A summary frame's statistics added up per slot and row: what a query with columns so wide that the frame lies in one
+/// of them takes from it (a daily 1-hour frame, in columns of a day or more).  Only numbers (addresses by an id of
+/// [`ADDRS`]), about 50 bytes a series, so that the cache holds decades of them.
 pub struct FrameTotals {
-	/// (hash of the host's key and mode, TTL, statistics with an address id of [`ADDRS`]).
-	series: Vec<(u64, u8, Stats)>,
-}
-
-fn host_hash(key: &str, mode: SessionMode) -> u64 {
-	use std::hash::{Hash, Hasher};
-	let mut h = std::collections::hash_map::DefaultHasher::new();
-	(key, mode).hash(&mut h);
-	h.finish()
+	/// (slot, row, statistics with an address id of [`ADDRS`]).
+	series: Vec<(u32, u8, Stats)>,
 }
 
 /// The addresses that frame totals name, shared by all of them.  Grows with the distinct addresses (and names) met.
@@ -337,8 +353,7 @@ static ADDRS: std::sync::LazyLock<Mutex<AddrTable>> = std::sync::LazyLock::new(|
 
 impl FrameTotals {
 	fn of(b: &SummaryBatch, from: i64, to: i64) -> FrameTotals {
-		let hashes: Vec<u64> = b.hosts.iter().map(|h| host_hash(&h.key, h.mode)).collect();
-		let mut series = Vec::with_capacity(b.series.len());
+		let mut series: Vec<(u32, u8, Stats)> = Vec::with_capacity(b.series.len());
 		for s in &b.series {
 			let mut total = Stats::default();
 			for (i, st) in &s.buckets {
@@ -353,7 +368,12 @@ impl FrameTotals {
 			if let Some(a) = b.addrs.get(total.addr as usize) {
 				total.addr = lock(&ADDRS).id(a.ip, Some(&a.host));
 			}
-			series.push((hashes[s.host], s.ttl, total));
+			// Hosts that shared a slot during the frame (it changed hands) add up in it.
+			let slot = b.hosts[s.host].slot;
+			match series.iter_mut().find(|x| x.0 == slot && x.1 == s.ttl) {
+				Some(x) => x.2.merge(&total),
+				None => series.push((slot, s.ttl, total)),
+			}
 		}
 		FrameTotals { series }
 	}
@@ -443,11 +463,11 @@ impl Cache {
 #[derive(Default)]
 struct Inner {
 	files: Vec<FileEntry>,
-	/// By (key, mode); in the order hosts were first seen.
+	/// By host and slot; in the order they were first seen.
 	catalog: Vec<CatalogEntry>,
 	/// What the catalogs in each tier's files say of each host, and when that was written: a tier's files get a catalog
 	/// only when they would learn something from it.
-	tier_descs: [HashMap<(String, SessionMode), (HostDesc, i64)>; 4],
+	tier_descs: [HashMap<HostId, (HostDesc, i64)>; 4],
 	events: Vec<StoredEvent>,
 	/// Resolved frames per tier, ordered by start (see "Coverage" above): (file index, frame).
 	resolved: [Option<Arc<Vec<(usize, FrameInfo)>>>; 4],
@@ -459,8 +479,8 @@ struct Inner {
 }
 
 /// Where a host's records are in a decoded frame.
-fn host_index(hosts: &[HostDesc], key: &str, mode: SessionMode) -> Option<usize> {
-	hosts.iter().position(|h| h.key == key && h.mode == mode)
+fn host_index(hosts: &[HostDesc], d: &HostDesc) -> Option<usize> {
+	hosts.iter().position(|h| h.same(d))
 }
 
 pub struct ConfigStore {
@@ -478,7 +498,7 @@ pub struct ConfigStore {
 	pub fail_after: std::sync::atomic::AtomicI64,
 }
 
-/// Columns of statistics read from disk for one host.  Addresses are indexes into `addrs`.
+/// Columns of statistics read from disk for one slot, by row.  Addresses are indexes into `addrs`.
 #[derive(Default, Debug)]
 pub struct DiskColumns {
 	pub addrs: Vec<AddrEntry>,
@@ -524,7 +544,7 @@ impl ConfigStore {
 		}
 		entries.sort_by_key(|f| (f.tier, f.period_t));
 		let mut catalog: Vec<CatalogEntry> = Vec::new();
-		let mut tier_descs: [HashMap<(String, SessionMode), (HostDesc, i64)>; 4] = Default::default();
+		let mut tier_descs: [HashMap<HostId, (HostDesc, i64)>; 4] = Default::default();
 		let mut events = Vec::new();
 		let mut problems = Vec::new();
 		for f in entries.iter_mut().filter(|f| f.tier != Tier::Raw) {
@@ -581,19 +601,24 @@ impl ConfigStore {
 		lock(&self.inner).catalog.clone()
 	}
 
-	/// The catalog, with the hosts of `wanted` brought up to date from the data: each one's description and last-seen
-	/// time from the newest frame that has data of it.  (Catalogs are written only when a description changes, so the
-	/// data frames are what tell when a host last had data.)  Frames are read newest first, each time span from its
-	/// coarsest tier (one frame a day once rolled up), until every wanted host is found, but never frames that end
-	/// before `floor` or before what the catalog already tells of a host.
-	pub fn hosts_seen(&self, wanted: &[(String, SessionMode)], floor: i64) -> Vec<CatalogEntry> {
-		let mut catalog = self.catalog();
-		let mut left: Vec<(&str, SessionMode, i64)> = wanted
-			.iter()
-			.filter_map(|(k, m)| catalog.iter().find(|e| &e.desc.key == k && e.desc.mode == *m).map(|e| (k.as_str(), *m, e.last_seen.max(floor))))
-			.collect();
+	/// Every slot's newest host, brought up to date from the data: its description and last-seen time from the newest
+	/// frame that has data in the slot.  (Catalogs are written only when a description changes, so the data frames are
+	/// what tell when a slot last had data, and which of its hosts that was.)  Frames are read newest first, each time span
+	/// from its coarsest tier (one frame a day once rolled up), until every slot is found, but never frames that end
+	/// before what the catalog already tells of a slot.  Ordered by slot.
+	pub fn slots_seen(&self) -> Vec<CatalogEntry> {
+		let mut best: BTreeMap<u32, CatalogEntry> = BTreeMap::new();
+		for e in self.catalog().into_iter().filter(|e| e.desc.slot > 0) {
+			match best.get(&e.desc.slot) {
+				Some(b) if (b.last_seen, b.written) >= (e.last_seen, e.written) => {}
+				_ => {
+					best.insert(e.desc.slot, e);
+				}
+			}
+		}
+		let mut left: Vec<(u32, i64)> = best.iter().map(|(s, e)| (*s, e.last_seen)).collect();
 		if left.is_empty() {
-			return catalog;
+			return best.into_values().collect();
 		}
 		let frames: Vec<(PathBuf, FrameInfo)> = {
 			let mut inner = lock(&self.inner);
@@ -618,7 +643,7 @@ impl ConfigStore {
 		};
 		let mut files: HashMap<PathBuf, Option<File>> = HashMap::new();
 		for (path, info) in frames {
-			left.retain(|l| info.header.to > l.2);
+			left.retain(|l| info.header.to > l.1);
 			if left.is_empty() {
 				break;
 			}
@@ -631,20 +656,29 @@ impl ConfigStore {
 					b.series.iter().filter_map(|s| s.buckets.last().map(|(i, _)| (s.host, b.span(*i, info.header.from, info.header.to).1))).collect(),
 				),
 			};
-			let mut seen: HashMap<usize, i64> = HashMap::new();
+			// The newest host with data in each slot of the frame.
+			let mut seen: HashMap<u32, (i64, usize)> = HashMap::new();
 			for (h, t) in ends {
-				let e = seen.entry(h).or_insert(t);
-				*e = (*e).max(t);
-			}
-			for (h, t) in seen {
 				let Some(desc) = hosts.get(h) else { continue };
-				if let Some(i) = left.iter().position(|l| l.0 == desc.key && l.1 == desc.mode) {
+				let e = seen.entry(desc.slot).or_insert((t, h));
+				if t > e.0 {
+					*e = (t, h);
+				}
+			}
+			for (slot, (t, h)) in seen {
+				if let Some(i) = left.iter().position(|l| l.0 == slot) {
 					left.swap_remove(i);
-					merge_catalog(&mut catalog, desc.clone(), t, info.header.to);
+					let desc = hosts[h].clone();
+					let written = info.header.to;
+					let entry = match best.get(&slot).filter(|b| b.desc.same(&desc)) {
+						Some(b) => CatalogEntry { desc: b.desc.merged(&desc), last_seen: b.last_seen.max(t), written },
+						None => CatalogEntry { desc, last_seen: t, written },
+					};
+					best.insert(slot, entry);
 				}
 			}
 		}
-		catalog
+		best.into_values().collect()
 	}
 
 	pub fn events(&self) -> Vec<StoredEvent> {
@@ -825,14 +859,14 @@ impl ConfigStore {
 		by_file.into_iter().map(|(i, v)| (inner.files[i].path.clone(), v)).collect()
 	}
 
-	/// Reads one host's statistics for columns of `ms` starting at column `start_col`, from the data before `before`
+	/// Reads one slot's statistics, by row, for columns of `ms` starting at column `start_col`, from the data before `before`
 	/// (the part the session holds in memory is not read).
 	///
 	/// The tiers are tried in the order of [`tier_preference`]; each answers for the time its frames cover that no tier
 	/// before it answered for.  A ping, or a summary bucket no wider than a column, goes into the column holding it (its
 	/// middle); a bucket wider than the columns goes into each column whose middle it holds.  Either only where that time
 	/// is still unanswered.  A frame that cannot be read answers for nothing, so the next tier answers for its time.
-	pub fn query(&self, key: &str, mode: SessionMode, start_col: i64, ms: i64, cols: usize, before: i64) -> DiskColumns {
+	pub fn query(&self, slot: u32, start_col: i64, ms: i64, cols: usize, before: i64) -> DiskColumns {
 		let mut out = DiskColumns::default();
 		if ms <= 0 || cols == 0 {
 			return out;
@@ -845,7 +879,6 @@ impl ConfigStore {
 		let mut ip_ids: HashMap<IpAddr, u32> = HashMap::new();
 		// Address ids of [`ADDRS`] -> of `out`.
 		let mut shared_ids: HashMap<u32, u32> = HashMap::new();
-		let hash = host_hash(key, mode);
 		let mut remaining: Intervals = vec![(t0, t1)];
 		for &tier in tier_preference(ms) {
 			if remaining.is_empty() {
@@ -874,7 +907,7 @@ impl ConfigStore {
 						if !(0..cols as i64).contains(&c) {
 							continue;
 						}
-						for (_, ttl, st) in t.series.iter().filter(|s| s.0 == hash) {
+						for (_, ttl, st) in t.series.iter().filter(|s| s.0 == slot) {
 							let mut st = *st;
 							if st.addr != NO_ADDR {
 								st.addr = *shared_ids.entry(st.addr).or_insert_with(|| {
@@ -893,9 +926,11 @@ impl ConfigStore {
 					read.push((info.header.from, info.header.to));
 					match d {
 						Decoded::Raw(b) => {
-							let Some(h) = host_index(&b.hosts, key, mode) else { continue };
+							if !b.hosts.iter().any(|h| h.slot == slot) {
+								continue;
+							}
 							let map = map_addrs(&b.addrs, &mut ip_ids, &mut out.addrs);
-							for s in b.series.iter().filter(|s| s.host == h) {
+							for s in b.series.iter().filter(|s| b.hosts[s.host].slot == slot) {
 								let col = out.hops.entry(s.ttl).or_insert_with(|| vec![Stats::default(); cols]);
 								for p in &s.pings {
 									if p.time >= info.header.from && p.time < info.header.to && point_in(&remaining, p.time) {
@@ -906,9 +941,11 @@ impl ConfigStore {
 							}
 						}
 						Decoded::Summary(b) => {
-							let Some(h) = host_index(&b.hosts, key, mode) else { continue };
+							if !b.hosts.iter().any(|h| h.slot == slot) {
+								continue;
+							}
 							let map = map_addrs(&b.addrs, &mut ip_ids, &mut out.addrs);
-							for s in b.series.iter().filter(|s| s.host == h) {
+							for s in b.series.iter().filter(|s| b.hosts[s.host].slot == slot) {
 								let col = out.hops.entry(s.ttl).or_insert_with(|| vec![Stats::default(); cols]);
 								for (i, st) in &s.buckets {
 									let (bs, be) = b.span(*i, info.header.from, info.header.to);
@@ -930,6 +967,32 @@ impl ConfigStore {
 		}
 		out.hops.retain(|_, v| v.iter().any(|s| !s.is_empty()));
 		out
+	}
+
+	/// The pings (full resolution) or pings counted (summaries) of a tier's frames that lie within `set`.
+	pub fn count_pings(&self, tier: Tier, set: &[(i64, i64)]) -> u64 {
+		let mut n = 0u64;
+		for (path, frames) in self.frames_in(tier, set) {
+			let Ok(file) = File::open(&path) else { continue };
+			let fid = file_id(&path);
+			for info in frames.iter().filter(|f| contains(set, f.header.from, f.header.to) || f.header.from == f.header.to) {
+				let (from, to) = (info.header.from, info.header.to);
+				n += match self.decode(fid, &file, info) {
+					Some(Decoded::Raw(b)) => b.series.iter().map(|s| s.pings.iter().filter(|p| p.time >= from && p.time < to).count() as u64).sum::<u64>(),
+					Some(Decoded::Summary(b)) => b
+						.series
+						.iter()
+						.flat_map(|s| s.buckets.iter().filter(|(i, _)| {
+							let (bs, be) = b.span(*i, from, to);
+							be > bs
+						}))
+						.map(|(_, st)| st.n as u64)
+						.sum::<u64>(),
+					None => 0,
+				};
+			}
+		}
+		n
 	}
 
 	/// Every frame of the full-resolution files that overlaps [t0, t1), decoded (for opening a day and for repairs).
@@ -1028,18 +1091,18 @@ impl ConfigStore {
 			inner.resolved[tier as usize] = None;
 			inner.coverage[tier as usize] = None;
 		}
-		for f in frames {
-			let h = frame::parse_header(f).expect("frames are built by encode_frame");
+		let appender = inner.appenders.get_mut(&path).unwrap();
+		let infos = match appender.append_all(&frames.iter().map(|f| f.as_slice()).collect::<Vec<_>>()) {
+			Ok(i) => i,
+			Err(e) => {
+				// Opened again (and checked) before the next append.
+				inner.appenders.remove(&path);
+				return Err(e);
+			}
+		};
+		for info in infos {
+			let h = info.header;
 			debug_assert!(h.kind == FRAME_CATALOG || h.kind == FRAME_EVENTS || (h.from >= period_start && h.to <= period_end));
-			let appender = inner.appenders.get_mut(&path).unwrap();
-			let info = match appender.append(f) {
-				Ok(i) => i,
-				Err(e) => {
-					// Opened again (and checked) before the next append.
-					inner.appenders.remove(&path);
-					return Err(e);
-				}
-			};
 			let len = info.end();
 			if let Some(fe) = inner.files.iter_mut().find(|fe| fe.path == path) {
 				fe.size = len;
@@ -1064,6 +1127,11 @@ impl ConfigStore {
 				s <= now && now < e
 			})
 		});
+	}
+
+	/// Appends data frames already encoded, all of one file's period (conversion of older data).
+	pub fn append_encoded(&self, tier: Tier, from: i64, frames: &[Vec<u8>]) -> io::Result<()> {
+		self.append(tier, from, frames)
 	}
 
 	pub fn append_raw(&self, from: i64, to: i64, batch: &RawBatch) -> io::Result<()> {
@@ -1159,7 +1227,7 @@ impl ConfigStore {
 		{
 			let inner = lock(&self.inner);
 			let known = &inner.tier_descs[tier as usize];
-			seen.retain(|(d, _)| !known.get(&(d.key.clone(), d.mode)).is_some_and(|(k, _)| k.covers(d)));
+			seen.retain(|(d, _)| !known.get(&d.id()).is_some_and(|(k, _)| k.covers(d)));
 		}
 		self.append_catalog_in(tier, to - 1, &seen)
 	}
@@ -1397,7 +1465,7 @@ fn resolved(inner: &mut Inner, tier: Tier) -> Arc<Vec<(usize, FrameInfo)>> {
 }
 
 fn merge_catalog(catalog: &mut Vec<CatalogEntry>, desc: HostDesc, last_seen: i64, written: i64) {
-	match catalog.iter_mut().find(|e| e.desc.key == desc.key && e.desc.mode == desc.mode) {
+	match catalog.iter_mut().find(|e| e.desc.same(&desc)) {
 		Some(e) => {
 			e.last_seen = e.last_seen.max(last_seen);
 			if written >= e.written {
@@ -1410,14 +1478,14 @@ fn merge_catalog(catalog: &mut Vec<CatalogEntry>, desc: HostDesc, last_seen: i64
 }
 
 /// Records that a tier's catalogs describe a host as `d` (as of `written`).
-fn note_tier_desc(known: &mut HashMap<(String, SessionMode), (HostDesc, i64)>, d: &HostDesc, written: i64) {
-	match known.get_mut(&(d.key.clone(), d.mode)) {
+fn note_tier_desc(known: &mut HashMap<HostId, (HostDesc, i64)>, d: &HostDesc, written: i64) {
+	match known.get_mut(&d.id()) {
 		Some(e) => {
 			e.0 = if written >= e.1 { e.0.merged(d) } else { d.merged(&e.0) };
 			e.1 = e.1.max(written);
 		}
 		None => {
-			known.insert((d.key.clone(), d.mode), (d.clone(), written));
+			known.insert(d.id(), (d.clone(), written));
 		}
 	}
 }
@@ -1427,13 +1495,25 @@ fn stored_events(b: &EventBatch) -> Vec<StoredEvent> {
 		.iter()
 		.filter_map(|e| {
 			let h = b.hosts.get(e.host)?;
-			let (ip, host_name, previous_ttl) = if e.kind == RouteEventKind::DestinationTtl {
-				(None, String::new(), e.value as u8)
-			} else {
+			let (ip, host_name, value) = if e.kind.has_address() {
 				let a = b.addrs.get(e.value as usize)?;
 				(Some(a.ip), a.host.clone(), 0)
+			} else {
+				(None, String::new(), e.value as u16)
 			};
-			Some(StoredEvent { key: h.key.clone(), mode: h.mode, time: e.time, kind: e.kind, ttl: e.ttl, ip, host_name, previous_ttl, initial: e.initial })
+			Some(StoredEvent {
+				slot: h.slot,
+				key: h.key.clone(),
+				mode: h.mode,
+				display_name: h.display_name.clone(),
+				time: e.time,
+				kind: e.kind,
+				ttl: e.ttl,
+				ip,
+				host_name,
+				value,
+				initial: e.initial,
+			})
 		})
 		.collect()
 }
@@ -1481,7 +1561,7 @@ fn add_span(cols: &mut [Stats], start_col: i64, ms: i64, s: i64, e: i64, st: &St
 
 // ----- Building summaries -----
 
-/// Combines pings or buckets into buckets, keyed by host and TTL, with addresses as IPs.
+/// Combines pings or buckets into buckets, keyed by host (in its slot) and row, with addresses as IPs.
 #[derive(Default)]
 pub struct Accumulator {
 	hosts: Vec<HostDesc>,
@@ -1493,7 +1573,7 @@ pub struct Accumulator {
 impl Accumulator {
 	/// Registers a host (its latest description wins) and returns its index for [`add_ping`](Self::add_ping).
 	pub fn host(&mut self, d: &HostDesc) -> usize {
-		match host_index(&self.hosts, &d.key, d.mode) {
+		match host_index(&self.hosts, d) {
 			Some(i) => {
 				if self.hosts[i] != *d {
 					self.hosts[i] = d.clone();

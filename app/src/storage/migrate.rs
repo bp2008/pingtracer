@@ -1,12 +1,14 @@
-//! Converts a configuration's version 4 segment files (one per host, run and day) into version 5 files (see
+//! Converts a configuration's version 4 segment files (one per host, run and day) into version 6 files (see
 //! `docs/storage.md`), a local day at a time: the day's full-resolution frames and 1-minute summaries are written, read back
-//! and counted, and only then are the day's old files deleted.  Run it with the configuration's run lock held.
+//! and counted, and only then are the day's old files deleted.  The hosts get slots by when their segments were recorded
+//! (see [`super::convert`]).  Run it with the configuration's run lock held.
 //!
 //! An interruption (a crash, a full disk) leaves the old files of the unfinished day in place; the next attempt writes
 //! that day again, and the frames written the first time are ignored where the new ones overlap them (see "Coverage" in
 //! [`super::store`]), so nothing is counted twice.
 
 use super::codec::*;
+use super::convert::{Activity, Hints, SlotPlan, assign_event_batch, assign_raw};
 use super::data_file;
 use super::reader;
 use super::records::*;
@@ -22,6 +24,8 @@ struct Segment {
 	path: PathBuf,
 	start: i64,
 	end: i64,
+	key: String,
+	mode: super::session::SessionMode,
 }
 
 pub struct Migrated {
@@ -64,16 +68,38 @@ impl Host {
 	}
 }
 
-pub fn migrate(directory: &Path, config_guid: &str, store: &ConfigStore, now: i64, log: &dyn Fn(String)) -> Migrated {
+pub fn migrate(directory: &Path, config_guid: &str, store: &ConfigStore, hints: &Hints, now: i64, log: &dyn Fn(String)) -> Migrated {
 	let mut result = Migrated { days: 0, files: 0, pings: 0, failed_days: 0 };
 	let mut segments: Vec<Segment> = v4_segments(directory, config_guid)
 		.into_iter()
-		.filter_map(|p| data_file::describe(&p, None).map(|f| Segment { path: p, start: f.start_unix_ms, end: f.end_unix_ms }))
+		.filter_map(|p| data_file::describe(&p, None).map(|f| Segment { path: p, start: f.start_unix_ms, end: f.end_unix_ms, key: f.host_key, mode: f.mode }))
 		.collect();
 	if segments.is_empty() {
 		return result;
 	}
 	segments.sort_by_key(|s| s.start);
+	// The slots: each segment is a time its host had data.
+	let activity: Vec<Activity> = segments.iter().map(|s| Activity { key: s.key.clone(), mode: s.mode, from: s.start, to: s.end.max(s.start) + 1 }).collect();
+	let plan = SlotPlan::build(&activity, hints);
+	let descs: Vec<HostDesc> = segments
+		.iter()
+		.rev()
+		.filter_map(|s| data_file::describe(&s.path, None).map(|f| (s, f)))
+		.map(|(s, f)| HostDesc {
+			slot: 0,
+			key: s.key.clone(),
+			mode: s.mode,
+			display_name: f.display_name,
+			interval_ms: 0,
+			timeout_ms: 0,
+			dest_ttl: 0,
+			targets: Vec::new(),
+			replied: Vec::new(),
+		})
+		.collect();
+	if let Err(e) = super::convert::write_host_events(store, &plan, &|k, m| descs.iter().find(|d| d.key == k && d.mode == m).cloned(), !hints.process) {
+		log(format!("Unable to save when the graph slots' hosts changed: {e}"));
+	}
 	// By the local day each segment starts in (segments end by the next midnight).
 	let mut days: BTreeMap<i64, Vec<Segment>> = BTreeMap::new();
 	for s in segments {
@@ -81,7 +107,7 @@ pub fn migrate(directory: &Path, config_guid: &str, store: &ConfigStore, now: i6
 	}
 	let mut catalog: Vec<(HostDesc, i64)> = Vec::new();
 	for (day, segs) in days {
-		match migrate_day(store, day, &segs, &mut catalog, log) {
+		match migrate_day(store, day, &segs, &plan, &mut catalog, log) {
 			Ok(pings) => {
 				result.days += 1;
 				result.pings += pings;
@@ -114,7 +140,7 @@ fn fmt_day(t: i64) -> String {
 	format!("{:04}-{:02}-{:02}", l.year, l.month, l.day)
 }
 
-fn migrate_day(store: &ConfigStore, day: i64, segs: &[Segment], catalog: &mut Vec<(HostDesc, i64)>, log: &dyn Fn(String)) -> io::Result<u64> {
+fn migrate_day(store: &ConfigStore, day: i64, segs: &[Segment], plan: &SlotPlan, catalog: &mut Vec<(HostDesc, i64)>, log: &dyn Fn(String)) -> io::Result<u64> {
 	let mut hosts: Vec<Host> = Vec::new();
 	let mut coverage = Vec::new();
 	let mut expected = 0u64;
@@ -213,8 +239,9 @@ fn migrate_day(store: &ConfigStore, day: i64, segs: &[Segment], catalog: &mut Ve
 		let mut a = s;
 		while a < e {
 			let b = ((a.div_euclid(M1_FRAME_MS) + 1) * M1_FRAME_MS).min(e);
-			let raw = raw_piece(&hosts, a, b, true);
+			let raw = assign_raw(&raw_piece(&hosts, a, b, true), plan);
 			written += raw.series.iter().map(|s| s.pings.len() as u64).sum::<u64>();
+			note_hosts(catalog, &raw);
 			let mut acc = Accumulator::default();
 			acc.add_raw_clipped(&raw, a, b, Tier::M1.bucket_ms());
 			store.append_raw(a, b, &raw)?;
@@ -231,7 +258,7 @@ fn migrate_day(store: &ConfigStore, day: i64, segs: &[Segment], catalog: &mut Ve
 		let j = times.partition_point(|&t| t < month_end);
 		let (a, b) = (times[i], times[j - 1] + 1);
 		let raw = raw_piece(&hosts, a, b, false);
-		store.append_events(a, b, &EventBatch { hosts: raw.hosts, addrs: raw.addrs, events: raw.events })?;
+		store.append_events(a, b, &assign_event_batch(&EventBatch { hosts: raw.hosts, addrs: raw.addrs, events: raw.events }, plan))?;
 		i = j;
 	}
 	// Read back: every ping must be there exactly once.
@@ -246,16 +273,21 @@ fn migrate_day(store: &ConfigStore, day: i64, segs: &[Segment], catalog: &mut Ve
 	if in_day != expected {
 		log(format!("{}: {} pings outside the day were left out.", fmt_day(day), expected - in_day));
 	}
-	for h in hosts {
-		match catalog.iter_mut().find(|(d, _)| d.key == h.desc.key && d.mode == h.desc.mode) {
+	Ok(expected)
+}
+
+/// Adds the hosts of a converted frame to the catalog, with when each last had data.
+fn note_hosts(catalog: &mut Vec<(HostDesc, i64)>, b: &RawBatch) {
+	for (i, d) in b.hosts.iter().enumerate() {
+		let last = b.series.iter().filter(|s| s.host == i).filter_map(|s| s.pings.last().map(|p| p.time)).max().unwrap_or(i64::MIN);
+		match catalog.iter_mut().find(|(c, _)| c.same(d)) {
 			Some(c) => {
-				c.0 = h.desc;
-				c.1 = c.1.max(h.last_seen);
+				c.0 = c.0.merged(d);
+				c.1 = c.1.max(last);
 			}
-			None => catalog.push((h.desc, h.last_seen)),
+			None => catalog.push((d.clone(), last)),
 		}
 	}
-	Ok(expected)
 }
 
 fn raw_piece(hosts: &[Host], a: i64, b: i64, with_pings: bool) -> RawBatch {

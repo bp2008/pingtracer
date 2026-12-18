@@ -22,12 +22,13 @@ use crate::clock;
 use crate::configs::{self, PingConfiguration};
 use crate::frames::{self, LiveItem};
 use crate::logger;
-use crate::ping_session::{PingSession, PingSessionEvents, process_session_mode, session_keys};
+use crate::ping_session::{PingSession, PingSessionEvents, session_keys};
 use crate::process_net;
 use crate::settings::{MAX_LOG_SIZE_LIMIT_MB, MAX_RETENTION_SECONDS, MIN_RETENTION_SECONDS, Settings, SharedSettings};
 use crate::storage::config_data::{self, ConfigDataSet};
 use crate::storage::data_file::{self, FILE_EXTENSION};
-use crate::storage::{day_file, reader};
+use crate::storage::store::RAW_EXTENSION;
+use crate::storage::{convert, day_file, reader};
 use crate::storage::records::RouteEvent;
 use crate::storage::session::{MonitoringSession, SessionEvent, SessionListener, SessionState};
 use crate::web_server::WebServer;
@@ -225,7 +226,18 @@ fn session_json(s: &MonitoringSession, st: &SessionState, channel_key: &str) -> 
 		"endMs": end,
 		// Times between runs when nothing was monitored: [[start, end], ...]
 		"gaps": st.gaps.iter().map(|g| [g.0, g.1]).collect::<Vec<_>>(),
-		"mode": s.mode.json_name(),
+		"mode": st.mode.json_name(),
+		// The configuration's graph slot, and the host in it now (its host entry, trimmed and lower-cased).
+		"slot": s.slot,
+		"hostKey": st.host_key,
+		// The hosts the slot had: [{sinceMs, key, mode, displayName, configured}], oldest first.
+		"occupants": st.occupants.iter().map(|o| json!({
+			"sinceMs": o.since_unix_ms,
+			"key": o.key,
+			"mode": o.mode.json_name(),
+			"displayName": o.display_name,
+			"configured": o.configured,
+		})).collect::<Vec<_>>(),
 		"intervalMs": st.interval_ms,
 		"timeoutMs": st.timeout_ms,
 		"destTtl": st.destination_ttl,
@@ -374,11 +386,11 @@ impl Hub {
 	/// receiver gets the loaded data (or an empty set if saving is disabled or loading failed).
 	fn begin_load(self: &Arc<Self>, rt: &Arc<ConfigRuntime>, cfg: &PingConfiguration) -> DataLoad {
 		let guid = cfg.guid.clone();
-		let keys = session_keys(cfg);
-		let all_of_mode = process_session_mode(cfg);
-		let (retention_ms, save, root) = {
+		// For assigning graph slots to data saved by older versions (which kept it by host).
+		let hints = convert::Hints { process: cfg.is_process(), hosts: session_keys(cfg) };
+		let (save, root) = {
 			let s = lock(&self.settings);
-			(s.retention_seconds_for(cfg.data_retention_override_seconds).max(60) * 1000, s.save_session_data, s.data_root())
+			(s.save_session_data, s.data_root())
 		};
 		let display_name = cfg.display_name.clone();
 		let (tx, rx) = watch::channel(None);
@@ -399,7 +411,7 @@ impl Hub {
 			let started = std::time::Instant::now();
 			let empty = || ConfigDataSet::new(&root, &guid, &display_name).expect("configuration ids are validated");
 			let d = if save {
-				match ConfigDataSet::load(&root, &guid, &display_name, &keys, all_of_mode, retention_ms, &|m| hub.on_log(m)) {
+				match ConfigDataSet::load(&root, &guid, &display_name, &hints, &|m| hub.on_log(m)) {
 					Ok(d) => d,
 					Err(e) => {
 						hub.on_log(format!("Unable to load the saved data for {display_name}: {e}"));
@@ -1038,6 +1050,7 @@ impl Hub {
 		let existing = if guid.is_empty() { None } else { load_config(&guid) };
 		// What decides which saved data is shown; when it changes, the configuration's data is reloaded.
 		let data_identity = existing.as_ref().map(|c| self.data_identity(c));
+		let run_before = existing.as_ref().map(run_identity);
 		let mut cfg = existing.unwrap_or_else(|| {
 			let mut c = PingConfiguration::default();
 			if config_data::is_valid_guid(&guid) {
@@ -1113,14 +1126,29 @@ impl Hub {
 		if let Some(d) = rt.as_ref().and_then(|rt| lock(&rt.inner).data.clone()) {
 			d.store().set_config_name(&cfg.display_name);
 		}
-		// A running configuration pings at the saved rate from now on (the editor's preview has usually set it already).
+		// A running configuration pings at the saved rate from now on (the editor's preview has usually set it already).  If
+		// what it pings changed, it is restarted: its graphs continue, each slot with its new host (see `docs/storage.md`).
+		let mut restart = None;
 		if let Some(run) = rt.as_ref().and_then(|rt| lock(&rt.inner).run.clone()).filter(|r| r.is_running()) {
-			let _ = run.set_ping_interval(cfg.ping_interval_ms);
+			if run_before.as_ref().is_some_and(|before| *before != run_identity(&cfg)) {
+				restart = Some(run);
+			} else {
+				let _ = run.set_ping_interval(cfg.ping_interval_ms);
+			}
+		}
+		if let Some(run) = restart {
+			let hub = Arc::clone(self);
+			let guid = cfg.guid.clone();
+			self.on_log(format!("{}: restarting with the changed settings.", cfg.display_name));
+			crate::rt::spawn(async move {
+				run.stop().await;
+				hub.handle_start(&guid);
+			});
 		}
 		self.broadcast(self.configurations_json());
 		// Only the client that saved it: a pane there may be waiting to show a new configuration.
 		client.enqueue_json(json!({ "type": "configSaved", "guid": cfg.guid, "rid": rid }).to_string());
-		// The saved data shown depends on the hosts and retention; reload it if they changed (and it is loaded, and not running).
+		// The saved data shown depends on the retention; reload it if it changed (and it is loaded, and not running).
 		if let (Some(before), Some(rt)) = (data_identity, rt) {
 			if before != self.data_identity(&cfg) {
 				let reload = {
@@ -1135,10 +1163,7 @@ impl Hub {
 	}
 
 	fn data_identity(&self, cfg: &PingConfiguration) -> String {
-		let keys: Vec<String> = session_keys(cfg).iter().map(|(k, m)| format!("{k}/{}", m.json_name())).collect();
-		let retention = lock(&self.settings).retention_seconds_for(cfg.data_retention_override_seconds);
-		let process = process_session_mode(cfg).map(|m| format!("process/{}", m.json_name())).unwrap_or_default();
-		format!("{}{process}#{retention}", keys.join("|"))
+		lock(&self.settings).retention_seconds_for(cfg.data_retention_override_seconds).to_string()
 	}
 
 	fn handle_delete_config(self: &Arc<Self>, guid: &str) {
@@ -1274,7 +1299,7 @@ impl Hub {
 				let Ok(list) = std::fs::read_dir(dir.path()) else { continue };
 				for e in list.flatten() {
 					let name = e.file_name().to_string_lossy().into_owned();
-					if !(name.starts_with("raw-") && name.ends_with(FILE_EXTENSION)) {
+					if !(name.starts_with("raw-") && name.ends_with(&format!(".{RAW_EXTENSION}"))) {
 						continue;
 					}
 					let Some(info) = day_file::describe(&e.path()) else { continue };
@@ -1303,7 +1328,9 @@ impl Hub {
 
 	/// Resolves a history file name (a path relative to the data directory) to a full path inside it, or None.
 	fn resolve_history_path(&self, file_name: &str) -> Option<PathBuf> {
-		if file_name.trim().is_empty() || !file_name.to_ascii_lowercase().ends_with(FILE_EXTENSION) {
+		// Version 4 session files and day files.
+		let lower = file_name.to_ascii_lowercase();
+		if file_name.trim().is_empty() || !(lower.ends_with(FILE_EXTENSION) || lower.ends_with(&format!(".{RAW_EXTENSION}"))) {
 			return None;
 		}
 		let mut path = std::path::absolute(self.data_root()).ok()?;
@@ -1503,4 +1530,18 @@ fn int_or_none(t: &Value, name: &str) -> Option<i32> {
 fn long_or_none(t: &Value, name: &str) -> Option<i64> {
 	let f = t.get(name)?.as_f64()?;
 	f.is_finite().then(|| f.round().clamp(-1e15, 1e15) as i64)
+}
+
+/// What a run of the configuration does that only a new run changes: a running configuration is restarted when it changes.
+fn run_identity(cfg: &PingConfiguration) -> String {
+	let keys: Vec<String> = session_keys(cfg).iter().map(|(k, m)| format!("{k}/{}", m.json_name())).collect();
+	format!(
+		"{}|process={}|trace={}|ipv4={}|rdns={}|log={}",
+		keys.join(","),
+		cfg.process_name.trim(),
+		cfg.do_trace_route,
+		cfg.prefer_ipv4,
+		cfg.reverse_dns_lookup,
+		cfg.event_log_file
+	)
 }

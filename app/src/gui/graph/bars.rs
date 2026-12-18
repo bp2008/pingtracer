@@ -60,6 +60,8 @@ pub mod c {
 	pub const SEPARATOR: Color32 = rgb(48, 48, 58);
 	pub const MARKER: Color32 = rgb(0, 200, 255);
 	pub const DEST_MARKER: Color32 = rgb(230, 0, 230);
+	/// A change of host made by editing the configuration (a solid line, where other markers are dashed).
+	pub const HOST_MARKER: Color32 = rgb(255, 140, 255);
 }
 
 const RANGE_DIM: f32 = 0.42;
@@ -190,6 +192,7 @@ vec4 pick()
 		return (st & 64) != 0 ? PALETTE_DIM[(pi - 1) & 7] : PALETTE[(pi - 1) & 7];
 	}}
 	int marker = (st >> 7) & 3;
+	if (marker == 3) return {host_marker};
 	if (marker != 0 && ((y - uStrip) / uDash) % 2 == 0) return marker == 1 ? {marker_c} : {dest_marker};
 	if (kind == 2) return (x + uHatchOff + gy) % uHatchP < uHatchW ? {hatch} : {outside};
 	if (kind == 3) return {lost};
@@ -215,6 +218,7 @@ void main()
 		bg = gl_color(c::BG),
 		marker_c = gl_color(c::MARKER),
 		dest_marker = gl_color(c::DEST_MARKER),
+		host_marker = gl_color(c::HOST_MARKER),
 		hatch = gl_color(c::OUTSIDE_HATCH),
 		outside = gl_color(c::OUTSIDE),
 		lost = gl_color(c::LOST),
@@ -478,6 +482,9 @@ fn pick(fp: &FrameParams, r: &RowParams, buf: &[u16], x: i32, y: i32, gy: i32, r
 		return if st & STATE_DIM != 0 { pdim[(pi - 1) & 7] } else { ADDRESS_PALETTE[(pi - 1) & 7] };
 	}
 	let marker = (st >> STATE_MARKER_SHIFT) & 3;
+	if marker == 3 {
+		return c::HOST_MARKER;
+	}
 	if marker != 0 && ((y - r.strip) / fp.dash.max(1)) % 2 == 0 {
 		return if marker == 1 { c::MARKER } else { c::DEST_MARKER };
 	}

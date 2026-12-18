@@ -71,7 +71,13 @@ pub enum RouteEventKind {
 	/// The host name now resolves to a different address, which is pinged from then on.  Ttl is 0 and Value is the new
 	/// address's id.
 	Target = 3,
+	/// The slot was given to another host (or the same host in the other mode).  Ttl is 0; Value is [`HOST_CONFIGURED`]
+	/// when the change was made by editing the configuration, else 0.
+	Host = 4,
 }
+
+/// [`RouteEventKind::Host`]: the change was made by editing the configuration.
+pub const HOST_CONFIGURED: u16 = 1;
 
 impl RouteEventKind {
 	pub fn from_u8(v: u8) -> Option<RouteEventKind> {
@@ -79,6 +85,7 @@ impl RouteEventKind {
 			1 => Some(RouteEventKind::HopAddress),
 			2 => Some(RouteEventKind::DestinationTtl),
 			3 => Some(RouteEventKind::Target),
+			4 => Some(RouteEventKind::Host),
 			_ => None,
 		}
 	}
@@ -87,7 +94,13 @@ impl RouteEventKind {
 			RouteEventKind::HopAddress => "addr",
 			RouteEventKind::Target => "target",
 			RouteEventKind::DestinationTtl => "dest",
+			RouteEventKind::Host => "host",
 		}
+	}
+
+	/// True if the event's value is an address id (else a number).
+	pub fn has_address(self) -> bool {
+		matches!(self, RouteEventKind::HopAddress | RouteEventKind::Target)
 	}
 }
 
@@ -99,7 +112,8 @@ pub struct RouteEvent {
 	pub kind: RouteEventKind,
 	/// HopAddress: the hop's TTL.  DestinationTtl: the new destination TTL.
 	pub ttl: u8,
-	/// HopAddress and Target: the new address id.  DestinationTtl: the previous destination TTL (0 if unknown).
+	/// HopAddress and Target: the new address id.  DestinationTtl: the previous destination TTL (0 if unknown).  Host:
+	/// flags ([`HOST_CONFIGURED`]).
 	pub value: u16,
 	/// True if this event is part of initial route discovery rather than a change.
 	pub initial: bool,

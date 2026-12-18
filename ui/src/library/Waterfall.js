@@ -21,7 +21,7 @@
  *   composites them without resampling.
  * - Nothing here touches Vue reactivity; a waterfall reports its one-line summary through a callback.
  */
-import dataStore, { CHUNK_COLS, ADDR_NONE } from './DataStore';
+import dataStore, { CHUNK_COLS, ADDR_NONE, everTraced } from './DataStore';
 import socket from './WebSocketService';
 
 /** Width (and minimum height) of a cell, in CSS pixels; rounded to whole device pixels. */
@@ -279,7 +279,6 @@ export class WaterfallView
 	/** The rows of a session for the columns of `ranges` ({ ms, lo, hi }). */
 	_sessionRows(s, ranges)
 	{
-		if (s.meta.mode === 'direct') return [{ s, ttl: 0, dest: true, unreached: false }];
 		let maxTtl = 0;
 		for (const { ms, lo, hi } of ranges)
 		{
@@ -289,6 +288,8 @@ export class WaterfallView
 				if (hops) for (const ttl of hops.keys()) if (ttl > maxTtl) maxTtl = ttl;
 			}
 		}
+		// A host pinged directly is in row 1; but where the slot had a traced route in view, its rows are hops.
+		if (s.meta.mode === 'direct' && !(everTraced(s.meta) && maxTtl > 1)) return [{ s, ttl: 1, dest: true, direct: true, unreached: false }];
 		const destTtl = s.meta.destTtl || 0;
 		const rows = [];
 		// Hops that have never answered a ping are left out (they would only ever be gray).
@@ -612,13 +613,13 @@ export class WaterfallView
 		const addrId = st ? st.addr : ADDR_NONE;
 		const a = addrId !== ADDR_NONE ? s.addresses.get(addrId) : null;
 		let host;
-		if (row.ttl === 0) host = s.meta.displayName + (s.meta.target && s.meta.target !== s.meta.displayName ? ` [${s.meta.target}]` : '');
+		if (row.direct) host = s.meta.displayName + (s.meta.target && s.meta.target !== s.meta.displayName ? ` [${s.meta.target}]` : '');
 		else if (row.unreached) host = `${s.meta.target || s.meta.displayName}: not reached`;
 		else if (a) host = a.host ? `${a.host} [${a.ip}]` : a.ip;
 		else host = this._hopName(row) || 'No reply';
 		const sessions = dataStore.getSessions(this.channel);
-		const title = row.ttl === 0 ? host : `Hop ${row.ttl}${row.dest ? ' (destination)' : ''}: ${host}`;
-		const out = { title, group: sessions.length > 1 && row.ttl !== 0 ? s.meta.displayName : null, startMs: t0, endMs: t1, n };
+		const title = row.direct ? host : `Hop ${row.ttl}${row.dest ? ' (destination)' : ''}: ${host}`;
+		const out = { title, group: sessions.length > 1 && !row.direct ? s.meta.displayName : null, startMs: t0, endMs: t1, n };
 		if (n > 0)
 		{
 			const succ = n - st.lost;

@@ -75,6 +75,22 @@ impl Config {
 		!self.process_name.trim().is_empty()
 	}
 
+	/// How many graph slots a run gives hosts: one per host listed (once each), none for a program (whose hosts take
+	/// slots as they come).
+	pub fn slot_count(&self) -> usize {
+		if self.is_process() {
+			return 0;
+		}
+		let mut seen: Vec<String> = Vec::new();
+		for h in self.hosts.iter().flat_map(|h| h.split([',', ' ', '\r', '\n', '\t'])).map(str::trim).filter(|h| !h.is_empty()) {
+			let k = h.to_lowercase();
+			if !seen.contains(&k) {
+				seen.push(k);
+			}
+		}
+		seen.len()
+	}
+
 	/// The host entries joined with commas.
 	pub fn host_string(&self) -> String {
 		self.hosts.iter().map(|h| h.trim()).filter(|h| !h.is_empty()).collect::<Vec<_>>().join(", ")

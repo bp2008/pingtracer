@@ -383,6 +383,8 @@ pub struct FileInfoSummary {
 	pub mode: SessionMode,
 	pub version: u16,
 	pub config_guid: String,
+	/// The host entry the file is for (trimmed and lower-cased), or the target address.
+	pub host_key: String,
 }
 
 /// Reads the header of one file into a summary.  A version 3 file's end time is found by scanning it.  None if the file
@@ -413,6 +415,11 @@ pub fn describe(path: &Path, relative_name: Option<String>) -> Option<FileInfoSu
 		end_unix_ms: end,
 		display_name: h.display_name,
 		target: h.target.map(|t| t.to_string()).unwrap_or_else(|| "0.0.0.0".into()),
+		host_key: if h.host_key.trim().is_empty() {
+			super::session::normalize_host_key(&h.target.map(|t| t.to_string()).unwrap_or_else(|| "0.0.0.0".into()))
+		} else {
+			h.host_key
+		},
 		mode: h.mode,
 		version: h.version,
 		config_guid: h.config_guid,

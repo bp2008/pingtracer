@@ -17,7 +17,7 @@
  *   crosshair on a canvas of its own, so neither panning nor pointer movement redraws text needlessly.
  * - Nothing here touches Vue reactivity.
  */
-import dataStore, { CHUNK_COLS, ADDR_NONE, FLAG_MULTI_ADDR } from './DataStore';
+import dataStore, { CHUNK_COLS, ADDR_NONE, FLAG_MULTI_ADDR, HOST_CONFIGURED, everTraced, nameAt, occupantAt, slotCount } from './DataStore';
 import {
 	GlBars, CpuBars, C, cssOf, ADDRESS_PALETTE,
 	KIND_DATA, KIND_OUTSIDE, KIND_EMPTY, KIND_LOST, STATE_STRIP_SHIFT, STATE_DIM, STATE_MARKER_SHIFT, STATE_LEVEL_SHIFT,
@@ -47,7 +47,7 @@ export function sessionLamp(sessionId, cfg, now)
 {
 	const s = dataStore.sessions.get(sessionId);
 	if (!s) return null;
-	let ttl = 0;
+	let ttl = 1;
 	if (s.meta.mode === 'trace')
 	{
 		ttl = s.meta.destTtl || 0;
@@ -1174,23 +1174,34 @@ export class GraphRenderer
 					continue;
 				}
 			}
-			// A configuration that monitors a program has a session for every host the program has used; a host it no longer
-			// uses has no rows where it has no data, so the graph shows the hosts in use at the time in view.
-			if (!anyData && cfg && cfg.processName && !s.meta.running) continue;
-			if (s.meta.mode === 'direct')
-			{
-				rows.push(this._rowFor(s, 0, lc, rc, ms));
-				continue;
-			}
+			// A slot that is not monitored has no rows where it has no data, unless the configuration has it now (a program's
+			// hosts take slots as they come, so it has none).  Those its configuration no longer has disappear when their
+			// data leaves the view, so the graph shows the hosts in use at the time in view.
+			const hideEmpty = !s.meta.running && (!!(cfg && cfg.processName) || (s.meta.slot || 0) > slotCount(cfg));
+			const direct = s.meta.mode === 'direct';
 			const sessionRows = [];
 			let lastWithData = 0;
-			for (let ttl = 1; ttl <= maxTtl; ttl++)
+			if (!direct || (everTraced(s.meta) && maxTtl > 1))
 			{
-				const row = this._rowFor(s, ttl, lc, rc, ms);
-				sessionRows.push(row);
-				if (row.stats.n > 0) lastWithData = ttl;
+				for (let ttl = 1; ttl <= maxTtl; ttl++)
+				{
+					const row = this._rowFor(s, ttl, lc, rc, ms);
+					sessionRows.push(row);
+					if (row.stats.n > 0) lastWithData = ttl;
+				}
+			}
+			// A host pinged directly is in row 1; but where the slot's traced route has data in view (hops beyond the first),
+			// its rows are hops.  (The chunks read above can reach beyond the view, so this is decided by the rows.)
+			if (direct && lastWithData <= 1)
+			{
+				const row = sessionRows[0] || this._rowFor(s, 1, lc, rc, ms);
+				if (row.stats.n === 0 && hideEmpty) continue;
+				row.direct = true;
+				rows.push(row);
+				continue;
 			}
 			let rowCount = lastWithData;
+			if (rowCount === 0 && hideEmpty) continue;
 			if (rowCount === 0)
 			{
 				// No data in view: keep a sensible set of (empty) rows rather than none.
@@ -1686,7 +1697,11 @@ export class GraphRenderer
 		}
 	}
 
-	/** Returns a Map(column -> marker kind: 1 = hop address change, 2 = destination change) for a row, or null if none. */
+	/**
+	 * Returns a Map(column -> marker kind) for a row, or null if none: 1 = hop address change, 2 = route change (of the
+	 * destination's hop, its address or the host), 3 = a change of host made by editing the configuration (drawn wider
+	 * and solid).
+	 */
 	_markersFor(s, ttl, c0, c1, ms)
 	{
 		const ev = s.routeEvents;
@@ -1706,12 +1721,17 @@ export class GraphRenderer
 			if (e.initial) continue;
 			let kind;
 			if (e.kind === 'addr' && e.ttl === ttl) kind = 1;
-			// A new target (the host name resolved to another address) changes the whole route, like a destination change.
-			else if ((e.kind === 'dest' && ttl !== 0) || e.kind === 'target') kind = 2;
+			// A new target (the host name resolved to another address) changes the whole route, like a destination change;
+			// so does another host in the slot.
+			else if (e.kind === 'dest' || e.kind === 'target') kind = 2;
+			else if (e.kind === 'host') kind = (e.value & HOST_CONFIGURED) ? 3 : 2;
 			else continue;
 			if (!map) map = new Map();
 			const col = Math.floor(e.t / ms);
-			if (!map.has(col) || kind === 1) map.set(col, kind);
+			// The strongest marker of a column wins: 3, then 1, then 2.
+			const rank = k => (k === 3 ? 3 : k === 1 ? 2 : 1);
+			for (let c = col; c <= (kind === 3 ? col + 1 : col); c++)
+				if (!map.has(c) || rank(kind) > rank(map.get(c))) map.set(c, kind);
 		}
 		return map;
 	}
@@ -1764,7 +1784,7 @@ export class GraphRenderer
 	_rowName(row, cfg)
 	{
 		const s = row.session;
-		if (row.ttl === 0) return s.meta.displayName;
+		if (row.direct) return s.meta.displayName;
 		if (row.unreached) return `* no reply: ${s.meta.target || 'destination'} not reached`;
 		const a = row.labelAddr !== ADDR_NONE ? s.addresses.get(row.labelAddr) : null;
 		if (!a) return row.collapsed ? '* no reply' : (row.stats.n > 0 ? '* no reply' : '');
@@ -1828,7 +1848,7 @@ export class GraphRenderer
 			labels.push({
 				scale,
 				y0: row.y0, plotH: row.plotH, strip: row.strip,
-				prefix: row.ttl === 0 ? '' : `${row.ttl}  `,
+				prefix: row.direct ? '' : `${row.ttl}  `,
 				name: this._rowName(row, cfg),
 				others: row.votes.size - 1,
 				stats,
@@ -1843,7 +1863,7 @@ export class GraphRenderer
 		// device pixels: a line there tells the routes apart.
 		const bounds = [];
 		for (let i = 1; i < this.rows.length; i++)
-			if (this.rows[i].session !== this.rows[i - 1].session && this.rows[i - 1].session.meta.mode !== 'direct') bounds.push(Math.max(0, this.rows[i].y0 - 1));
+			if (this.rows[i].session !== this.rows[i - 1].session && !this.rows[i - 1].direct) bounds.push(Math.max(0, this.rows[i].y0 - 1));
 		const key = JSON.stringify([this.W, this.H, dpr, this.emptyMessage, labels, bounds]);
 		if (key === this.labelKey) return;
 		this.labelKey = key;
@@ -2307,8 +2327,9 @@ export class GraphRenderer
 			{
 				if (e.initial || e.t < startMs || e.t >= endMs) continue;
 				const x = Math.floor((e.t - startMs) / ms);
-				ctx.fillStyle = e.kind === 'addr' ? cssOf(C.marker) : cssOf(C.destMarker);
-				const tri = Math.round(4 * dpr);
+				const configured = e.kind === 'host' && (e.value & HOST_CONFIGURED) !== 0;
+				ctx.fillStyle = e.kind === 'addr' ? cssOf(C.marker) : configured ? cssOf(C.hostMarker) : cssOf(C.destMarker);
+				const tri = Math.round((configured ? 5.5 : 4) * dpr);
 				ctx.beginPath();
 				ctx.moveTo(x - tri, 1);
 				ctx.lineTo(x + tri + 1, 1);
@@ -2468,7 +2489,8 @@ export class GraphRenderer
 		const info = {
 			row,
 			ttl: row.ttl,
-			sessionName: s.meta.displayName,
+			direct: !!row.direct,
+			sessionName: nameAt(s.meta, c * ms),
 			startMs: c * ms,
 			endMs: (c + 1) * ms,
 			msPerCol: ms,
@@ -2507,7 +2529,9 @@ export class GraphRenderer
 				? `Destination moved to hop ${e.ttl}` + (e.value ? ` (was ${e.value})` : '')
 				: e.kind === 'target'
 					? `Host now resolves to ${(s.addresses.get(e.value) || {}).ip || '?'}`
-					: `Now answering from ${(s.addresses.get(e.value) || {}).ip || '?'}`);
+					: e.kind === 'host'
+						? `${(e.value & HOST_CONFIGURED) ? 'Configuration changed' : 'Host changed'}: now ${(occupantAt(s.meta, e.t) || s.meta).displayName}`
+						: `Now answering from ${(s.addresses.get(e.value) || {}).ip || '?'}`);
 		return info;
 	}
 }
@@ -2521,7 +2545,7 @@ function displayRow(src)
 {
 	return {
 		key: src.key, session: src.session, ttl: src.ttl, stats: src.stats, votes: src.votes, dominantAddr: src.dominantAddr,
-		labelAddr: src.labelAddr, silent: !!src.silent, unreached: !!src.unreached,
+		labelAddr: src.labelAddr, silent: !!src.silent, unreached: !!src.unreached, direct: !!src.direct,
 		collapsed: false, y0: 0, h: 0, plotH: 0, strip: 0, stripF: 0, lo: 0, hi: 1, yWorse: 0, yBad: 0, texRow: 0, pendX0: 0, pendX1: -1,
 	};
 }

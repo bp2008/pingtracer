@@ -1,5 +1,6 @@
-//! All data collected while monitoring one target: one [`HopSeries`] per TTL, the table of responding addresses, and route
-//! events.
+//! All data collected in one graph slot of a configuration: one [`HopSeries`] per row (per TTL in a traced route; row 1
+//! for a host pinged directly), the table of responding addresses, and route events.  The host in the slot (its
+//! occupant) can change: the rows continue, and a [`RouteEventKind::Host`] event marks the change.
 //!
 //! Thread safety: the data is in a [`SessionState`] behind a mutex.  Events are delivered to listeners while the mutex is
 //! held, so that they observe changes in exactly the order they happened; listeners must therefore do nothing but queue
@@ -23,12 +24,12 @@ pub const ADDRESS_REAPPEAR_MS: i64 = 10 * 60 * 1000;
 pub const HOP_LEARNING_MS: i64 = 30 * 1000;
 const MAX_ROUTE_EVENTS: usize = 100_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum SessionMode {
 	/// Every TTL from 1 to the destination is pinged each cycle (continuous traceroute).
 	TraceRoute = 1,
-	/// Only the destination is pinged.  Data is stored in TTL slot 0.
+	/// Only the destination is pinged.  Its data is in row 1.
 	Direct = 2,
 }
 
@@ -68,8 +69,30 @@ struct HopRouteState {
 	last_seen: HashMap<u16, i64>,
 }
 
+/// A host that was in a slot, from a time on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Occupant {
+	/// From when (Unix ms).
+	pub since_unix_ms: i64,
+	pub key: String,
+	pub mode: SessionMode,
+	pub display_name: String,
+	/// The change was made by editing the configuration (rather than by a monitored process using another host).
+	pub configured: bool,
+}
+
+/// The most occupants a session remembers (a busy process changes them often).
+const MAX_OCCUPANTS: usize = 1000;
+
 /// The mutable data of a session.  Read it through [`MonitoringSession::lock`].
 pub struct SessionState {
+	/// The host in the slot now: its host entry (trimmed and lower-cased) or, for a configuration that monitors a process,
+	/// its address.
+	pub host_key: String,
+	pub mode: SessionMode,
+	/// The slot's hosts since the oldest one known, oldest first: changes are recorded as they happen and read back from
+	/// the saved route events.  The last one is the current host, except in a session read from old data.
+	pub occupants: Vec<Occupant>,
 	/// The address being pinged.  May change when the host name resolves differently.
 	pub target: IpAddr,
 	pub display_name: String,
@@ -84,7 +107,7 @@ pub struct SessionState {
 	pub is_paused: bool,
 	pub interval_ms: i32,
 	pub timeout_ms: i32,
-	/// TTL at which the destination replies, or 0 if unknown.  Always 0 in Direct mode.
+	/// TTL at which the destination replies, or 0 if unknown.  Always 0 in Direct mode (where the destination is row 1).
 	pub destination_ttl: u8,
 	/// Session time of the last record (approximate session end for loaded sessions).
 	pub last_record_time_ms: i64,
@@ -133,9 +156,8 @@ pub struct MonitoringSession {
 	pub id: u32,
 	/// Origin of the session times.  For a session rebuilt from saved segments, the start of the oldest one.
 	pub start_unix_ms: i64,
-	pub mode: SessionMode,
-	/// Which host entry of a configuration this session belongs to (its text, trimmed and lower-cased).
-	pub host_key: String,
+	/// The configuration's graph slot, from 1 (see `docs/storage.md`).  The host in it is in [`SessionState::host_key`].
+	pub slot: u32,
 	/// True if loaded from a file to view, never to receive new data.
 	pub read_only: bool,
 	/// The configuration's saved data, which answers queries for times before `disk_floor_unix`.
@@ -158,21 +180,26 @@ impl MonitoringSession {
 		start_unix_ms: i64,
 		read_only: bool,
 		host_key: Option<&str>,
+		slot: u32,
 	) -> Arc<MonitoringSession> {
 		let start = if start_unix_ms > 0 { start_unix_ms } else { clock::now_unix_ms() };
+		let host_key = match host_key {
+			Some(k) if !k.trim().is_empty() => k.to_string(),
+			_ => normalize_host_key(&target.to_string()),
+		};
+		let display_name = if display_name.trim().is_empty() { target.to_string() } else { display_name.to_string() };
 		Arc::new(MonitoringSession {
 			id: NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1,
 			start_unix_ms: start,
-			mode,
-			host_key: match host_key {
-				Some(k) if !k.trim().is_empty() => k.to_string(),
-				_ => normalize_host_key(&target.to_string()),
-			},
+			slot,
 			read_only,
 			disk: OnceLock::new(),
 			state: Mutex::new(SessionState {
+				occupants: vec![Occupant { since_unix_ms: start, key: host_key.clone(), mode, display_name: display_name.clone(), configured: false }],
+				host_key,
+				mode,
 				target,
-				display_name: if display_name.trim().is_empty() { target.to_string() } else { display_name.to_string() },
+				display_name,
 				data_start_unix_ms: start,
 				gaps: Vec::new(),
 				targets: vec![target],
@@ -315,14 +342,19 @@ impl MonitoringSession {
 
 	/// Sets the destination TTL without recording a route event (disk loading).
 	pub fn load_destination_ttl(&self, ttl: u8) {
-		self.lock().destination_ttl = if self.mode == SessionMode::Direct { 0 } else { ttl };
+		let mut st = self.lock();
+		st.destination_ttl = if st.mode == SessionMode::Direct { 0 } else { ttl };
 	}
 
 	pub fn load_route_event(&self, e: RouteEvent) {
 		let mut st = self.lock();
 		st.route_events.push(e);
-		if e.kind == RouteEventKind::DestinationTtl && self.mode != SessionMode::Direct {
+		if e.kind == RouteEventKind::DestinationTtl && st.mode != SessionMode::Direct {
 			st.destination_ttl = e.ttl;
+		}
+		if e.kind == RouteEventKind::Host {
+			// The new host's route is not known yet.
+			st.destination_ttl = 0;
 		}
 		Self::apply_target_event(&mut st, e);
 		if e.time_ms > st.last_record_time_ms {
@@ -421,6 +453,60 @@ impl MonitoringSession {
 		}
 	}
 
+	/// Puts another host in the slot (or the same host in the other mode): its rows continue from now on with the new
+	/// host's data, and a [`RouteEventKind::Host`] event marks the change.  `configured`: the configuration was edited (as
+	/// opposed to a monitored process using another host).  Returns false if that host is in the slot already.
+	pub fn set_occupant(self: &Arc<Self>, key: &str, mode: SessionMode, display_name: &str, target: IpAddr, configured: bool) -> bool {
+		self.set_occupant_at(key, mode, display_name, target, configured, self.now_ms())
+	}
+
+	/// [`set_occupant`](Self::set_occupant) at a given session time (tests).
+	pub fn set_occupant_at(self: &Arc<Self>, key: &str, mode: SessionMode, display_name: &str, target: IpAddr, configured: bool, now: i64) -> bool {
+		let mut st = self.lock();
+		if st.host_key == key && st.mode == mode {
+			return false;
+		}
+		st.host_key = key.to_string();
+		st.mode = mode;
+		if !display_name.trim().is_empty() {
+			st.display_name = display_name.to_string();
+		}
+		self.get_address_id(&mut st, target);
+		st.target = target;
+		if !st.targets.contains(&target) {
+			st.targets.push(target);
+		}
+		// The new host's route is learned anew.
+		for r in st.route_state.iter_mut() {
+			*r = None;
+		}
+		st.destination_ttl = 0;
+		let o = Occupant { since_unix_ms: self.to_unix_ms(now), key: key.to_string(), mode, display_name: st.display_name.clone(), configured };
+		st.occupants.push(o);
+		if st.occupants.len() > MAX_OCCUPANTS {
+			st.occupants.drain(..MAX_OCCUPANTS / 10);
+		}
+		let e = RouteEvent { time_ms: now, kind: RouteEventKind::Host, ttl: 0, value: if configured { HOST_CONFIGURED } else { 0 }, initial: false };
+		self.add_route_event(&mut st, e);
+		self.emit(&st, SessionEvent::StateChanged);
+		true
+	}
+
+	/// Sets the slot's earlier hosts (disk loading: from the saved [`RouteEventKind::Host`] events, which tell when each
+	/// came), keeping the current host last.
+	pub fn set_occupants(&self, mut list: Vec<Occupant>) {
+		let mut st = self.lock();
+		list.sort_by_key(|o| o.since_unix_ms);
+		match list.last_mut() {
+			Some(o) if o.key == st.host_key && o.mode == st.mode => o.display_name = st.display_name.clone(),
+			last => {
+				let since = last.map_or(self.start_unix_ms, |o| o.since_unix_ms + 1);
+				list.push(Occupant { since_unix_ms: since, key: st.host_key.clone(), mode: st.mode, display_name: st.display_name.clone(), configured: false });
+			}
+		}
+		st.occupants = list;
+	}
+
 	/// Updates the target: before a resumed run, or during a run when the host name resolves to a different address.  A
 	/// different address is recorded as a Target route event, and the monitor pings it from its next cycle on.  Returns
 	/// true if the address changed.
@@ -436,8 +522,12 @@ impl MonitoringSession {
 			let e = RouteEvent { time_ms: self.now_ms(), kind: RouteEventKind::Target, ttl: 0, value: id, initial: false };
 			self.add_route_event(&mut st, e);
 		}
-		if !display_name.trim().is_empty() {
+		if !display_name.trim().is_empty() && st.display_name != display_name {
 			st.display_name = display_name.to_string();
+			let (key, mode) = (st.host_key.clone(), st.mode);
+			if let Some(o) = st.occupants.last_mut().filter(|o| o.key == key && o.mode == mode) {
+				o.display_name = display_name.to_string();
+			}
 		}
 		if let Some(t) = timeout_ms {
 			self.set_timeout_locked(&mut st, t);
@@ -519,11 +609,12 @@ impl MonitoringSession {
 		}
 	}
 
-	/// What the saved data should say about this session.
+	/// What the saved data should say about the slot's current host.
 	pub fn descriptor(&self, st: &SessionState) -> HostDesc {
 		HostDesc {
-			key: self.host_key.clone(),
-			mode: self.mode,
+			slot: self.slot,
+			key: st.host_key.clone(),
+			mode: st.mode,
 			display_name: st.display_name.clone(),
 			interval_ms: st.interval_ms,
 			timeout_ms: st.timeout_ms,
@@ -533,9 +624,37 @@ impl MonitoringSession {
 		}
 	}
 
-	/// Takes what the saved data says about this session (loading); `last_seen` is when it last had data (Unix ms).
+	/// What the saved data should say about the host that was in the slot at `unix_ms`.
+	pub fn descriptor_at(&self, st: &SessionState, unix_ms: i64) -> HostDesc {
+		let mut d = self.descriptor(st);
+		let i = st.occupants.partition_point(|o| o.since_unix_ms <= unix_ms);
+		if let Some(o) = i.checked_sub(1).map(|i| &st.occupants[i]) {
+			if o.key != d.key || o.mode != d.mode {
+				d.key = o.key.clone();
+				d.mode = o.mode;
+				d.display_name = o.display_name.clone();
+				d.dest_ttl = 0;
+			}
+		}
+		d
+	}
+
+	/// The times from which the slot had another host, after `from_unix_ms` (for splitting records by host).
+	pub fn occupant_changes_after(&self, st: &SessionState, from_unix_ms: i64) -> Vec<i64> {
+		st.occupants.iter().map(|o| o.since_unix_ms).filter(|&t| t > from_unix_ms).collect()
+	}
+
+	/// Takes what the saved data says about the slot's newest host (loading); `last_seen` is when it last had data (Unix ms).
 	pub fn load_descriptor(&self, d: &HostDesc, last_seen: i64) {
 		let mut st = self.lock();
+		st.host_key = d.key.clone();
+		st.mode = d.mode;
+		st.display_name = d.display_name.clone();
+		if let Some(o) = st.occupants.last_mut() {
+			o.key = d.key.clone();
+			o.mode = d.mode;
+			o.display_name = d.display_name.clone();
+		}
 		if last_seen > self.start_unix_ms {
 			st.last_record_time_ms = st.last_record_time_ms.max(last_seen - self.start_unix_ms);
 		}
@@ -547,7 +666,7 @@ impl MonitoringSession {
 		if let Some(t) = d.targets.last() {
 			st.target = *t;
 		}
-		if self.mode != SessionMode::Direct {
+		if d.mode != SessionMode::Direct {
 			st.destination_ttl = d.dest_ttl;
 		}
 		for &t in &d.replied {
@@ -578,7 +697,7 @@ impl MonitoringSession {
 		let store = self.disk.get();
 		loop {
 			let floor = self.lock().disk_floor_unix;
-			let disk = store.filter(|_| floor != i64::MIN && ms_per_col > 0).map(|s| s.query(&self.host_key, self.mode, start_col, ms_per_col, col_count, floor));
+			let disk = store.filter(|_| floor != i64::MIN && ms_per_col > 0).map(|s| s.query(self.slot, start_col, ms_per_col, col_count, floor));
 			let mut st = self.lock();
 			if st.disk_floor_unix != floor {
 				continue;

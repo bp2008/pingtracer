@@ -1,4 +1,4 @@
-//! The payloads of version 5 frames (see `docs/storage.md`).
+//! The payloads of version 6 frames (see `docs/storage.md`), and of version 5 frames for converting them.
 //!
 //! Every data frame stands alone: it names the hosts and addresses it refers to in tables of its own, so that any single
 //! frame can be read without the rest of its file.  Each payload starts with a format byte; a reader skips payloads of a
@@ -27,7 +27,12 @@ pub const FRAME_SUMMARY: u8 = 0x20;
 /// Route events (in summary files; full-resolution frames carry their own).
 pub const FRAME_EVENTS: u8 = 0x30;
 
-pub const PAYLOAD_FORMAT: u8 = 1;
+/// The payload format of version 6 files: hosts carry their slot, and a direct host's pings are in row 1.
+pub const PAYLOAD_FORMAT: u8 = 2;
+/// The payload format of version 5 files (read only to convert them): no slots, and a direct host's pings are at TTL 0.
+pub const PAYLOAD_FORMAT_V5: u8 = 1;
+/// The format of info frames (the same in both versions).
+const INFO_FORMAT: u8 = 1;
 
 fn invalid(msg: &str) -> io::Error {
 	io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
@@ -43,37 +48,53 @@ fn count(r: &mut ByteReader, min_item_len: usize) -> io::Result<usize> {
 	Ok(n as usize)
 }
 
-fn format_byte(r: &mut ByteReader) -> io::Result<()> {
+/// Reads a payload's format byte: [`PAYLOAD_FORMAT`] or [`PAYLOAD_FORMAT_V5`].
+fn format_byte(r: &mut ByteReader) -> io::Result<u8> {
 	let f = r.u8()?;
-	if f != PAYLOAD_FORMAT {
+	if f != PAYLOAD_FORMAT && f != PAYLOAD_FORMAT_V5 {
 		return Err(io::Error::new(io::ErrorKind::Unsupported, format!("Unknown payload format {f}.")));
 	}
-	Ok(())
+	Ok(f)
 }
 
 // ----- Hosts -----
 
-/// What a frame says about one host of the configuration.
+/// What a frame says about one host of the configuration: the host that occupied a slot.  A frame lists a host once per
+/// slot it occupied during the frame's time (usually once).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostDesc {
+	/// The graph slot (from 1) the host's pings are in.  0 in version 5 data (not assigned yet).
+	pub slot: u32,
 	/// The host entry (trimmed and lower-cased) or, for a configuration that monitors a program, the address.
 	pub key: String,
 	pub mode: SessionMode,
 	pub display_name: String,
 	pub interval_ms: i32,
 	pub timeout_ms: i32,
-	/// The hop at which the destination answers (0 if unknown, and in Direct mode).
+	/// The hop at which the destination answers (0 if unknown, and in Direct mode, whose pings are in row 1).
 	pub dest_ttl: u8,
 	/// Every address the host name has resolved to, oldest first; the last is the current one.
 	pub targets: Vec<IpAddr>,
-	/// The TTLs that have ever answered, ascending.
+	/// The rows (TTLs) that have ever answered, ascending.
 	pub replied: Vec<u8>,
 }
+
+/// What identifies a host in a slot: (slot, key, mode).
+pub type HostId = (u32, String, SessionMode);
 
 impl HostDesc {
 	#[cfg(test)]
 	pub fn new(key: &str, mode: SessionMode) -> HostDesc {
-		HostDesc { key: key.to_string(), mode, display_name: key.to_string(), interval_ms: 0, timeout_ms: 0, dest_ttl: 0, targets: Vec::new(), replied: Vec::new() }
+		HostDesc { slot: 1, key: key.to_string(), mode, display_name: key.to_string(), interval_ms: 0, timeout_ms: 0, dest_ttl: 0, targets: Vec::new(), replied: Vec::new() }
+	}
+
+	pub fn id(&self) -> HostId {
+		(self.slot, self.key.clone(), self.mode)
+	}
+
+	/// True if both describe the same host in the same slot.
+	pub fn same(&self, other: &HostDesc) -> bool {
+		self.slot == other.slot && self.mode == other.mode && self.key == other.key
 	}
 
 	/// `newer`, keeping everything ever known of the host's targets and replying hops from this one.
@@ -103,7 +124,10 @@ impl HostDesc {
 		m == *self
 	}
 
-	fn put(&self, b: &mut Vec<u8>) {
+	fn put(&self, b: &mut Vec<u8>, format: u8) {
+		if format != PAYLOAD_FORMAT_V5 {
+			b.put_varint(self.slot as u64);
+		}
 		b.put_string(&self.key);
 		b.put_u8(self.mode as u8);
 		b.put_string(&self.display_name);
@@ -119,7 +143,8 @@ impl HostDesc {
 		b.extend_from_slice(&self.replied);
 	}
 
-	fn get(r: &mut ByteReader) -> io::Result<HostDesc> {
+	fn get(r: &mut ByteReader, format: u8) -> io::Result<HostDesc> {
+		let slot = if format == PAYLOAD_FORMAT_V5 { 0 } else { u32::try_from(r.varint()?).map_err(|_| invalid("Invalid slot."))? };
 		let key = r.string()?;
 		let mode = match r.u8()? {
 			1 => SessionMode::TraceRoute,
@@ -139,20 +164,20 @@ impl HostDesc {
 		}
 		let n = count(r, 1)?;
 		let replied = r.bytes(n)?.to_vec();
-		Ok(HostDesc { key, mode, display_name, interval_ms, timeout_ms, dest_ttl, targets, replied })
+		Ok(HostDesc { slot, key, mode, display_name, interval_ms, timeout_ms, dest_ttl, targets, replied })
 	}
 }
 
-fn put_hosts(b: &mut Vec<u8>, hosts: &[HostDesc]) {
+fn put_hosts(b: &mut Vec<u8>, hosts: &[HostDesc], format: u8) {
 	b.put_varint(hosts.len() as u64);
 	for h in hosts {
-		h.put(b);
+		h.put(b, format);
 	}
 }
 
-fn get_hosts(r: &mut ByteReader) -> io::Result<Vec<HostDesc>> {
+fn get_hosts(r: &mut ByteReader, format: u8) -> io::Result<Vec<HostDesc>> {
 	let n = count(r, 16)?;
-	(0..n).map(|_| HostDesc::get(r)).collect()
+	(0..n).map(|_| HostDesc::get(r, format)).collect()
 }
 
 // ----- Addresses -----
@@ -241,7 +266,7 @@ pub struct EventRec {
 	pub time: i64,
 	pub kind: RouteEventKind,
 	pub ttl: u8,
-	/// HopAddress and Target: an address id of the frame's table.  DestinationTtl: the previous destination hop.
+	/// HopAddress and Target: an address id of the frame's table.  DestinationTtl: the previous destination hop.  Host: flags.
 	pub value: u32,
 	pub initial: bool,
 }
@@ -253,7 +278,7 @@ fn put_events(b: &mut Vec<u8>, events: &[EventRec], from: i64) {
 		b.put_varint(zigzag(e.time - from));
 		b.put_u8(e.kind as u8);
 		b.put_u8(e.ttl);
-		b.put_varint(if e.kind == RouteEventKind::DestinationTtl { e.value as u64 } else { addr_ref(e.value) });
+		b.put_varint(if e.kind.has_address() { addr_ref(e.value) } else { e.value as u64 });
 		b.put_u8(e.initial as u8);
 	}
 }
@@ -269,13 +294,15 @@ fn get_events(r: &mut ByteReader, from: i64, hosts: usize, addrs: usize) -> io::
 		let value = r.varint()?;
 		let initial = r.u8()? != 0;
 		let Some(kind) = RouteEventKind::from_u8(kind) else { continue };
-		let value = if kind == RouteEventKind::DestinationTtl {
-			(value & 0xFF) as u32
-		} else {
-			if value == 0 || value > addrs as u64 {
-				continue;
+		let value = match kind {
+			RouteEventKind::DestinationTtl => (value & 0xFF) as u32,
+			RouteEventKind::Host => (value & 0xFFFF) as u32,
+			_ => {
+				if value == 0 || value > addrs as u64 {
+					continue;
+				}
+				(value - 1) as u32
 			}
-			(value - 1) as u32
 		};
 		v.push(EventRec { host, time, kind, ttl, value, initial });
 	}
@@ -313,9 +340,14 @@ pub struct RawBatch {
 
 impl RawBatch {
 	pub fn encode(&self, from: i64) -> Vec<u8> {
+		self.encode_as(from, PAYLOAD_FORMAT)
+	}
+
+	/// In a given payload format (the version 5 one only to make test data).
+	pub fn encode_as(&self, from: i64, format: u8) -> Vec<u8> {
 		let mut b = Vec::with_capacity(64 + self.series.iter().map(|s| s.pings.len() * 3).sum::<usize>());
-		b.put_u8(PAYLOAD_FORMAT);
-		put_hosts(&mut b, &self.hosts);
+		b.put_u8(format);
+		put_hosts(&mut b, &self.hosts, format);
 		put_addrs(&mut b, &self.addrs);
 		put_events(&mut b, &self.events, from);
 		b.put_varint(self.series.len() as u64);
@@ -349,8 +381,8 @@ impl RawBatch {
 
 	pub fn decode(payload: &[u8], from: i64) -> io::Result<RawBatch> {
 		let mut r = ByteReader::new(payload);
-		format_byte(&mut r)?;
-		let hosts = get_hosts(&mut r)?;
+		let format = format_byte(&mut r)?;
+		let hosts = get_hosts(&mut r, format)?;
 		let addrs = get_addrs(&mut r)?;
 		let events = get_events(&mut r, from, hosts.len(), addrs.len())?;
 		let n = count(&mut r, 3)?;
@@ -414,10 +446,14 @@ impl SummaryBatch {
 	}
 
 	pub fn encode(&self, from: i64) -> Vec<u8> {
+		self.encode_as(from, PAYLOAD_FORMAT)
+	}
+
+	pub fn encode_as(&self, from: i64, format: u8) -> Vec<u8> {
 		let mut b = Vec::with_capacity(64 + self.series.iter().map(|s| s.buckets.len() * 8).sum::<usize>());
-		b.put_u8(PAYLOAD_FORMAT);
+		b.put_u8(format);
 		b.put_varint(self.bucket_ms as u64);
-		put_hosts(&mut b, &self.hosts);
+		put_hosts(&mut b, &self.hosts, format);
 		put_addrs(&mut b, &self.addrs);
 		b.put_varint(self.series.len() as u64);
 		let first_bucket = from.div_euclid(self.bucket_ms.max(1));
@@ -462,13 +498,13 @@ impl SummaryBatch {
 
 	pub fn decode(payload: &[u8], from: i64) -> io::Result<SummaryBatch> {
 		let mut r = ByteReader::new(payload);
-		format_byte(&mut r)?;
+		let format = format_byte(&mut r)?;
 		let bucket_ms = r.varint()?;
 		if bucket_ms == 0 || bucket_ms > 366 * 86_400_000 {
 			return Err(invalid("Invalid bucket width."));
 		}
 		let bucket_ms = bucket_ms as i64;
-		let hosts = get_hosts(&mut r)?;
+		let hosts = get_hosts(&mut r, format)?;
 		let addrs = get_addrs(&mut r)?;
 		let n = count(&mut r, 3)?;
 		let first_bucket = from.div_euclid(bucket_ms);
@@ -549,9 +585,13 @@ pub struct EventBatch {
 
 impl EventBatch {
 	pub fn encode(&self, from: i64) -> Vec<u8> {
+		self.encode_as(from, PAYLOAD_FORMAT)
+	}
+
+	pub fn encode_as(&self, from: i64, format: u8) -> Vec<u8> {
 		let mut b = Vec::new();
-		b.put_u8(PAYLOAD_FORMAT);
-		put_hosts(&mut b, &self.hosts);
+		b.put_u8(format);
+		put_hosts(&mut b, &self.hosts, format);
 		put_addrs(&mut b, &self.addrs);
 		put_events(&mut b, &self.events, from);
 		b
@@ -559,8 +599,8 @@ impl EventBatch {
 
 	pub fn decode(payload: &[u8], from: i64) -> io::Result<EventBatch> {
 		let mut r = ByteReader::new(payload);
-		format_byte(&mut r)?;
-		let hosts = get_hosts(&mut r)?;
+		let format = format_byte(&mut r)?;
+		let hosts = get_hosts(&mut r, format)?;
 		let addrs = get_addrs(&mut r)?;
 		let events = get_events(&mut r, from, hosts.len(), addrs.len())?;
 		Ok(EventBatch { hosts, addrs, events })
@@ -577,11 +617,15 @@ pub struct Catalog {
 
 impl Catalog {
 	pub fn encode(&self) -> Vec<u8> {
+		self.encode_as(PAYLOAD_FORMAT)
+	}
+
+	pub fn encode_as(&self, format: u8) -> Vec<u8> {
 		let mut b = Vec::new();
-		b.put_u8(PAYLOAD_FORMAT);
+		b.put_u8(format);
 		b.put_varint(self.hosts.len() as u64);
 		for (h, seen) in &self.hosts {
-			h.put(&mut b);
+			h.put(&mut b, format);
 			b.put_i64(*seen);
 		}
 		b
@@ -589,11 +633,11 @@ impl Catalog {
 
 	pub fn decode(payload: &[u8]) -> io::Result<Catalog> {
 		let mut r = ByteReader::new(payload);
-		format_byte(&mut r)?;
+		let format = format_byte(&mut r)?;
 		let n = count(&mut r, 24)?;
 		let mut hosts = Vec::with_capacity(n);
 		for _ in 0..n {
-			let h = HostDesc::get(&mut r)?;
+			let h = HostDesc::get(&mut r, format)?;
 			let seen = r.i64()?;
 			hosts.push((h, seen));
 		}
@@ -619,7 +663,7 @@ pub struct FileInfo {
 impl FileInfo {
 	pub fn encode(&self) -> Vec<u8> {
 		let mut b = Vec::new();
-		b.put_u8(PAYLOAD_FORMAT);
+		b.put_u8(INFO_FORMAT);
 		b.put_string(&self.config_guid);
 		b.put_string(&self.config_name);
 		b.put_varint(self.bucket_ms as u64);
@@ -629,7 +673,9 @@ impl FileInfo {
 
 	pub fn decode(payload: &[u8]) -> io::Result<FileInfo> {
 		let mut r = ByteReader::new(payload);
-		format_byte(&mut r)?;
+		if r.u8()? != INFO_FORMAT {
+			return Err(io::Error::new(io::ErrorKind::Unsupported, "Unknown info format."));
+		}
 		Ok(FileInfo { config_guid: r.string()?, config_name: r.string()?, bucket_ms: r.varint()? as i64, writer: r.string()? })
 	}
 }
@@ -641,6 +687,7 @@ mod tests {
 
 	pub fn host(key: &str) -> HostDesc {
 		HostDesc {
+			slot: 2,
 			key: key.into(),
 			mode: SessionMode::TraceRoute,
 			display_name: format!("Name of {key}"),
@@ -680,6 +727,7 @@ mod tests {
 		let events = vec![
 			EventRec { host: 0, time: from + 5, kind: RouteEventKind::HopAddress, ttl: 2, value: b2, initial: true },
 			EventRec { host: 1, time: from + 99, kind: RouteEventKind::DestinationTtl, ttl: 7, value: 6, initial: false },
+			EventRec { host: 1, time: from + 120, kind: RouteEventKind::Host, ttl: 0, value: 1, initial: false },
 		];
 		RawBatch { hosts: vec![host("a.example"), host("b.example")], addrs: addrs.entries, events, series }
 	}
@@ -761,11 +809,26 @@ mod tests {
 		}
 	}
 
+	/// Version 5 payloads (read to convert them) decode with slot 0.
+	#[test]
+	fn version_5_payloads_decode() {
+		let from = 1_765_000_000_000;
+		let b = sample_raw(2, from);
+		let d = RawBatch::decode(&b.encode_as(from, PAYLOAD_FORMAT_V5), from).unwrap();
+		let mut expected = b.clone();
+		for h in &mut expected.hosts {
+			h.slot = 0;
+		}
+		assert_eq!(d, expected);
+		let c = Catalog { hosts: vec![(host("a"), 5)] };
+		assert_eq!(Catalog::decode(&c.encode_as(PAYLOAD_FORMAT_V5)).unwrap().hosts[0].0.slot, 0);
+	}
+
 	#[test]
 	fn unknown_payload_format_is_unsupported() {
 		let from = 0;
 		let mut p = sample_raw(1, from).encode(from);
-		p[0] = 2;
+		p[0] = 3;
 		assert_eq!(RawBatch::decode(&p, from).unwrap_err().kind(), io::ErrorKind::Unsupported);
 	}
 }

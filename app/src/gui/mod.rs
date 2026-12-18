@@ -211,6 +211,9 @@ pub struct App {
 	border_drag: Option<(u64, usize, Vec<f32>, f32, Pos2)>,
 	/// With PINGTRACER_FPS set: frames drawn and the time spent in them, logged every 10 seconds.
 	fps: Option<(Instant, u32, Duration)>,
+	/// With PINGTRACER_SCREENSHOT set to a .bmp file's path: the window saves a picture of itself there every 3 seconds
+	/// (for testing: it works behind other windows, where capturing the screen does not), and when to ask for the next.
+	screenshot: Option<(std::path::PathBuf, Instant)>,
 }
 
 impl App {
@@ -253,6 +256,7 @@ impl App {
 			title_bar_frames: 0,
 			border_drag: None,
 			fps: std::env::var_os("PINGTRACER_FPS").map(|_| (Instant::now(), 0, Duration::ZERO)),
+			screenshot: std::env::var_os("PINGTRACER_SCREENSHOT").map(|p| (p.into(), Instant::now())),
 			host,
 		};
 		if app.pending_options {
@@ -1083,6 +1087,18 @@ impl eframe::App for App {
 				*busy = Duration::ZERO;
 			}
 		}
+		if let Some((path, next)) = &mut self.screenshot {
+			if Instant::now() >= *next {
+				*next = Instant::now() + Duration::from_secs(3);
+				let path = path.clone();
+				ui.ctx().send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image| {
+					if let Err(e) = save_bmp(&path, &image) {
+						crate::logger::info(&format!("The screenshot could not be saved: {e}"));
+					}
+				})));
+			}
+			ui.ctx().request_repaint_after(Duration::from_secs(1));
+		}
 	}
 
 	fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1312,4 +1328,27 @@ mod tests {
 		let panes = vec![(pane(1, false), r(0.0, 0.0, 800.0, 296.0)), (pane(2, true), r(0.0, 300.0, 800.0, 596.0)), (pane(3, false), r(0.0, 600.0, 800.0, 900.0))];
 		assert!(stacked_groups(&panes).is_empty());
 	}
+}
+
+/// Saves a picture as a 32-bit BMP file (PINGTRACER_SCREENSHOT).
+fn save_bmp(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Result<()> {
+	let [w, h] = image.resolution();
+	let size = 54 + w * h * 4;
+	let mut b = Vec::with_capacity(size);
+	b.extend_from_slice(b"BM");
+	b.extend_from_slice(&(size as u32).to_le_bytes());
+	b.extend_from_slice(&0u32.to_le_bytes());
+	b.extend_from_slice(&54u32.to_le_bytes());
+	b.extend_from_slice(&40u32.to_le_bytes());
+	b.extend_from_slice(&(w as i32).to_le_bytes());
+	b.extend_from_slice(&(-(h as i32)).to_le_bytes()); // top-down
+	b.extend_from_slice(&1u16.to_le_bytes());
+	b.extend_from_slice(&32u16.to_le_bytes());
+	b.extend_from_slice(&[0u8; 24]);
+	for p in image.pixels() {
+		b.extend_from_slice(&[p.b(), p.g(), p.r(), 255]);
+	}
+	let tmp = path.with_extension("tmp");
+	std::fs::write(&tmp, &b)?;
+	std::fs::rename(&tmp, path)
 }

@@ -220,7 +220,11 @@ impl PingDataWriter {
 	// ----- Segments -----
 
 	fn open_segment(&self, fs: &mut FileState, start_unix_ms: i64) -> io::Result<()> {
-		let name = build_segment_file_name(&self.session.host_key, self.session.mode, start_unix_ms);
+		let (key, mode) = {
+			let st = self.session.lock();
+			(st.host_key.clone(), st.mode)
+		};
+		let name = build_segment_file_name(&key, mode, start_unix_ms);
 		let mut path = self.directory.join(&name);
 		let stem = name.trim_end_matches(FILE_EXTENSION).to_string();
 		let mut i = 2;
@@ -236,13 +240,13 @@ impl PingDataWriter {
 				compression: self.compression,
 				start_unix_ms,
 				end_unix_ms: 0,
-				mode: self.session.mode,
+				mode,
 				interval_ms: st.interval_ms,
 				timeout_ms: st.timeout_ms,
 				target: Some(st.target),
 				display_name: st.display_name.clone(),
 				config_guid: self.config_guid.clone(),
-				host_key: self.session.host_key.clone(),
+				host_key: key.clone(),
 			};
 			(addresses, header, st.destination_ttl)
 		};

@@ -1,9 +1,10 @@
-# Saved data (storage format version 5)
+# Saved data (storage format version 6)
 
-How PingTracer 3 saves monitoring data on disk, starting with 3.0.0-a4. The code is in `app/src/storage/`: the
-container in `frame.rs`, the payloads in `codec.rs` and `stats.rs`, a configuration's files in `store.rs`, saving in
-`writer.rs`, converting version 4 data in `migrate.rs`, and opening one day file on its own in `day_file.rs`. Tests are
-in `tests.rs` (and the unit tests of each module); the size study is `study.rs`.
+How PingTracer 3 saves monitoring data on disk, starting with 3.0.0-a5 (3.0.0-a4 wrote version 5, which is converted;
+see "Converting older data"). The code is in `app/src/storage/`: the container in `frame.rs`, the payloads in
+`codec.rs` and `stats.rs`, a configuration's files in `store.rs`, saving in `writer.rs`, a graph slot in `session.rs`,
+converting version 5 data in `convert.rs` and version 4 data in `migrate.rs`, and opening one day file on its own in
+`day_file.rs`. Tests are in `tests.rs` (and the unit tests of each module); the size study is `study.rs`.
 
 These are long-term archives. The rules near the end ("Changing the format") say what later versions may change.
 
@@ -14,21 +15,23 @@ These are long-term archives. The rules near the end ("Changing the format") say
   each host. Graphs of older times are read from disk, at a resolution that suits the zoom.
 - **Summaries kept indefinitely, with no setting.** Saving data (on by default) always saves summaries. They are cheap
   enough to keep for decades.
-- **Few files.** Version 4 made a file per host per run per day: over 1,200 files in a few weeks. Version 5 makes one
+- **Few files.** Version 4 made a file per host per run per day: over 1,200 files in a few weeks. Since version 5 there is one
   file per configuration per local day for full-resolution data, plus a few summary files per configuration. Stopping
   and starting, a new hop, or a new host does not add files.
 - **Fault tolerance.** A crash, a full disk, a failed write or a damaged sector costs at most the data it touches. It
   never costs the rest of a file, and never stops PingTracer from saving.
+- **Rows that stay put.** The data is kept by graph slot and row, so a configuration's graph keeps its rows when its
+  host, its list or its mode changes (issue 79). See "Slots".
 - **Stable formats.** Every byte is specified below. Unknown future additions are skipped, not misread.
 
 ## Tiers
 
 | Tier | Bucket | File | One file per | Kept | Frame written |
 |---|---|---|---|---|---|
-| Full resolution | each ping | `raw-YYYY-MM-DD.ptrc` | local day | the configuration's retention setting (default 30 days) | each flush (`dataFlushIntervalSeconds`) |
-| 1 minute | 1 min | `1m-YYYY-MM.pts` | UTC month | 31 days | every 15 minutes (UTC) |
-| 15 minutes | 15 min | `15m-YYYY.pts` | UTC year | 366 days | daily rollup |
-| 1 hour | 1 h | `1h.pts` | (one file) | forever | daily rollup |
+| Full resolution | each ping | `raw-YYYY-MM-DD.ptday` | local day | the configuration's retention setting (default 30 days) | each flush (`dataFlushIntervalSeconds`) |
+| 1 minute | 1 min | `1m-YYYY-MM.ptsum` | UTC month | 31 days | every 15 minutes (UTC) |
+| 15 minutes | 15 min | `15m-YYYY.ptsum` | UTC year | 366 days | daily rollup |
+| 1 hour | 1 h | `1h.ptsum` | (one file) | forever | daily rollup |
 
 The files are in the configuration's data directory, `data/<configuration GUID>/`, next to `running.lock`.
 
@@ -47,7 +50,8 @@ The files are in the configuration's data directory, `data/<configuration GUID>/
   of 30 days), 1 or 2 one-minute files, 1 or 2 fifteen-minute files, and the 1-hour file: at most 36 with the default
   retention, however long the configuration has been monitoring.
 
-Measured on the user's data (December 2026), converting from version 4:
+Measured on the user's data (December 2026), converting from version 4 to version 5 in 3.0.0-a4. Converting to version
+6 changed the sizes by less than 1% (see "Converting older data"):
 
 | Configuration | Pings | v4 files | v4 size | v5 files | v5 size | Conversion time |
 |---|---|---|---|---|---|---|
@@ -58,6 +62,45 @@ Measured on the user's data (December 2026), converting from version 4:
 | All 8 configurations | | 1,229 | | 102 | | |
 
 Every ping was counted before and after (`real_data_conversion` below).
+
+## Slots
+
+A configuration's graph is a stack of **slots**, numbered from 1. A slot holds **rows**: a traced route has a row per
+hop (row n for TTL n), and a host pinged directly has one row, row 1. A slot's **occupant** is the host it pings: an
+entry of the host list, or an address a monitored program uses. The occupant, its mode, its address, and the addresses
+answering each row can all change; the slot and row numbers do not. Everything saved is kept by slot and row, so the
+graph continues across those changes.
+
+| Configuration | Slots |
+|---|---|
+| One host | Slot 1. With traceroute on, its rows are hops 1, 2, 3…; with it off, the host is row 1. |
+| Several hosts | The nth host of the list (duplicates removed) is in slot n. |
+| A monitored program | A host that the program starts to use takes the slot it had last, if no other host has had it since (after a restart), else the lowest free slot. When it is let go (unused for 60 seconds), its slot is free for the next host. With traceroute on, each slot is a traceroute of its own. |
+
+An edit to a running configuration that changes what it pings (its hosts, the program, traceroute, IPv4 preference,
+reverse DNS, or the event log file) restarts it at once (`run_identity` in `hub.rs`), and the slots are assigned again
+by these rules. So:
+
+- **Host changed:** same slot, new occupant. Its rows continue, and a mark in the graph shows the change.
+- **Traceroute turned off:** row 1 of slot 1 continues with the host. Rows 2 and up end.
+- **Traceroute turned on:** slot 1 grows rows as hops answer.
+- **Hosts added, removed or reordered:** each slot takes the host now at its position. Slots past the end of the list
+  end.
+- **List to program, or back:** the same, starting from slot 1.
+
+A slot that ends keeps its history, and the graphs draw it wherever its data is in view; it disappears when its data
+leaves the view. A list's slots past its length, and a program's slots not in use, are drawn only that way. The
+number of slots is bounded by the longest list the configuration has had, or for a program by the most hosts pinged
+at once (`MAX_PROCESS_TARGETS`, 20).
+
+- **The occupant change.** When a slot's occupant changes, the slot records a **host event** (route event kind 4, see
+  "Shared parts"), and its route tracking and destination hop start over. The graphs draw the event as a line across
+  the slot's rows, like a route change. A change made by editing the configuration is marked as such: it is drawn as
+  a solid, stronger line, so the history shows when the configuration was changed. A program's host coming or going
+  is drawn as a route change is.
+- **In memory** a slot is a `MonitoringSession` (`session.rs`). It keeps a list of its occupants and when each
+  began (at most 1,000; when loaded, those of the host events kept, 31 days), so the graphs can name the host at any
+  time in view, and so the writer can split its records by occupant.
 
 ## Size
 
@@ -122,7 +165,7 @@ zoom, all three graphs together, appeared within 233 ms. At finer zoom levels a 
 All integers are little-endian. A file is an 8-byte header followed by frames:
 
 ```text
-File header:  "PTRC"  u16 version (5)  u8 kind (1 = full-resolution day file, 2 = summary file)  u8 0
+File header:  "PTRC"  u16 version (6)  u8 kind (1 = full-resolution day file, 2 = summary file)  u8 0
 
 Frame:
   offset size
@@ -157,17 +200,17 @@ Frame:
   (`sync_data`). If the write fails, the file is cut back to where the frame began.
 - **New files** are written to `<name>.tmp`, flushed, then renamed into place, so a file never exists without its
   header and info frame.
-- **A file of a newer version** (version above 5) is never written to, moved or deleted. Its data is not shown.
+- **A file of a newer version** (version above 6) is never written to, moved or deleted. Its data is not shown.
 - **A file whose header cannot be read** is still read if its frames check: at least one frame's payload checksum
-  must be right. Frames of this format at a name of this version mean a version 5 file, since a new version must use
+  must be right. Frames of this format at a name of this version mean a version 6 file, since a new version must use
   new names (see "Changing the format"). The header is written again before the next append. A header that reads as
   a newer version is treated as one. A file with no frame that checks is renamed `<name>.damaged` and left for the
   user. PingTracer reports either case in the log.
 
 ### Payloads
 
-Every payload starts with a format byte (1). A reader that meets another value skips the frame and treats it like a
-damaged one (see "Changing the format").
+Every payload starts with a format byte (2; version 5 files have 1, read only to convert them). A reader that meets
+another value skips the frame and treats it like a damaged one (see "Changing the format").
 
 - **Varint:** unsigned LEB128.
 - **Zigzag** maps signed numbers to unsigned ones, so that small negative values stay short.
@@ -177,7 +220,8 @@ damaged one (see "Changing the format").
 #### Shared parts
 
 ```text
-host:         string key (the host entry, trimmed and lower-cased; or the address, in process monitoring)
+host:         varint slot (1 and up)
+              string key (the host entry, trimmed and lower-cased; or the address, in process monitoring)
               u8 mode (1 traceroute, 2 direct)
               string display name
               i32 interval ms   i32 timeout ms
@@ -189,17 +233,26 @@ addresses:    varint n, n of (address, string reverse DNS name or "")
 address ref:  varint, 0 for none, else the address table index + 1
 host ref:     varint index into the hosts table
 events:       varint n, n of: host ref, varint zigzag(time - from), u8 kind, u8 ttl,
-              varint value (kinds 1 hop address and 2 target: an address ref; kind 3 destination hop: the previous one),
-              u8 initial (1 when the event was the first answer, not a change)
+              varint value, u8 initial (1 when the event was the first answer, not a change)
 ```
 
-A host is identified by its key and mode. Event kinds a reader does not know are skipped.
+Event kinds and their values:
+
+| Kind | Event | ttl | value |
+|---|---|---|---|
+| 1 | Another address answered a hop | the hop | an address ref |
+| 2 | The destination hop changed | 0 | the previous destination hop (0 if unknown) |
+| 3 | The host name resolved to another address, pinged from then on | 0 | an address ref |
+| 4 | Another host took the slot (or the same host in the other mode): the event's host is the new occupant | 0 | 1 if the change was made by editing the configuration, else 0 |
+
+A host is identified by its slot, key and mode: one that was in two slots has a description in each. Event kinds a
+reader does not know are skipped.
 
 #### Info (0x01): the first frame of every file
 
 ```text
 format, string configuration GUID, string configuration name, varint bucket ms (0 in a day file),
-string writer ("PingTracer 3.0.0-a4")
+string writer ("PingTracer 3.0.0-a5")
 ```
 
 The frame's `from` and `to` are the period the file is for: the local day, the UTC month, the UTC year, or for the
@@ -211,18 +264,19 @@ The frame's `from` and `to` are the period the file is for: the local day, the U
 format, varint n, n of (host, i64 last seen in Unix ms)
 ```
 
-Written to the current 1-minute file when a host is new or its description changes, listing only those hosts. The
+Written to the current 1-minute file when a host is new to a slot or its description changes, listing only those
+hosts. The
 destination hop does not count as a change: it can change with every route change, and the data frames record it.
 Each summary file starts with a copy of the whole catalog when it is made. The rollup adds one to the 15-minute and
 1-hour files only for hosts whose description those files do not have yet, so a host that never changes is described
 once per file. The newest catalog in any file wins for each host, and the targets and answering hops of all of them
-are kept. Catalogs are how PingTracer knows the hosts of a configuration without reading its data.
+are kept. Catalogs are how PingTracer knows the slots of a configuration, and their hosts, without reading its data.
 
 The last-seen time is when the host last had data, as far as the writer knew. Catalogs are not rewritten to keep it
-current. When a configuration is loaded, `ConfigStore::hosts_seen` reads the newest data frames instead: newest first,
-each stretch of time from its coarsest tier (one 1-hour frame a day once rolled up), until each wanted host is found.
-The newest frame with data of a host gives its last-seen time and its current description. That is usually one frame.
-In process monitoring, the search stops at the retention period, which also tells which hosts were seen within it.
+current. When a configuration is loaded, `ConfigStore::slots_seen` reads the newest data frames instead: newest first,
+each stretch of time from its coarsest tier (one 1-hour frame a day once rolled up), until each slot is found. The
+newest frame with data in a slot gives its last host, that host's last-seen time and its current description. That is
+usually one frame. The slot's earlier hosts, within the event period, come from its host events.
 
 #### Full resolution (0x10)
 
@@ -236,8 +290,8 @@ varint n series, each:
   pings × address ref                                       (0 for a lost ping)
 ```
 
-One series per host and TTL. In direct mode the TTL is the one the configuration uses. Times are when each ping was
-sent.
+One series per host and row: the TTL sent in a traceroute, and 1 for a host pinged directly (the TTL actually sent is
+128). Times are when each ping was sent.
 
 #### Summary (0x20)
 
@@ -294,10 +348,14 @@ tests this.
 
 ## Saving
 
-There is one `RunWriter` for each run of a configuration, holding all of its sessions (hosts).
+There is one `RunWriter` for each run of a configuration, holding all of its sessions (slots).
 
 - **Flushes.** At each flush, every completed ping that can no longer change is written as one full-resolution frame
-  for all hosts. Frames are split at local midnight, because day files are local days.
+  for all slots. Frames are split at local midnight, because day files are local days.
+- **Occupant changes.** A slot's records are split at each change of occupant within the flush, and each part is
+  written under the host that had the slot then (`descriptor_at` and `occupant_changes_after` in `session.rs`). The
+  1-minute summaries are split the same way, so a bucket in which the occupant changed has a part for each host; the
+  graph query merges them.
 - **What "settled" means.** A ping is settled once it is older than now minus (the longest ping timeout still pending
   + 2 seconds). This is the point where the reply listener has stopped listening. The late-replies feature in
   `docs/TODO.md` must keep this true by waiting for its longer timeout here.
@@ -313,7 +371,7 @@ There is one `RunWriter` for each run of a configuration, holding all of its ses
   it. Repeated failures are logged once per kind.
 - **Stopping.** When monitoring stops, a final flush writes everything up to the end, including a partial 1-minute
   frame. If that succeeds, the sessions' floors move to the end, and the sessions hold no records.
-- **Removed hosts.** A host removed from a running configuration is written to the end and let go.
+- **Removed hosts.** A program's host that is let go is written to the end, and its slot freed.
 - **Saving turned off.** Turning saving off while running keeps the data in memory from then on (the floor becomes
   "memory only"), as before.
 
@@ -338,7 +396,8 @@ from it. That happens after a crash between the two writes, or when a 1-minute f
 
 ### Graph queries
 
-A query asks for one host's statistics in columns of a given width, from the time before the session's floor.
+A query asks for one slot's statistics in columns of a given width, from the time before the session's floor. Each
+frame's series of every host in that slot are merged into the slot's rows.
 `ConfigStore::query` tries the tiers in an order chosen by the column width:
 
 | Column width | Order |
@@ -361,7 +420,7 @@ second to 1 day.
 
 ### Opening a day file on its own
 
-History can open one day file (`day_file.rs`). Each of its hosts becomes a read-only session. Version 4 files still
+History can open one day file (`day_file.rs`). Each of its slots becomes a read-only session. Version 4 files still
 open as before.
 
 ### Another instance
@@ -369,21 +428,57 @@ open as before.
 Two PingTracer instances never run the same configuration at once (`running.lock`). An instance that only views it
 notices when its files change (`is_stale`) and re-reads its index.
 
-## Converting version 4 data
+## Converting older data
 
-At the first start of a version 5 program, `migrate.rs` converts a configuration's version 4 segment files when they
-are first loaded. It works one local day at a time, with the configuration's run lock held:
+Older data is converted when a configuration is first loaded by a newer version, with its run lock held. Both
+conversions write version 6 frames, read them back, compare the ping counts of every tier, and only then delete the
+old files. A conversion that fails keeps the old files and runs again at the next load; the frames written the first
+time are discarded by the overlap rule (`interrupted_conversion_resumes` tests this).
+
+### Slots for data that had none
+
+Versions 4 and 5 kept data by host, so the conversion works out the slots (`SlotPlan` in `convert.rs`). It finds when
+each host had data, joining breaks shorter than 60 seconds. Then, in the order the hosts started:
+
+1. A host of the configuration's current list takes its place in the list, if no other host had that slot then.
+2. Any other host takes the lowest slot that no other host had then.
+3. A monitored program's hosts share at most 20 slots; past that, a host shares the slot that frees soonest.
+
+This gives a traced route slot 1 whatever its host was, the hosts of a list the slots the list gives them, and a
+program's hosts the slots they would have had. A host event is written at each change of a slot's host, marked as a
+configuration change in a list configuration and not in a program's. Direct pings move from TTL 0 to row 1.
+
+### Version 5 (3.0.0-a4)
+
+`convert.rs` reads every version 5 frame (`.ptrc` day files and `.pts` summary files) twice: once to find each
+host's times, from the finest tier that covers each time, and once to convert. It writes each frame with the same time
+range, converting the frames of a tier on up to 16 threads and appending each file's frames together. Measured on the
+user's data (December 2026, release build, 32 threads):
+
+| Configuration | Pings | Size before | Size after | Time |
+|---|---|---|---|---|
+| www.google.com ipv4 (traceroute) | 46.3 million | 32.0 MB | 31.9 MB | 3.0 s |
+| switches (13 hosts) | 28.8 million | 21.0 MB | 21.0 MB | 1.9 s |
+| www.google.com ipv6 (traceroute) | 28.6 million | 19.8 MB | 19.8 MB | 2.1 s |
+| chrome.exe (process monitoring, 474 version 4 files, into 20 slots) | 61,044 | 0.2 MB | 0.1 MB | 0.3 s |
+
+Of the 3.0 s, finding the hosts' times takes about 0.6 s, converting the frames (decoding, then encoding and Brotli
+compression, in parallel) about 1.5 s, and reading back and counting about 0.5 s; the rest is writing. Appending each
+frame with its own flush to disk had cost another 1.7 s. Configurations load in parallel, so the first start takes
+about as long as the largest one.
+
+### Version 4
+
+`migrate.rs` converts a configuration's version 4 segment files one local day at a time:
 
 1. Load the day's segments and merge them by host.
 2. The coverage is each segment's start-to-end range. Segments of one run are joined.
-3. Write the day's full-resolution and 1-minute frames in 15-minute pieces, and its event frames.
+3. Write the day's full-resolution and 1-minute frames in 15-minute pieces, and its event frames, with the hosts in
+   the slots of the plan above (made from every segment's time range first).
 4. Read the frames back and compare the ping counts.
 5. Only then, delete the day's version 4 files.
 
-At the end it writes a catalog. A day that fails keeps its old files and is converted again at the next start. The
-frames written the first time are discarded by the overlap rule (`interrupted_conversion_resumes` tests this).
-
-Version 4 files that cannot be read are left in place and reported.
+At the end it writes a catalog. Version 4 files that cannot be read are left in place and reported.
 
 ## Fault tolerance
 
@@ -411,11 +506,16 @@ Other tests:
 - `removed_hosts_are_let_go` and `saving_turned_off_while_running`.
 - `load_opens_sessions_from_the_catalog` and `day_files_open_on_their_own`.
 - `last_seen_comes_from_the_data`: catalogs are written once, and the data tells when hosts were last seen.
-- `converts_version_4`.
+- `converts_version_4`, `converts_version_5` and `converts_version_4_hosts_into_slots`: every ping is kept, in the
+  slot and row it belongs in.
+- `a_changed_host_continues_the_slot`: issue 79's case, in memory and reopened from disk.
+- The slot plan's unit tests in `convert.rs`: a changed host keeps the slot, a list gets slots in its order, a
+  program's hosts reuse free slots and share them past the limit.
 - Unit tests of every encoding, with fuzzed and truncated input: `frame.rs`, `codec.rs`, `stats.rs`.
 
 The ignored test `real_data_conversion` converts a copy of a real data folder and checks that every ping is there
-afterwards. Set `PT_DATA` to a `data` folder; the test copies it first:
+afterwards. Set `PT_DATA` to a `data` folder; the test copies it first, and takes the configurations' host lists from
+the `hosts.cfg` next to it:
 
 ```text
 cargo test --release storage::tests::real_data_conversion -- --ignored --nocapture
@@ -425,7 +525,11 @@ cargo test --release storage::tests::real_data_conversion -- --ignored --nocaptu
 
 These files are archives that later versions must read. The rules:
 
-- **Never change the meaning of existing bytes.** Version 5 files will be read as they are, forever.
+- **Never change the meaning of existing bytes.** Version 6 files will be read as they are, forever.
+- **Or convert, once.** While PingTracer 3 is in alpha, a change that would otherwise leave two ways to read the same
+  data may instead convert the files, as version 6 did with version 5 (the files' meaning changed: hosts became
+  slots). That keeps one read path. A conversion must count every ping before deleting anything, and older versions
+  cannot read the converted files.
 - **New kinds of data get a new frame type.** Readers skip frame types they do not know. A new tier gets new file
   names; readers ignore names they do not parse.
 - **Changes to an existing payload get a new format byte.** A reader skips a payload of a format it does not know, as

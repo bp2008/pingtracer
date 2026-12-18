@@ -1,8 +1,8 @@
-//! The container of PingTracer's data files (format version 5; see `docs/storage.md`): an 8-byte file header followed by
+//! The container of PingTracer's data files (format version 6; see `docs/storage.md`): an 8-byte file header followed by
 //! frames, each of which checks itself.
 //!
 //! ```text
-//! File header:  "PTRC"  u16 version (= 5)  u8 kind (1 = full-resolution day file, 2 = summary file)  u8 reserved (0)
+//! File header:  "PTRC"  u16 version (= 6)  u8 kind (1 = full-resolution day file, 2 = summary file)  u8 reserved (0)
 //! Frame:
 //!   0  4  sync      A5 5A 46 72
 //!   4  1  type      what the payload holds (see codec.rs)
@@ -26,7 +26,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub const MAGIC: &[u8; 4] = b"PTRC";
-pub const FORMAT_VERSION: u16 = 5;
+pub const FORMAT_VERSION: u16 = 6;
+/// Version 5 files are read only to convert them (the container is the same; the payloads differ).
+pub const FORMAT_VERSION_V5: u16 = 5;
 pub const FILE_HEADER_LEN: u64 = 8;
 pub const FRAME_SYNC: [u8; 4] = [0xA5, 0x5A, 0x46, 0x72];
 pub const FRAME_HEADER_LEN: usize = 32;
@@ -294,19 +296,24 @@ impl Scan {
 	}
 }
 
-/// Reads the file header.  Err(InvalidData) for a file that is not a version 5 PingTracer file; Err(Unsupported) for a
+/// Reads the file header.  Err(InvalidData) for a file that is not a version 6 PingTracer file; Err(Unsupported) for a
 /// newer version.
 pub fn read_file_header(file: &File) -> io::Result<FileKind> {
+	read_file_header_of(file, FORMAT_VERSION)
+}
+
+/// [`read_file_header`] for a file of the given version.
+pub fn read_file_header_of(file: &File, expected_version: u16) -> io::Result<FileKind> {
 	let mut h = [0u8; FILE_HEADER_LEN as usize];
 	if read_full_at(file, &mut h, 0)? < h.len() || &h[..4] != MAGIC {
 		return Err(invalid("Not a PingTracer data file."));
 	}
 	let version = u16::from_le_bytes([h[4], h[5]]);
-	if version > FORMAT_VERSION {
+	if version > expected_version {
 		return Err(io::Error::new(io::ErrorKind::Unsupported, format!("This data file was written by a newer version of PingTracer (format {version}).")));
 	}
-	if version != FORMAT_VERSION {
-		return Err(invalid("Not a version 5 PingTracer data file."));
+	if version != expected_version {
+		return Err(invalid(&format!("Not a version {expected_version} PingTracer data file.")));
 	}
 	FileKind::from_u8(h[6]).ok_or_else(|| invalid("Unknown kind of data file."))
 }
@@ -326,9 +333,14 @@ pub fn scan(file: &File, verify_payloads: bool) -> io::Result<Scan> {
 /// whose payload checks, so that damage to the header costs no more than damage anywhere else.  (A newer format would
 /// use other file names, so a file of this name with frames of this format is of this version.)
 pub fn scan_as(file: &File, verify_payloads: bool, expected: Option<FileKind>) -> io::Result<Scan> {
+	scan_version(file, verify_payloads, expected, FORMAT_VERSION)
+}
+
+/// [`scan_as`] for a file of the given version (5, to convert it).
+pub fn scan_version(file: &File, verify_payloads: bool, expected: Option<FileKind>, version: u16) -> io::Result<Scan> {
 	let file_len = file.metadata()?.len();
 	let mut s = Scan { file_len, valid_end: FILE_HEADER_LEN.min(file_len), ..Default::default() };
-	match (read_file_header(file), expected) {
+	match (read_file_header_of(file, version), expected) {
 		(Ok(k), _) => s.kind = Some(k),
 		(Err(e), Some(k)) if e.kind() == io::ErrorKind::InvalidData && file_len >= FILE_HEADER_LEN => {
 			s.kind = Some(k);
@@ -503,7 +515,13 @@ impl AppendFile {
 	}
 
 	/// Appends one frame (from [`encode_frame`]) and flushes it to the disk.  Returns where it was written.
+	#[cfg(test)]
 	pub fn append(&mut self, frame: &[u8]) -> io::Result<FrameInfo> {
+		Ok(self.append_all(&[frame])?.remove(0))
+	}
+
+	/// Appends frames with one write and one flush to disk; all or none of them.
+	pub fn append_all(&mut self, frames: &[&[u8]]) -> io::Result<Vec<FrameInfo>> {
 		if self.dirty {
 			let s = scan(&self.file, true)?;
 			if s.has_bad_tail() {
@@ -512,9 +530,22 @@ impl AppendFile {
 			self.end = s.valid_end;
 			self.dirty = false;
 		}
-		let header = parse_header(frame).ok_or_else(|| invalid("Not a frame."))?;
 		let at = self.end;
-		let result = write_all_at(&self.file, frame, at).and_then(|_| self.file.sync_data());
+		let mut infos = Vec::with_capacity(frames.len());
+		let mut offset = at;
+		for f in frames {
+			let header = parse_header(f).ok_or_else(|| invalid("Not a frame."))?;
+			infos.push(FrameInfo { offset, header });
+			offset += f.len() as u64;
+		}
+		let joined;
+		let bytes: &[u8] = if frames.len() == 1 {
+			frames[0]
+		} else {
+			joined = frames.concat();
+			&joined
+		};
+		let result = write_all_at(&self.file, bytes, at).and_then(|_| self.file.sync_data());
 		if let Err(e) = result {
 			// Leave nothing half written behind.
 			if self.file.set_len(at).and_then(|_| self.file.sync_data()).is_err() {
@@ -522,8 +553,8 @@ impl AppendFile {
 			}
 			return Err(e);
 		}
-		self.end = at + frame.len() as u64;
-		Ok(FrameInfo { offset: at, header })
+		self.end = offset;
+		Ok(infos)
 	}
 
 	pub fn len(&self) -> u64 {
@@ -715,7 +746,7 @@ mod tests {
 		drop(o);
 		let good = std::fs::read(&p).unwrap();
 		// The magic, an older version, the kind.  (A version that reads as newer is left alone: never touched.)
-		for (i, x) in [(0, 0x41), (1, 0x41), (2, 0x41), (3, 0x41), (4, 0x01), (6, 0x41)] {
+		for (i, x) in [(0, 0x41), (1, 0x41), (2, 0x41), (3, 0x41), (4, 0x02), (6, 0x41)] {
 			let mut b = good.clone();
 			b[i] ^= x;
 			std::fs::write(&p, &b).unwrap();

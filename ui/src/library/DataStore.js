@@ -34,6 +34,47 @@ const RECENT_KEEP_MS = 120000;
 export const ADDR_NONE = 0xFFFF;
 export const RTT_LOST = 0xFFFF;
 export const FLAG_MULTI_ADDR = 1;
+/** In the value of a 'host' route event: the change was an edit of the configuration. */
+export const HOST_CONFIGURED = 1;
+
+/*
+ * Graph slots: a configuration's sessions are its graph slots (meta.slot, from 1), in order.  The host in a slot can
+ * change (meta.occupants lists them, oldest first, with when each came: { sinceMs, key, mode, displayName, configured }),
+ * and its rows continue.  A host pinged directly is in row 1.
+ */
+
+/** The host in a session's slot at time `t` (ms), or null. */
+export function occupantAt(meta, t)
+{
+	const list = meta.occupants || [];
+	let found = null;
+	for (const o of list) { if (o.sinceMs <= t) found = o; else break; }
+	return found || list[0] || null;
+}
+
+/** The name of the host in a session's slot at time `t`. */
+export function nameAt(meta, t)
+{
+	const o = occupantAt(meta, t);
+	return o && (meta.occupants || []).length > 1 && o.displayName ? o.displayName : meta.displayName;
+}
+
+/** Whether a slot had a traced route at some time (its rows are hops), though its host may be pinged directly now. */
+export function everTraced(meta)
+{
+	return meta.mode === 'trace' || (meta.occupants || []).some(o => o.mode === 'trace');
+}
+
+/** How many graph slots a run of a configuration gives hosts: one per host listed (once each); none for a program. */
+export function slotCount(cfg)
+{
+	if (!cfg || (cfg.processName || '').trim()) return 0;
+	const seen = new Set();
+	for (const h of cfg.hosts || [])
+		for (const p of String(typeof h === 'string' ? h : (h && h.hostname) || '').split(/[,\s]+/))
+			if (p.trim()) seen.add(p.trim().toLowerCase());
+	return seen.size;
+}
 
 /** Aggregated statistics for up to CHUNK_COLS columns of one hop. */
 export class HopChunk
@@ -401,6 +442,8 @@ class DataStore
 			s = new SessionData(m);
 			this.sessions.set(m.id, s);
 			this.order.push(m.id);
+			// A configuration's sessions in slot order (a stable sort: those of other channels keep theirs).
+			this.order.sort((a, b) => ((this.sessions.get(a).meta.slot || 0) - (this.sessions.get(b).meta.slot || 0)));
 		}
 		else
 		{

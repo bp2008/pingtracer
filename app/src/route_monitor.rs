@@ -250,7 +250,8 @@ impl RouteMonitor {
 			let number = tr.cycle_number;
 			// The target is read each cycle: it changes when the host name resolves to a different address.
 			let target = st.target;
-			let ttls = if self.trace_route { self.choose_trace_ttls(&st, &mut tr) } else { vec![0u8] };
+			// A host pinged directly is in row 1 (but the TTL sent is high enough to reach it).
+			let ttls = if self.trace_route { self.choose_trace_ttls(&st, &mut tr) } else { vec![1u8] };
 			let dispatched: Vec<(u8, RecordHandle)> = ttls.iter().map(|&ttl| (ttl, self.session.begin_ping(&mut st, ttl))).collect();
 			if !dispatched.is_empty() {
 				tr.active.insert(
@@ -271,7 +272,7 @@ impl RouteMonitor {
 		let timeout = self.timeout_ms.load(Ordering::Relaxed) as u32;
 		for (ttl, handle) in ttls_handles {
 			let me = Arc::clone(self);
-			let ping_ttl = if ttl == 0 { self.direct_ttl } else { ttl };
+			let ping_ttl = if self.trace_route { ttl } else { self.direct_ttl };
 			self.in_flight.fetch_add(1, Ordering::Relaxed);
 			let future = self.pinger.ping(target, ping_ttl, timeout);
 			crate::rt::spawn(async move {
@@ -324,7 +325,7 @@ impl RouteMonitor {
 			self.process_trace_result(&mut st, &mut tr, &mut cycle, ttl, handle, outcome);
 		} else {
 			let ok = outcome.kind == PingOutcomeKind::EchoReply;
-			self.session.complete_ping(&mut st, 0, handle, ok, outcome.rtt_ms, if ok { Some(outcome.from.unwrap_or(cycle.target)) } else { None });
+			self.session.complete_ping(&mut st, ttl, handle, ok, outcome.rtt_ms, if ok { Some(outcome.from.unwrap_or(cycle.target)) } else { None });
 		}
 		cycle.remaining -= 1;
 		if cycle.remaining == 0 {

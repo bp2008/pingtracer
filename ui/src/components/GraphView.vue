@@ -424,8 +424,8 @@ export default {
 				const s = info.row.session;
 				return {
 					key: s.id + ':' + info.ttl,
-					hop: info.ttl === 0 ? '' : String(info.ttl),
-					name: info.ttl === 0 ? s.meta.displayName : info.row.unreached ? 'and beyond' : (info.host || info.address || ''),
+					hop: info.direct ? '' : String(info.ttl),
+					name: info.direct ? info.sessionName : info.row.unreached ? 'and beyond' : (info.host || info.address || ''),
 					value,
 					cls,
 				};
@@ -838,7 +838,7 @@ export default {
 			this.tipX = plot.left + this.mouse.x;
 			this.tipY = plot.top + this.mouse.y;
 			if (!info) { this.tip = null; this.tipKey = ''; return; }
-			const title = info.ttl === 0 ? info.sessionName
+			const title = info.direct ? info.sessionName
 				: info.row.unreached ? `Hop ${info.ttl} and beyond: ${info.row.session.meta.target} has not answered`
 					: `Hop ${info.ttl}`;
 			const time = formatColumnRange(info.startMs, info.endMs, info.msPerCol);
@@ -878,7 +878,7 @@ export default {
 			const tip = {
 				title,
 				time,
-				address: info.address ? info.address + (info.isDestination && info.ttl !== 0 ? '  (destination)' : '') : '',
+				address: info.address ? info.address + (info.isDestination && !info.direct ? '  (destination)' : '') : '',
 				host: info.host,
 				multi: info.multi,
 				value,

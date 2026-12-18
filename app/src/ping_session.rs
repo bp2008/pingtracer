@@ -59,23 +59,25 @@ pub fn host_list(config: &PingConfiguration) -> Vec<String> {
 		.collect()
 }
 
-/// The mode of every session of a configuration that monitors a process (whose hosts are not known in advance).
-pub fn process_session_mode(config: &PingConfiguration) -> Option<SessionMode> {
-	config.is_process().then_some(if config.do_trace_route { SessionMode::TraceRoute } else { SessionMode::Direct })
+/// The (host key, mode) pairs a run of the configuration creates sessions for, in display order: the nth is in graph
+/// slot n.
+pub fn session_keys(config: &PingConfiguration) -> Vec<(String, SessionMode)> {
+	slot_hosts(config).into_iter().map(|(_, k, m)| (k, m)).collect()
 }
 
-/// The (host key, mode) pairs a run of the configuration creates sessions for, in display order.
-pub fn session_keys(config: &PingConfiguration) -> Vec<(String, SessionMode)> {
+/// The hosts a run of the configuration pings, as (host entry, host key, mode): the nth is in graph slot n.  A host
+/// listed twice is pinged once.
+fn slot_hosts(config: &PingConfiguration) -> Vec<(String, String, SessionMode)> {
 	let hosts = host_list(config);
 	let mode = if config.do_trace_route && hosts.len() == 1 { SessionMode::TraceRoute } else { SessionMode::Direct };
-	let mut keys: Vec<(String, SessionMode)> = Vec::new();
+	let mut out: Vec<(String, String, SessionMode)> = Vec::new();
 	for h in &hosts {
-		let k = (normalize_host_key(h), mode);
-		if !keys.contains(&k) {
-			keys.push(k);
+		let k = normalize_host_key(h);
+		if !out.iter().any(|x| x.1 == k) {
+			out.push((h.clone(), k, mode));
 		}
 	}
-	keys
+	out
 }
 
 /// What a run tells its owner.  `Arc<dyn Fn ...>` is a shared pointer to a callable closure that may be called from any
@@ -129,7 +131,8 @@ struct RunState {
 	monitors: Vec<Arc<RouteMonitor>>,
 	/// The host string each monitored session was started from.
 	host_sessions: Vec<(String, Arc<MonitoringSession>)>,
-	unresolved: Vec<String>,
+	/// Hosts not resolved yet, with their slots.
+	unresolved: Vec<(String, u32)>,
 	/// The listeners this run attached to each session (sessions outlive runs): the counting one and the event log's.
 	listeners: Vec<(Arc<MonitoringSession>, u64, u64)>,
 	timers: Vec<JoinHandle<()>>,
@@ -277,12 +280,13 @@ impl PingSession {
 		));
 
 		let mut unresolved = Vec::new();
-		for host in &hosts {
+		for (i, (host, _, _)) in slot_hosts(&self.config).into_iter().enumerate() {
 			if self.stop_requested.load(Ordering::Relaxed) {
 				break;
 			}
-			if !self.try_start_host(host, false) {
-				unresolved.push(host.clone());
+			let slot = i as u32 + 1;
+			if !self.try_start_host(&host, Some(slot), false) {
+				unresolved.push((host, slot));
 			}
 		}
 		{
@@ -297,7 +301,8 @@ impl PingSession {
 		}
 		let mut timers = vec![self.event_log_timer()];
 		if !unresolved.is_empty() {
-			self.log(format!("Will keep trying to resolve {} every {} seconds.", unresolved.join(", "), RESOLVE_RETRY_SECONDS));
+			let names: Vec<&str> = unresolved.iter().map(|(h, _)| h.as_str()).collect();
+			self.log(format!("Will keep trying to resolve {} every {} seconds.", names.join(", "), RESOLVE_RETRY_SECONDS));
 			timers.push(self.spawn_timer(Duration::from_secs(RESOLVE_RETRY_SECONDS), |run| run.retry_unresolved()));
 		}
 		timers.push(self.spawn_timer(PRUNE_INTERVAL, |run| {
@@ -348,12 +353,12 @@ impl PingSession {
 	fn retry_unresolved(self: &Arc<Self>) -> bool {
 		let Ok(_guard) = self.retry_lock.try_lock() else { return true };
 		let pending = self.state.lock().unwrap().unresolved.clone();
-		for host in pending {
+		for (host, slot) in pending {
 			if self.stop_requested.load(Ordering::Relaxed) {
 				return false;
 			}
-			if self.try_start_host(&host, true) {
-				self.state.lock().unwrap().unresolved.retain(|h| *h != host);
+			if self.try_start_host(&host, Some(slot), true) {
+				self.state.lock().unwrap().unresolved.retain(|h| h.1 != slot);
 			}
 		}
 		!self.state.lock().unwrap().unresolved.is_empty()
@@ -390,15 +395,52 @@ impl PingSession {
 		}
 	}
 
-	/// Resolves a host and starts monitoring it.  Returns false if the name could not be resolved.
-	fn try_start_host(self: &Arc<Self>, host: &str, quiet_failure: bool) -> bool {
+	/// The lowest graph slot no monitor of this run uses (a monitored process's new host takes it).
+	fn free_slot(st: &RunState) -> u32 {
+		let mut slot = 1;
+		while st.sessions.iter().any(|s| s.slot == slot) {
+			slot += 1;
+		}
+		slot
+	}
+
+	/// The running session of a host.
+	fn host_session(&self, host_key: &str) -> Option<Arc<MonitoringSession>> {
+		self.state.lock().unwrap().host_sessions.iter().find(|(_, s)| s.lock().host_key == host_key).map(|(_, s)| Arc::clone(s))
+	}
+
+	/// Resolves a host and starts monitoring it in a graph slot (None: the slot it had last if that is free, else the
+	/// lowest free one).  The slot's graph continues;
+	/// if it had another host, the change is marked in it.  Returns false if the name could not be resolved.
+	fn try_start_host(self: &Arc<Self>, host: &str, slot: Option<u32>, quiet_failure: bool) -> bool {
 		let (timeout_ms, max_hops) = {
 			let s = self.settings.lock().unwrap();
 			(s.ping_timeout_ms.clamp(200, 30000), s.max_hops_default)
 		};
 		let mode = if self.trace_route { SessionMode::TraceRoute } else { SessionMode::Direct };
 		let host_key = normalize_host_key(host);
-		let existing = self.data.find(&host_key, mode);
+		let slot = slot.unwrap_or_else(|| {
+			// A host comes back to the slot it had last, if no other host has had it since (a program's hosts after a
+			// restart); otherwise it takes the lowest free one.
+			let st = self.state.lock().unwrap();
+			self.data
+				.sessions()
+				.into_iter()
+				.filter_map(|s| {
+					let l = s.lock();
+					(l.host_key == host_key && l.mode == mode).then(|| (l.occupants.last().map_or(i64::MIN, |o| o.since_unix_ms), s.slot))
+				})
+				.max()
+				.map(|(_, slot)| slot)
+				.filter(|slot| !st.sessions.iter().any(|s| s.slot == *slot))
+				.unwrap_or_else(|| Self::free_slot(&st))
+		});
+		let existing = self.data.slot(slot);
+		// The slot had this host last (rather than another host, or this one in the other mode).
+		let same_host = existing.as_ref().is_some_and(|s| {
+			let st = s.lock();
+			st.host_key == host_key && st.mode == mode
+		});
 		// While paused, a session keeps the interval it had (a new one gets a placeholder) until pings resume.
 		let configured = self.state.lock().unwrap().interval_ms;
 		let paused = configured <= 0;
@@ -411,7 +453,7 @@ impl PingSession {
 			}
 		};
 		// A resumed session keeps the address it pinged before while the name still resolves to it.
-		let keep = existing.as_ref().map(|s| s.lock().target);
+		let keep = existing.as_ref().filter(|_| same_host).map(|s| s.lock().target);
 		let (ip, display_name) = match dns::resolve_host(host, self.config.prefer_ipv4, keep) {
 			Ok(r) => r,
 			Err(e) => {
@@ -425,15 +467,15 @@ impl PingSession {
 		let pinger = self.make_pinger(host);
 		{
 			let st = self.state.lock().unwrap();
-			// The same host listed twice: monitor it once.
-			if st.sessions.iter().any(|s| s.host_key == host_key && s.mode == mode) {
+			// Already monitored (a retry that raced another).
+			if st.sessions.iter().any(|s| s.slot == slot || s.lock().host_key == host_key) {
 				return true;
 			}
 		}
 		let is_new = existing.is_none();
 		let session = match existing {
 			Some(s) => s,
-			None => MonitoringSession::new(ip, &display_name, mode, interval_ms, timeout_ms, 0, false, Some(&host_key)),
+			None => MonitoringSession::new(ip, &display_name, mode, interval_ms, timeout_ms, 0, false, Some(&host_key), slot),
 		};
 		let previous_target = session.lock().target;
 		if self.config.reverse_dns_lookup {
@@ -452,15 +494,12 @@ impl PingSession {
 		if self.stop_requested.load(Ordering::Relaxed) && quiet_failure {
 			return true;
 		}
-		self.wire_session_events(&session);
 		{
 			// Under writer_lock, so that turning saving on or off (apply_settings) cannot miss this session.
 			let _w = self.writer_lock.lock().unwrap();
 			let writer = if self.save_to_disk() { Some(self.run_writer()) } else { None };
 			let mut st = self.state.lock().unwrap();
 			if self.stop_requested.load(Ordering::Relaxed) && quiet_failure {
-				drop(st);
-				self.unwire_session_events(&session);
 				return true;
 			}
 			st.sessions.push(Arc::clone(&session));
@@ -471,9 +510,14 @@ impl PingSession {
 				w.add_session(&session);
 			}
 		}
+		// After the writer follows the slot (so the change is saved), before the event log does (so it logs the new host).
+		let changed = !is_new && !same_host && session.set_occupant(&host_key, mode, &display_name, ip, !self.config.is_process());
+		self.wire_session_events(&session);
 		if is_new {
 			self.data.add(Arc::clone(&session));
 			(self.events.session_created)(&session);
+		} else if changed {
+			session.update_target(ip, &display_name, Some(timeout_ms));
 		} else {
 			// After the writer exists, so that a change of address (a route event) is saved.
 			session.reset_route_tracking();
@@ -487,7 +531,13 @@ impl PingSession {
 			if self.trace_route { "Tracing route to " } else { "Pinging " },
 			display_name,
 			if paused { " (paused)".to_string() } else { format!(" every {interval_ms} ms") },
-			if is_new { "" } else { " (continuing the saved graph)" }
+			if is_new {
+				String::new()
+			} else if changed {
+				format!(" (in graph slot {slot}, after another host)")
+			} else {
+				" (continuing the saved graph)".to_string()
+			}
 		));
 		{
 			// The interval may have changed while this host was being resolved; the monitor must not miss that.
@@ -630,15 +680,16 @@ impl PingSession {
 		}
 		drop(p);
 
+		// Stopping first frees graph slots for the hosts started.
+		for ip in to_stop {
+			self.stop_host(ip);
+		}
 		for ip in to_start {
 			if self.stop_requested.load(Ordering::Relaxed) {
 				return;
 			}
-			self.try_start_host(&ip.to_string(), true);
+			self.try_start_host(&ip.to_string(), None, true);
 			self.apply_host_name(ip);
-		}
-		for ip in to_stop {
-			self.stop_host(ip);
 		}
 		let json = self.flows_json(running, pids.len(), &listed, flows.len());
 		(self.events.process_flows)(json);
@@ -647,12 +698,11 @@ impl PingSession {
 	/// The process and its remote hosts, for the user interface: { running, instances, tracing, note, total, flows: [...] }.
 	fn flows_json(&self, running: bool, instances: usize, listed: &[&process_net::Flow], total: usize) -> Value {
 		let p = self.process.lock().unwrap();
-		let mode = if self.trace_route { SessionMode::TraceRoute } else { SessionMode::Direct };
 		let items: Vec<Value> = listed
 			.iter()
 			.map(|f| {
 				let monitored = p.hosts.get(&f.remote).is_some_and(|h| h.monitored);
-				let session = self.data.find(&normalize_host_key(&f.remote.to_string()), mode);
+				let session = if monitored { self.host_session(&normalize_host_key(&f.remote.to_string())) } else { None };
 				json!({
 					"ip": f.remote.to_string(),
 					"host": p.names.get(&f.remote).cloned().flatten().unwrap_or_default(),
@@ -697,8 +747,7 @@ impl PingSession {
 			Some(Some(n)) if !n.is_empty() => n.clone(),
 			_ => return,
 		};
-		let mode = if self.trace_route { SessionMode::TraceRoute } else { SessionMode::Direct };
-		let Some(session) = self.data.find(&normalize_host_key(&ip.to_string()), mode) else { return };
+		let Some(session) = self.host_session(&normalize_host_key(&ip.to_string())) else { return };
 		let display = format!("{name} [{ip}]");
 		if session.lock().display_name != display {
 			session.update_target(ip, &display, None);
@@ -714,7 +763,7 @@ impl PingSession {
 			if self.stop_requested.load(Ordering::Relaxed) {
 				return;
 			}
-			let Some(i) = st.host_sessions.iter().position(|(_, s)| s.host_key == key) else { return };
+			let Some(i) = st.host_sessions.iter().position(|(_, s)| s.lock().host_key == key) else { return };
 			let (_, session) = st.host_sessions.remove(i);
 			st.sessions.retain(|s| !Arc::ptr_eq(s, &session));
 			let monitor = st.monitors.iter().position(|m| Arc::ptr_eq(&m.session, &session)).map(|i| st.monitors.remove(i));
@@ -726,7 +775,7 @@ impl PingSession {
 		}
 		self.event_log.remove_session(session.id, "host-unused");
 		self.unwire_session_events(&session);
-		self.event_log.note(&session.host_key, "HOST_END", "reason=unused");
+		self.event_log.note(&key, "HOST_END", "reason=unused");
 		if let Some(w) = self.data.current_writer() {
 			w.remove_session(&session, clock::now_unix_ms());
 		}

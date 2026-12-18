@@ -89,8 +89,12 @@ impl EventLog {
 			return Arc::new(Listener { queue: Arc::clone(&e.queue) });
 		}
 		let queue = Arc::new(Mutex::new(Vec::new()));
-		let target = session.lock().target;
-		let analyzer = HostAnalyzer::new(&host_column(&session.host_key), session.mode == SessionMode::TraceRoute, Some(target), clock::now_unix_ms());
+		// The slot's host now: a monitor starts following a slot when its host was put in it, and stops before it changes.
+		let (target, key, mode) = {
+			let st = session.lock();
+			(st.target, st.host_key.clone(), st.mode)
+		};
+		let analyzer = HostAnalyzer::new(&host_column(&key), mode == SessionMode::TraceRoute, Some(target), clock::now_unix_ms());
 		inner.hosts.push(HostEntry { session_id: session.id, queue: Arc::clone(&queue), analyzer });
 		Arc::new(Listener { queue })
 	}
@@ -195,7 +199,7 @@ impl SessionListener for Listener {
 	fn on_event(&self, s: &MonitoringSession, st: &SessionState, event: &SessionEvent) {
 		let item = match event {
 			SessionEvent::SampleCompleted { ttl, sample } => {
-				let direct = s.mode == SessionMode::Direct;
+				let direct = st.mode == SessionMode::Direct;
 				let dest_ttl = if direct { 0 } else { st.destination_ttl };
 				Item::Sample {
 					time: s.to_unix_ms(sample.time_ms),
@@ -215,6 +219,8 @@ impl SessionListener for Listener {
 						Some(ip) => Item::Target { time, ip },
 						None => return,
 					},
+					// Comes before the monitor of the new host starts following the slot (see `add_session`).
+					RouteEventKind::Host => return,
 				}
 			}
 			_ => return,

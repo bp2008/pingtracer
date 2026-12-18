@@ -25,7 +25,7 @@ struct Sizes {
 }
 
 fn desc(key: &str, mode: SessionMode) -> HostDesc {
-	HostDesc { key: key.into(), mode, display_name: key.into(), interval_ms: 500, timeout_ms: 4000, dest_ttl: 0, targets: vec![], replied: vec![] }
+	HostDesc { slot: 1, key: key.into(), mode, display_name: key.into(), interval_ms: 500, timeout_ms: 4000, dest_ttl: 0, targets: vec![], replied: vec![] }
 }
 
 /// Encodes a configuration's data (hosts with their series) over [t0, t1) the way the writer does.
@@ -196,8 +196,8 @@ fn study() {
 			let Ok(r) = super::reader::load(&p) else { continue };
 			v4_bytes += std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
 			let s = r.session;
-			let entry = by_host.entry(s.host_key.clone()).or_insert_with(|| (desc(&s.host_key, s.mode), BTreeMap::new()));
 			let st = s.lock();
+			let entry = by_host.entry(st.host_key.clone()).or_insert_with(|| (desc(&st.host_key, st.mode), BTreeMap::new()));
 			for h in st.hops() {
 				let mut out = Vec::new();
 				let mut cursor = 0;

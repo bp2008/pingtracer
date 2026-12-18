@@ -10,7 +10,7 @@
 //!   continuous zoom between two layers of bars (see [`ZoomAnim`]).
 
 use super::bars::{self, Columns, FrameParams, Layer, RowParams};
-use crate::gui::data::{ADDR_NONE, CHUNK_COLS, DataStore, FLAG_MULTI_ADDR, HopChunk, RouteKind, Session};
+use crate::gui::data::{ADDR_NONE, CHUNK_COLS, DataStore, FLAG_MULTI_ADDR, HOST_CONFIGURED, HopChunk, RouteKind, Session};
 use crate::gui::model::Config;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -110,6 +110,8 @@ pub struct Row {
 	/// The address the label shows (the one answering most near the right edge).
 	pub label_addr: u16,
 	pub silent: bool,
+	/// A host pinged directly (row 1 of a slot whose rows are not hops).
+	pub direct: bool,
 	/// The first hop beyond the last that answers, while the destination has never answered.
 	pub unreached: bool,
 	pub collapsed: bool,
@@ -138,6 +140,7 @@ impl Row {
 			dominant_addr: ADDR_NONE,
 			label_addr: ADDR_NONE,
 			silent: false,
+			direct: false,
 			unreached: false,
 			collapsed: false,
 			y0: 0,
@@ -1057,24 +1060,37 @@ impl Renderer {
 					continue;
 				}
 			}
-			// A configuration that monitors a program: a host it no longer uses has no rows where it has no data.
-			if !any_data && cfg.is_process() && !s.meta.running {
-				continue;
-			}
-			if s.meta.mode == "direct" {
-				rows.push(self.row_for(s, 0, lc, rc, ms));
-				continue;
-			}
+			// A slot that is not monitored has no rows where it has no data, unless the configuration has it now (a program's
+			// hosts take slots as they come, so it has none).  Those its configuration no longer has disappear when their
+			// data leaves the view.
+			let hide_empty = !s.meta.running && (cfg.is_process() || s.meta.slot as usize > cfg.slot_count());
+			let direct = s.meta.mode == "direct";
 			let mut session_rows: Vec<Row> = Vec::new();
 			let mut last_with_data = 0usize;
-			for ttl in 1..=max_ttl {
-				let row = self.row_for(s, ttl, lc, rc, ms);
-				if row.stats.n > 0 {
-					last_with_data = ttl as usize;
+			if !direct || (s.meta.ever_traced() && max_ttl > 1) {
+				for ttl in 1..=max_ttl {
+					let row = self.row_for(s, ttl, lc, rc, ms);
+					if row.stats.n > 0 {
+						last_with_data = ttl as usize;
+					}
+					session_rows.push(row);
 				}
-				session_rows.push(row);
+			}
+			// A host pinged directly is in row 1; but where the slot's traced route has data in view (hops beyond the first),
+			// its rows are hops.  (The chunks read above can reach beyond the view, so this is decided by the rows.)
+			if direct && last_with_data <= 1 {
+				let mut row = if session_rows.is_empty() { self.row_for(s, 1, lc, rc, ms) } else { session_rows.swap_remove(0) };
+				if row.stats.n == 0 && hide_empty {
+					continue;
+				}
+				row.direct = true;
+				rows.push(row);
+				continue;
 			}
 			let mut row_count = last_with_data;
+			if row_count == 0 && hide_empty {
+				continue;
+			}
 			if row_count == 0 {
 				// No data in view: keep a sensible set of (empty) rows rather than none.
 				row_count = s.meta.dest_ttl as usize;
@@ -1550,9 +1566,10 @@ impl Renderer {
 		}
 		let mut info = CellInfo {
 			ttl: row.ttl,
+			direct: row.direct,
 			unreached: row.unreached,
 			collapsed: row.collapsed,
-			session_name: s.meta.display_name.clone(),
+			session_name: s.meta.name_at((col * ms) as f64).to_string(),
 			target: s.meta.target.clone(),
 			start_ms: (col * ms) as f64,
 			end_ms: ((col + 1) * ms) as f64,
@@ -1599,6 +1616,11 @@ impl Renderer {
 				RouteKind::Dest => info.events.push(format!("Destination moved to hop {}{}", e.ttl, if e.value != 0 { format!(" (was {})", e.value) } else { String::new() })),
 				RouteKind::Target => info.events.push(format!("Host now resolves to {}", ip_of(e.value))),
 				RouteKind::Addr if e.ttl == row.ttl => info.events.push(format!("Now answering from {}", ip_of(e.value))),
+				RouteKind::Host => {
+					let name = s.meta.occupant_at(e.t).map_or(s.meta.display_name.as_str(), |o| o.display_name.as_str());
+					let how = if e.value & HOST_CONFIGURED != 0 { "Configuration changed" } else { "Host changed" };
+					info.events.push(format!("{how}: now {name}"));
+				}
 				_ => {}
 			}
 		}
@@ -1622,6 +1644,8 @@ impl ShownView {
 #[derive(Clone, Debug)]
 pub struct CellInfo {
 	pub ttl: u8,
+	/// A host pinged directly (see [`Row::direct`]).
+	pub direct: bool,
 	pub unreached: bool,
 	pub collapsed: bool,
 	pub session_name: String,
@@ -1732,7 +1756,8 @@ fn fill_allows(x: i64, p1: i64, p2: i64, p3: i64, fill_cols: i64, max_back: i64)
 	x - p1 <= allow
 }
 
-/// Markers of a row in columns [c0, c1]: column -> 1 (hop address change) or 2 (destination change).
+/// Markers of a row in columns [c0, c1]: column -> 1 (hop address change), 2 (route change: of the destination's hop,
+/// its address or the host) or 3 (a change of host made by editing the configuration, drawn wider and solid).
 fn markers_for(s: &Session, ttl: u8, c0: i64, c1: i64, ms: i64) -> Vec<(i64, u16)> {
 	let ev = &s.route_events;
 	let mut out: Vec<(i64, u16)> = Vec::new();
@@ -1750,18 +1775,28 @@ fn markers_for(s: &Session, ttl: u8, c0: i64, c1: i64, ms: i64) -> Vec<(i64, u16
 		}
 		let kind = match e.kind {
 			RouteKind::Addr if e.ttl == ttl => 1,
-			RouteKind::Dest if ttl != 0 => 2,
-			RouteKind::Target => 2,
+			RouteKind::Dest | RouteKind::Target => 2,
+			RouteKind::Host if e.value & HOST_CONFIGURED != 0 => 3,
+			RouteKind::Host => 2,
 			_ => continue,
 		};
 		let col = (e.t / ms as f64).floor() as i64;
-		match out.iter_mut().find(|(c, _)| *c == col) {
-			Some(m) => {
-				if kind == 1 {
-					m.1 = 1;
+		let cols = if kind == 3 { col..=col + 1 } else { col..=col };
+		for col in cols {
+			// The strongest marker of a column wins: 3, then 1, then 2.
+			let rank = |k: u16| match k {
+				3 => 3,
+				1 => 2,
+				_ => 1,
+			};
+			match out.iter_mut().find(|(c, _)| *c == col) {
+				Some(m) => {
+					if rank(kind) > rank(m.1) {
+						m.1 = kind;
+					}
 				}
+				None => out.push((col, kind)),
 			}
-			None => out.push((col, kind)),
 		}
 	}
 	out

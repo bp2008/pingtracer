@@ -28,6 +28,7 @@ pub fn load(path: &Path) -> io::Result<LoadResult> {
 		h.start_unix_ms,
 		true,
 		Some(&h.host_key),
+		1,
 	);
 	read_body(session, r, h)
 }

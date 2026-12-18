@@ -1,11 +1,13 @@
-//! Tests of the saved data as a whole (format version 5): the writer, the store's queries against an all-in-memory
-//! reference, summaries, retention, conversion from version 4, and what write failures, crashes and damaged files do.
+//! Tests of the saved data as a whole (format version 6): the writer, the store's queries against an all-in-memory
+//! reference, summaries, retention, graph slots and their hosts, conversion from versions 4 and 5, and what write
+//! failures, crashes and damaged files do.
 //!
 //! The reference: every test session has a twin that receives the same pings but is never saved, so it keeps everything
 //! in memory.  Whatever the saved session answers (from disk and memory together) must equal what the twin answers.
 
 use super::codec::*;
 use super::config_data::{ConfigDataSet, merge_intervals};
+use super::convert::Hints;
 use super::frame;
 use super::records::*;
 use super::session::{MonitoringSession, SessionMode};
@@ -89,13 +91,25 @@ struct Sim {
 	change_at: i64,
 	/// Pings fed so far.
 	fed: u64,
+	/// A host pinged directly as versions 4 and 5 saved it: the live session gets its pings in TTL 0 (the twin in row 1,
+	/// where they are once converted).
+	old_direct: bool,
 }
 
 impl Sim {
 	fn new(key: &str, start: i64, interval: i64, hops: u8, seed: u64) -> Sim {
-		let target = IpAddr::V4(Ipv4Addr::new(10, hops, 0, 1));
-		let mk = || MonitoringSession::new(target, key, SessionMode::TraceRoute, interval as i32, 1000, start, false, Some(key));
-		Sim { live: mk(), twin: mk(), rng: Rng(seed | 1), next: start, interval, hops, seq: 0, change_at: start + 10 * HOUR, fed: 0 }
+		Sim::in_slot(key, 1, start, interval, hops, seed)
+	}
+
+	fn in_slot(key: &str, slot: u32, start: i64, interval: i64, hops: u8, seed: u64) -> Sim {
+		Sim::make(key, slot, SessionMode::TraceRoute, start, interval, hops, seed)
+	}
+
+	/// A simulation of a host in a slot; its pings are in rows 1 to `hops` (1 for a host pinged directly).
+	fn make(key: &str, slot: u32, mode: SessionMode, start: i64, interval: i64, hops: u8, seed: u64) -> Sim {
+		let target = IpAddr::V4(Ipv4Addr::new(10, hops, seed as u8, 1));
+		let mk = || MonitoringSession::new(target, key, mode, interval as i32, 1000, start, false, Some(key), slot);
+		Sim { live: mk(), twin: mk(), rng: Rng(seed | 1), next: start, interval, hops, seq: 0, change_at: start + 10 * HOUR, fed: 0, old_direct: false }
 	}
 
 	/// Feeds the pings sent before `until`.  Every 50th cycle is skipped entirely (as if paused), so that some columns are
@@ -122,10 +136,11 @@ impl Sim {
 			self.next += self.interval + self.rng.below(7) as i64 - 3;
 		}
 		for s in [&self.live, &self.twin] {
+			let row0 = self.old_direct && Arc::ptr_eq(s, &self.live);
 			for (ttl, list) in &per_ttl {
 				let records: Vec<PingSample> =
 					list.iter().map(|(t, rtt, a)| PingSample::new(t - s.start_unix_ms, *rtt, a.map_or(ADDR_NONE, |ip| s.load_address(ip)))).collect();
-				s.load_records(*ttl, &records);
+				s.load_records(if row0 { ttl - 1 } else { *ttl }, &records);
 			}
 		}
 	}
@@ -229,9 +244,9 @@ fn utc_calendar() {
 #[test]
 fn file_names_and_periods() {
 	let t = utc_ms(2026, 12, 31) + 23 * HOUR + 59 * MIN;
-	assert_eq!(Tier::M1.file_name(t), "1m-2026-12.pts");
-	assert_eq!(Tier::M15.file_name(t), "15m-2026.pts");
-	assert_eq!(Tier::H1.file_name(t), "1h.pts");
+	assert_eq!(Tier::M1.file_name(t), "1m-2026-12.ptsum");
+	assert_eq!(Tier::M15.file_name(t), "15m-2026.ptsum");
+	assert_eq!(Tier::H1.file_name(t), "1h.ptsum");
 	assert_eq!(Tier::M1.period(t), (utc_ms(2026, 12, 1), utc_ms(2027, 1, 1)));
 	assert_eq!(Tier::M15.period(t), (utc_ms(2026, 1, 1), utc_ms(2027, 1, 1)));
 	assert_eq!(Tier::H1.period(t), (i64::MIN, i64::MAX));
@@ -266,7 +281,8 @@ fn file_names_parse_back() {
 		std::fs::write(dir.0.join(&name), b"").unwrap();
 	}
 	// Files that are not the store's are ignored, whatever they hold.
-	for other in ["raw-2026-3-07.ptrc", "1m-2026.pts", "15m-26.pts", "notes.txt", "20260307-201317-host-trace.ptrc", "1h-2026.pts.damaged"] {
+	// Version 5 files too (converted when the configuration is loaded, not read by the store).
+	for other in ["raw-2026-03-07.ptrc", "1m-2026-03.pts", "1h.pts", "raw-2026-3-07.ptday", "1m-2026.pts", "15m-26.pts", "notes.txt", "20260307-201317-host-trace.ptrc", "1h-2026.pts.damaged"] {
 		std::fs::write(dir.0.join(other), b"junk").unwrap();
 	}
 	let store = open_store(&dir.0);
@@ -345,7 +361,7 @@ fn saved_data_answers_like_memory() {
 	// The same from a store opened afresh (as another PingTracer would see it).
 	let fresh = open_store(&dir.0);
 	assert!(fresh.take_problems().is_empty());
-	let s2 = MonitoringSession::new(sim.live.lock().target, "x", SessionMode::TraceRoute, 1000, 1000, start, false, Some("host.example"));
+	let s2 = MonitoringSession::new(sim.live.lock().target, "x", SessionMode::TraceRoute, 1000, 1000, start, false, Some("host.example"), 1);
 	s2.attach_disk(&fresh);
 	s2.set_disk_floor(i64::MAX);
 	let total = count_live(&s2, start - HOUR, now + HOUR, MIN);
@@ -355,7 +371,7 @@ fn saved_data_answers_like_memory() {
 	assert!(names.iter().filter(|n| n.starts_with("raw-")).count() <= 3, "{names:?}");
 	assert_eq!(names.iter().filter(|n| n.starts_with("1m-")).count(), 1, "{names:?}");
 	assert_eq!(names.iter().filter(|n| n.starts_with("15m-")).count(), 1, "{names:?}");
-	assert_eq!(names.iter().filter(|n| n.starts_with("1h")).cloned().collect::<Vec<_>>(), vec!["1h.pts"]);
+	assert_eq!(names.iter().filter(|n| n.starts_with("1h")).cloned().collect::<Vec<_>>(), vec!["1h.ptsum"]);
 }
 
 /// Runs that stop and start again (with gaps) continue the same files, and their summaries match.
@@ -451,12 +467,12 @@ fn crash_and_recover() {
 	let made = store.recover_summaries(start - DAY_MS).unwrap();
 	assert!(made >= 1, "the summaries after the floor are made from the full-resolution data");
 	assert!(store.coverage(Tier::M1).last().unwrap().1 >= raw_to - 1);
-	let s2 = MonitoringSession::new(sim.live.lock().target, "x", SessionMode::TraceRoute, 1000, 1000, start, false, Some("host.example"));
+	let s2 = MonitoringSession::new(sim.live.lock().target, "x", SessionMode::TraceRoute, 1000, 1000, start, false, Some("host.example"), 1);
 	s2.attach_disk(&store);
 	s2.set_disk_floor(i64::MAX);
 	// Everything up to raw_to was saved, at every width.
 	let mut cmp = Sim { live: s2, ..sim };
-	let twin_cut = MonitoringSession::new(cmp.twin.lock().target, "x", SessionMode::TraceRoute, 1000, 1000, start, false, Some("host.example"));
+	let twin_cut = MonitoringSession::new(cmp.twin.lock().target, "x", SessionMode::TraceRoute, 1000, 1000, start, false, Some("host.example"), 1);
 	{
 		let st = cmp.twin.lock();
 		for h in st.hops() {
@@ -493,7 +509,7 @@ fn duplicate_and_overlapping_frames_count_once() {
 	// A frame that contains frames that start where it does replaces them (a retry that took in more data).
 	store.append_raw(t + 2 * MIN, t + 3 * MIN, &batch(t + 2 * MIN, t + 3 * MIN)).unwrap();
 	store.append_raw(t + 2 * MIN, t + 4 * MIN, &batch(t + 2 * MIN, t + 4 * MIN)).unwrap();
-	let q = store.query("h", SessionMode::Direct, t.div_euclid(1000), 1000, 240, i64::MAX);
+	let q = store.query(1, t.div_euclid(1000), 1000, 240, i64::MAX);
 	let col = &q.hops[&0];
 	assert!(col.iter().all(|s| s.n <= 1), "nothing counted twice");
 	assert_eq!(col.iter().map(|s| s.n).sum::<u32>(), 240);
@@ -538,17 +554,17 @@ fn years_of_summaries() {
 	let names = files_in(&dir.0);
 	// 1-minute: only the last 31 days (2 months at most); 15-minute: the last 366 days; hourly: everything, in one file.
 	assert!(names.iter().filter(|n| n.starts_with("1m-")).count() <= 2, "{names:?}");
-	assert_eq!(names.iter().filter(|n| n.starts_with("15m-")).cloned().collect::<Vec<_>>(), vec!["15m-2025.pts", "15m-2026.pts"]);
-	assert_eq!(names.iter().filter(|n| n.starts_with("1h")).cloned().collect::<Vec<_>>(), vec!["1h.pts"]);
+	assert_eq!(names.iter().filter(|n| n.starts_with("15m-")).cloned().collect::<Vec<_>>(), vec!["15m-2025.ptsum", "15m-2026.ptsum"]);
+	assert_eq!(names.iter().filter(|n| n.starts_with("1h")).cloned().collect::<Vec<_>>(), vec!["1h.ptsum"]);
 	// The host never changed, so each summary file describes it once, however many days were rolled up into it.
-	for name in names.iter().filter(|n| n.ends_with(".pts")) {
+	for name in names.iter().filter(|n| n.ends_with(".ptsum")) {
 		let s = super::frame::scan(&std::fs::File::open(dir.0.join(name)).unwrap(), true).unwrap();
 		assert_eq!(s.frames.iter().filter(|f| f.header.kind == FRAME_CATALOG).count(), 1, "{name}");
 	}
 	// Every ping is still counted, hour by hour, from the hourly summaries.
 	let fresh = open_store(&dir.0);
 	let cols = ((end - t0) / HOUR + 2) as usize;
-	let q = fresh.query("h", SessionMode::Direct, t0.div_euclid(HOUR), HOUR, cols, i64::MAX);
+	let q = fresh.query(1, t0.div_euclid(HOUR), HOUR, cols, i64::MAX);
 	let got: BTreeMap<i64, u32> = q.hops[&0].iter().enumerate().filter(|(_, s)| s.n > 0).map(|(i, s)| (t0.div_euclid(HOUR) + i as i64, s.n)).collect();
 	assert_eq!(got, expected);
 	// Columns of a day and of a week (read from each day's totals, decoded on several threads): the same pings, column
@@ -561,7 +577,7 @@ fn years_of_summaries() {
 		let c0 = t0.div_euclid(width);
 		let cols = (end.div_euclid(width) - c0 + 2) as usize;
 		for _ in 0..2 {
-			let q = fresh.query("h", SessionMode::Direct, c0, width, cols, i64::MAX);
+			let q = fresh.query(1, c0, width, cols, i64::MAX);
 			let got: BTreeMap<i64, u32> = q.hops[&0].iter().enumerate().filter(|(_, s)| s.n > 0).map(|(i, s)| (c0 + i as i64, s.n)).collect();
 			assert_eq!(got, want, "{width}");
 		}
@@ -603,7 +619,7 @@ fn all_counts(store: &Arc<ConfigStore>, t0: i64, t1: i64, ms: i64) -> BTreeMap<(
 	let mut c = c0;
 	while c < c1 {
 		let n = (c1 - c).min(300) as usize;
-		let q = store.query("host.example", SessionMode::TraceRoute, c, ms, n, i64::MAX);
+		let q = store.query(1, c, ms, n, i64::MAX);
 		for (ttl, cols) in q.hops {
 			for (i, s) in cols.iter().enumerate() {
 				if s.n > 0 {
@@ -721,7 +737,7 @@ fn removed_hosts_are_let_go() {
 	let store = open_store(&dir.0);
 	let w = RunWriter::new_at(Arc::clone(&store), 0, no_log(), start);
 	let mut a = Sim::new("a", start, 1000, 2, 1);
-	let mut b = Sim::new("b", start, 1000, 2, 2);
+	let mut b = Sim::in_slot("b", 2, start, 1000, 2, 2);
 	w.add_session(&a.live);
 	w.add_session(&b.live);
 	let mut now = start;
@@ -807,10 +823,9 @@ fn load_opens_sessions_from_the_catalog() {
 	sim.live.set_destination_ttl(&mut sim.live.lock(), 6, true);
 	w.flush_at(now + 10 * MIN);
 	w.close_at(true, now + 10 * MIN);
-	let hosts = vec![("host.example".to_string(), SessionMode::TraceRoute), ("missing".to_string(), SessionMode::TraceRoute)];
-	let set = ConfigDataSet::load(&root.0, "test-guid", "Test", &hosts, None, 30 * DAY_MS, &|m| panic!("{m}")).unwrap();
+	let set = ConfigDataSet::load(&root.0, "test-guid", "Test", &Hints::default(), &|m| panic!("{m}")).unwrap();
 	let sessions = set.sessions();
-	assert_eq!(sessions.len(), 1, "only hosts with saved data");
+	assert_eq!(sessions.len(), 1, "only slots with saved data");
 	let s = &sessions[0];
 	{
 		let st = s.lock();
@@ -821,9 +836,6 @@ fn load_opens_sessions_from_the_catalog() {
 	}
 	let cmp = Sim { live: Arc::clone(s), ..sim };
 	compare(&cmp, start, now, &[1000, MIN, HOUR], "loaded");
-	// A process configuration finds its hosts in the catalog.
-	let set = ConfigDataSet::load(&root.0, "test-guid", "Test", &[], Some(SessionMode::TraceRoute), 30 * DAY_MS, &|m| panic!("{m}")).unwrap();
-	assert_eq!(set.sessions().len(), 1);
 }
 
 #[test]
@@ -884,7 +896,7 @@ fn converts_version_4() {
 	let v4_files = super::migrate::v4_segments(&dir, "test-guid").len();
 	assert!(v4_files >= 4, "{v4_files}");
 	let logged = std::sync::Mutex::new(Vec::new());
-	let set = ConfigDataSet::load(&root.0, "test-guid", "Test", &[("host.example".into(), SessionMode::TraceRoute)], None, 30 * DAY_MS, &|m| logged.lock().unwrap().push(m)).unwrap();
+	let set = ConfigDataSet::load(&root.0, "test-guid", "Test", &Hints::default(), &|m| logged.lock().unwrap().push(m)).unwrap();
 	assert!(super::migrate::v4_segments(&dir, "test-guid").is_empty(), "converted files are deleted: {logged:?}");
 	let s = set.sessions().pop().unwrap();
 	let cmp = Sim { live: s, ..sim };
@@ -910,23 +922,31 @@ fn interrupted_conversion_resumes() {
 		let store = ConfigStore::open(&dir, "test-guid", "Test");
 		// The disk fills up in the middle of the first day.
 		store.fail_after.store(25, Ordering::SeqCst);
-		let r = super::migrate::migrate(&dir, "test-guid", &store, start + 41 * HOUR, &|_| {});
+		let r = super::migrate::migrate(&dir, "test-guid", &store, &Hints::default(), start + 41 * HOUR, &|_| {});
 		assert!(r.failed_days >= 1 && r.days + r.failed_days >= 2);
 		assert_eq!(super::migrate::v4_segments(&dir, "test-guid").len(), before - r.files);
 	}
-	let set = ConfigDataSet::load(&root.0, "test-guid", "Test", &[("host.example".into(), SessionMode::TraceRoute)], None, 30 * DAY_MS, &|_| {}).unwrap();
+	let set = ConfigDataSet::load(&root.0, "test-guid", "Test", &Hints::default(), &|_| {}).unwrap();
 	assert!(super::migrate::v4_segments(&dir, "test-guid").is_empty());
 	let cmp = Sim { live: set.sessions().pop().unwrap(), ..sim };
 	compare(&cmp, start, start + 41 * HOUR, &WIDTHS, "converted after an interruption");
 }
 
-/// Converts a copy of real version 4 data and checks that every ping is there afterwards; prints sizes, file counts and
-/// times.  `PT_DATA` names a data folder (`...\pt3\data`); it is copied first, and the copy converted.  Run with
-/// `cargo test --release storage::tests::real_data_conversion -- --ignored --nocapture`.
+/// Converts a copy of real data of versions 4 and 5 (as the configuration's loading does) and checks that every ping is
+/// there afterwards; prints sizes, file counts, times and the slots found.  `PT_DATA` names a data folder
+/// (`...\pt3\data`, next to the `hosts.cfg` its configurations are read from); it is copied first, and the copy converted.
+/// Run with `cargo test --release storage::tests::real_data_conversion -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn real_data_conversion() {
 	let Ok(src) = std::env::var("PT_DATA") else { return };
+	let configs: Vec<crate::configs::PingConfiguration> = match crate::xml::load_file(&Path::new(&src).join("..").join("hosts.cfg")) {
+		Ok(Some(doc)) => doc
+			.child("configurations")
+			.map(|c| c.children_named("PingConfiguration").map(crate::configs::PingConfiguration::from_element).collect())
+			.unwrap_or_default(),
+		_ => Vec::new(),
+	};
 	let work = TempDir::new("real");
 	let now = crate::clock::now_unix_ms();
 	let dir_size = |d: &Path| -> (u64, usize) {
@@ -937,22 +957,21 @@ fn real_data_conversion() {
 		let guid = e.file_name().to_string_lossy().into_owned();
 		let dir = work.0.join(&guid);
 		copy_dir(&e.path(), &dir);
-		let segments = super::migrate::v4_segments(&dir, &guid);
+		let cfg = configs.iter().find(|c| c.guid == guid);
+		let hints = cfg.map(|c| Hints { process: c.is_process(), hosts: crate::ping_session::session_keys(c) }).unwrap_or_default();
 		let mut before = 0u64;
-		for p in &segments {
+		for p in &super::migrate::v4_segments(&dir, &guid) {
 			if let Ok(r) = super::reader::load(p) {
 				before += r.session.lock().hops().map(|h| h.count as u64).sum::<u64>();
 			}
 		}
+		let v4 = before;
+		before += v5_raw_pings(&dir);
 		let (size0, files0) = dir_size(&dir);
 		let t = std::time::Instant::now();
-		let store = ConfigStore::open(&dir, &guid, &guid);
-		let r = super::migrate::migrate(&dir, &guid, &store, now, &|m| println!("  {m}"));
-		let t_migrate = t.elapsed();
-		let t = std::time::Instant::now();
-		store.rollup(now).unwrap();
-		store.close_files(true, now);
-		let t_rollup = t.elapsed();
+		let set = ConfigDataSet::load(&work.0, &guid, &guid, &hints, &|m| println!("  {m}")).unwrap();
+		let t_load = t.elapsed();
+		assert!(super::migrate::v4_segments(&dir, &guid).is_empty() && super::convert::v5_files(&dir).is_empty(), "{guid}: every old file converted");
 		let fresh = open_store(&dir);
 		let mut after = 0u64;
 		for (info, b) in fresh.read_raw(i64::MIN, i64::MAX) {
@@ -960,42 +979,41 @@ fn real_data_conversion() {
 		}
 		let (size1, files1) = dir_size(&dir);
 		println!(
-			"{guid}: {before} pings in {files0} files ({:.1} MB) -> {after} pings in {files1} files ({:.1} MB); {} days in {:.1} s, rollup {:.1} s; {} failed days",
+			"{guid} ({}): {before} pings ({v4} of version 4) in {files0} files ({:.1} MB) -> {after} pings in {files1} files ({:.1} MB); loaded in {:.1} s",
+			cfg.map_or("?".to_string(), |c| format!("{}{}", c.display_name, if c.is_process() { ", a process" } else { "" })),
 			size0 as f64 / 1e6,
 			size1 as f64 / 1e6,
-			r.days,
-			t_migrate.as_secs_f64(),
-			t_rollup.as_secs_f64(),
-			r.failed_days
+			t_load.as_secs_f64(),
 		);
 		for n in files_in(&dir) {
 			let m = std::fs::metadata(dir.join(&n)).unwrap();
 			println!("    {n} {} KB", m.len() / 1024);
 		}
-		assert_eq!(r.failed_days, 0);
 		assert_eq!(before, after, "{guid}");
+		for s in set.sessions() {
+			let st = s.lock();
+			let hosts: Vec<String> = st.occupants.iter().rev().take(4).map(|o| format!("{} {}", o.key, o.mode.json_name())).collect();
+			println!("    slot {}: {} hosts, newest first: {}", s.slot, st.occupants.len(), hosts.join(", "));
+		}
 		// Queries over everything: hourly over all of it, and by the minute over the last day.
-		let catalog = fresh.catalog();
 		let runs = fresh.runs();
 		if let (Some(first), Some(last)) = (runs.first(), runs.last()) {
-			for c in &catalog {
+			let mut total = 0u64;
+			for c in fresh.slots_seen() {
 				let t = std::time::Instant::now();
-				let q = fresh.query(&c.desc.key, c.desc.mode, first.0.div_euclid(4 * HOUR), 4 * HOUR, ((last.1 + 4 * HOUR - 1).div_euclid(4 * HOUR) - first.0.div_euclid(4 * HOUR)) as usize, i64::MAX);
-				if catalog.len() == 1 {
-					assert_eq!(q.hops.values().flatten().map(|s| s.n as u64).sum::<u64>(), before, "the hourly summaries count every ping");
-				}
+				let q = fresh.query(c.desc.slot, first.0.div_euclid(4 * HOUR), 4 * HOUR, ((last.1 + 4 * HOUR - 1).div_euclid(4 * HOUR) - first.0.div_euclid(4 * HOUR)) as usize, i64::MAX);
 				let t4 = t.elapsed();
 				let t = std::time::Instant::now();
-				let q2 = fresh.query(&c.desc.key, c.desc.mode, (last.1 - DAY_MS).div_euclid(MIN), MIN, 1440, i64::MAX);
+				let q2 = fresh.query(c.desc.slot, (last.1 - DAY_MS).div_euclid(MIN), MIN, 1440, i64::MAX);
 				let tm = t.elapsed();
 				let t = std::time::Instant::now();
-				let q3 = fresh.query(&c.desc.key, c.desc.mode, (last.1 - HOUR).div_euclid(1000), 1000, 3600, i64::MAX);
+				let q3 = fresh.query(c.desc.slot, (last.1 - HOUR).div_euclid(1000), 1000, 3600, i64::MAX);
 				let ts = t.elapsed();
 				let n = |q: &DiskColumns| q.hops.values().flatten().map(|s| s.n as u64).sum::<u64>();
+				total += n(&q);
 				println!(
-					"    {} {:?}: 4 h columns {} ms ({} pings), 1 min over a day {} ms ({}), 1 s over an hour {} ms ({})",
-					c.desc.key,
-					c.desc.mode,
+					"    slot {}: 4 h columns {} ms ({} pings), 1 min over a day {} ms ({}), 1 s over an hour {} ms ({})",
+					c.desc.slot,
 					t4.as_millis(),
 					n(&q),
 					tm.as_millis(),
@@ -1004,8 +1022,37 @@ fn real_data_conversion() {
 					n(&q3)
 				);
 			}
+			// The summaries count every ping, except those of the last 15 minutes of a run that are only in the day files.
+			println!("    hourly summaries: {total} pings");
 		}
 	}
+	let _ = now;
+}
+
+/// The full-resolution pings in a folder's version 5 day files (overlapping frames resolved as the store does).
+fn v5_raw_pings(dir: &Path) -> u64 {
+	let mut frames = Vec::new();
+	for (path, tier) in super::convert::v5_files(dir) {
+		if tier != Tier::Raw {
+			continue;
+		}
+		let file = std::fs::File::open(&path).unwrap();
+		for f in frame::scan_version(&file, false, None, frame::FORMAT_VERSION_V5).unwrap().frames.into_iter().filter(|f| f.header.kind == FRAME_RAW) {
+			frames.push((path.clone(), f));
+		}
+	}
+	frames.sort_by(|a, b| a.1.header.from.cmp(&b.1.header.from).then(b.1.header.to.cmp(&a.1.header.to)).then(b.1.offset.cmp(&a.1.offset)));
+	let (mut covered_to, mut n) = (i64::MIN, 0u64);
+	for (path, f) in frames {
+		if f.header.from < covered_to {
+			continue;
+		}
+		covered_to = f.header.to;
+		let file = std::fs::File::open(&path).unwrap();
+		let b = RawBatch::decode(&frame::read_frame(&file, &f).unwrap(), f.header.from).unwrap();
+		n += b.series.iter().map(|s| s.pings.iter().filter(|p| p.time >= f.header.from && p.time < f.header.to).count() as u64).sum::<u64>();
+	}
+	n
 }
 
 /// Catalogs are written only when a description changes; when each host last had data comes from the data, also after
@@ -1014,7 +1061,8 @@ fn real_data_conversion() {
 fn last_seen_comes_from_the_data() {
 	let dir = TempDir::new("seen");
 	let store = open_store(&dir.0);
-	let (a, b) = (HostDesc::new("a", SessionMode::Direct), HostDesc::new("b", SessionMode::Direct));
+	let (a, mut b) = (HostDesc::new("a", SessionMode::Direct), HostDesc::new("b", SessionMode::Direct));
+	b.slot = 2;
 	let t0 = utc_ms(2025, 1, 10);
 	store.append_catalog(t0, &[(a.clone(), t0), (b.clone(), t0)]).unwrap();
 	let a_stops = t0 + 40 * DAY_MS;
@@ -1037,19 +1085,269 @@ fn last_seen_comes_from_the_data() {
 	let fresh = open_store(&dir.0);
 	let catalog = fresh.catalog();
 	assert!(catalog.iter().all(|c| c.last_seen <= t0 + DAY_MS), "the catalogs were not rewritten: {catalog:?}");
-	let wanted = vec![("a".to_string(), SessionMode::Direct), ("b".to_string(), SessionMode::Direct)];
-	let seen = fresh.hosts_seen(&wanted, i64::MIN);
+	let seen = fresh.slots_seen();
+	assert_eq!(seen.iter().map(|c| c.desc.slot).collect::<Vec<_>>(), vec![1, 2]);
 	let last = |k: &str| seen.iter().find(|c| c.desc.key == k).unwrap().last_seen;
 	// The hourly buckets, clipped to their 15-minute pieces: each host's last piece ends at its last data.
 	let last_piece = |stop: i64| (stop - 1).div_euclid(6 * HOUR) * 6 * HOUR + 15 * MIN;
 	assert_eq!(last("a"), last_piece(a_stops));
 	assert_eq!(last("b"), last_piece(end));
-	// Not further back than asked.
-	let seen = fresh.hosts_seen(&wanted, a_stops + DAY_MS);
-	assert!(seen.iter().find(|c| c.desc.key == "a").unwrap().last_seen < a_stops);
 	// Each summary file describes the two hosts once.
 	for name in files_in(&dir.0) {
 		let s = super::frame::scan(&std::fs::File::open(dir.0.join(&name)).unwrap(), true).unwrap();
 		assert_eq!(s.frames.iter().filter(|f| f.header.kind == FRAME_CATALOG).count(), 1, "{name}");
 	}
+}
+
+// ----- Graph slots -----
+
+/// A change of host in a slot, between flushes: the rows continue; what was before the change is saved as the first
+/// host's and what came after as the second's; loading tells both hosts, and when the change was.
+#[test]
+fn a_changed_host_continues_the_slot() {
+	let root = TempDir::new("occupant");
+	let dir = root.0.join("test-guid");
+	let start = start_time();
+	let store = open_store(&dir);
+	let w = RunWriter::new_at(Arc::clone(&store), 0, no_log(), start);
+	let mut sim = Sim::new("a.example", start, 1000, 4, 9);
+	w.add_session(&sim.live);
+	let change = start + 2 * HOUR + 20_500;
+	let mut now = start;
+	let mut changed = false;
+	while now < start + 5 * HOUR {
+		now += MIN;
+		if !changed && now > change {
+			sim.feed_until(change);
+			let ip = IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9));
+			for s in [&sim.live, &sim.twin] {
+				assert!(s.set_occupant_at("b.example", SessionMode::TraceRoute, "b.example", ip, true, change - start));
+				assert!(!s.set_occupant_at("b.example", SessionMode::TraceRoute, "b.example", ip, true, change - start), "already there");
+			}
+			changed = true;
+		}
+		sim.feed_until(now);
+		w.flush_at(now);
+	}
+	w.close_at(true, now);
+	compare(&sim, start, now, &WIDTHS, "after a change of host");
+	// Before the change, the first host's; after, the second's.
+	let fresh = open_store(&dir);
+	let mut seen = (0, 0);
+	for (info, b) in fresh.read_raw(i64::MIN, i64::MAX) {
+		for s in &b.series {
+			let d = &b.hosts[s.host];
+			assert_eq!(d.slot, 1);
+			for p in s.pings.iter().filter(|p| p.time >= info.header.from && p.time < info.header.to) {
+				assert_eq!(p.time < change, d.key == "a.example", "{} at {}", d.key, p.time - change);
+				if p.time < change { seen.0 += 1 } else { seen.1 += 1 }
+			}
+		}
+	}
+	assert!(seen.0 > 0 && seen.1 > 0);
+	let set = ConfigDataSet::load(&root.0, "test-guid", "Test", &Hints::default(), &|m| panic!("{m}")).unwrap();
+	let sessions = set.sessions();
+	assert_eq!(sessions.len(), 1, "one slot");
+	let s = &sessions[0];
+	{
+		let st = s.lock();
+		assert_eq!((st.host_key.as_str(), s.slot), ("b.example", 1));
+		let o: Vec<_> = st.occupants.iter().map(|o| (o.key.as_str(), o.configured)).collect();
+		assert_eq!(o, vec![("a.example", false), ("b.example", true)]);
+		assert_eq!(st.occupants[1].since_unix_ms, change);
+		let host_events: Vec<_> = st.route_events().iter().filter(|e| e.kind == RouteEventKind::Host).copied().collect();
+		assert_eq!(host_events.len(), 1);
+		assert_eq!(host_events[0].value & HOST_CONFIGURED, HOST_CONFIGURED);
+		assert_eq!(s.to_unix_ms(host_events[0].time_ms), change);
+	}
+	compare(&Sim { live: Arc::clone(s), ..sim }, start, now, &WIDTHS, "loaded after a change of host");
+}
+
+/// Makes a folder's files what version 5 wrote: no slots, a host pinged directly in TTL 0.  Version 6 data of one host
+/// per slot only (version 5 listed a host once per frame).
+fn downgrade_to_v5(dir: &Path) {
+	let direct = |d: &HostDesc| d.mode == SessionMode::Direct;
+	let ttl = |d: &HostDesc, t: u8| if direct(d) && t == 1 { 0 } else { t };
+	let host = |d: &HostDesc| {
+		let mut d = d.clone();
+		if direct(&d) && !d.replied.is_empty() {
+			d.replied = vec![0];
+		}
+		d
+	};
+	for name in files_in(dir) {
+		let Some((tier, _)) = Tier::parse_file_name(&name) else { continue };
+		let path = dir.join(&name);
+		let file = std::fs::File::open(&path).unwrap();
+		let scan = frame::scan(&file, true).unwrap();
+		let kind = if tier == Tier::Raw { frame::FileKind::Raw } else { frame::FileKind::Summary };
+		let mut out = frame::file_header_bytes(kind).to_vec();
+		out[4..6].copy_from_slice(&frame::FORMAT_VERSION_V5.to_le_bytes());
+		for f in &scan.frames {
+			let p = frame::read_frame(&file, f).unwrap();
+			let (from, to) = (f.header.from, f.header.to);
+			let payload = match f.header.kind {
+				FRAME_INFO => p,
+				FRAME_CATALOG => {
+					let mut c = Catalog::decode(&p).unwrap();
+					c.hosts = c.hosts.iter().map(|(d, s)| (host(d), *s)).collect();
+					c.encode_as(PAYLOAD_FORMAT_V5)
+				}
+				FRAME_RAW => {
+					let mut b = RawBatch::decode(&p, from).unwrap();
+					for s in b.series.iter_mut() {
+						s.ttl = ttl(&b.hosts[s.host], s.ttl);
+					}
+					b.events.retain(|e| e.kind != RouteEventKind::Host);
+					b.hosts = b.hosts.iter().map(host).collect();
+					b.encode_as(from, PAYLOAD_FORMAT_V5)
+				}
+				FRAME_SUMMARY => {
+					let mut b = SummaryBatch::decode(&p, from).unwrap();
+					for s in b.series.iter_mut() {
+						s.ttl = ttl(&b.hosts[s.host], s.ttl);
+					}
+					b.hosts = b.hosts.iter().map(host).collect();
+					b.encode_as(from, PAYLOAD_FORMAT_V5)
+				}
+				FRAME_EVENTS => {
+					let mut b = EventBatch::decode(&p, from).unwrap();
+					b.events.retain(|e| e.kind != RouteEventKind::Host);
+					for e in b.events.iter_mut() {
+						e.ttl = ttl(&b.hosts[e.host], e.ttl);
+					}
+					b.hosts = b.hosts.iter().map(host).collect();
+					b.encode_as(from, PAYLOAD_FORMAT_V5)
+				}
+				k => panic!("frame kind {k}"),
+			};
+			out.extend(frame::encode_frame(f.header.kind, from, to, &payload, if f.header.kind == FRAME_INFO { None } else { Some(5) }));
+		}
+		drop(file);
+		std::fs::remove_file(&path).unwrap();
+		let v5 = name.replace(".ptday", ".ptrc").replace(".ptsum", ".pts");
+		std::fs::write(dir.join(v5), out).unwrap();
+	}
+}
+
+/// Pings per (row, column) of several simulations together, from their twins.
+fn twin_counts(sims: &[&Sim], t0: i64, t1: i64, ms: i64) -> BTreeMap<(u8, usize), u32> {
+	let n = ((t1 + ms - 1).div_euclid(ms) - t0.div_euclid(ms)) as usize;
+	let mut m = BTreeMap::new();
+	for s in sims {
+		for (k, v) in query_twin(&s.twin, t0.div_euclid(ms), ms, n) {
+			*m.entry(k).or_insert(0) += v.0;
+		}
+	}
+	m
+}
+
+fn live_counts(s: &MonitoringSession, t0: i64, t1: i64, ms: i64) -> BTreeMap<(u8, usize), u32> {
+	let n = ((t1 + ms - 1).div_euclid(ms) - t0.div_euclid(ms)) as usize;
+	query_live(s, t0.div_euclid(ms), ms, n).into_iter().map(|(k, v)| (k, v.0)).collect()
+}
+
+/// Version 5 data of a list of two hosts pinged directly, where the first host was later replaced by a third: converted,
+/// the list's hosts are in slots 1 and 2, the third host continues slot 1, and direct pings are in row 1.  Every ping is
+/// counted once at every width, and the old files are gone.
+#[test]
+fn converts_version_5() {
+	let root = TempDir::new("v5");
+	let dir = root.0.join("test-guid");
+	let start = start_time();
+	let store = open_store(&dir);
+	let w = RunWriter::new_at(Arc::clone(&store), 0, no_log(), start);
+	let mut a = Sim::make("a.example", 1, SessionMode::Direct, start, 1000, 1, 1);
+	let mut b = Sim::make("b.example", 2, SessionMode::Direct, start, 2000, 1, 2);
+	let mut c = Sim::make("c.example", 1, SessionMode::Direct, start, 1000, 1, 3);
+	let (a_stops, c_starts, end) = (start + 10 * HOUR, start + 12 * HOUR, start + 30 * HOUR);
+	c.next = c_starts;
+	w.add_session(&a.live);
+	w.add_session(&b.live);
+	let mut now = start;
+	while now < end {
+		now += MIN;
+		if now <= a_stops {
+			a.feed_until(now);
+		} else if a.live.lock().hops().count() > 0 && now - MIN <= a_stops {
+			w.remove_session(&a.live, now);
+		}
+		if now > c_starts && now - MIN <= c_starts {
+			w.add_session(&c.live);
+		}
+		if now > c_starts {
+			c.feed_until(now);
+		}
+		b.feed_until(now);
+		w.flush_at(now);
+	}
+	store.rollup(end + 2 * DAY_MS).unwrap();
+	w.close_at(true, now);
+	drop(store);
+	downgrade_to_v5(&dir);
+	assert!(files_in(&dir).iter().all(|n| n.ends_with(".ptrc") || n.ends_with(".pts")), "{:?}", files_in(&dir));
+	let hints = Hints { process: false, hosts: vec![("c.example".into(), SessionMode::Direct), ("b.example".into(), SessionMode::Direct)] };
+	let logged = std::sync::Mutex::new(Vec::new());
+	let set = ConfigDataSet::load(&root.0, "test-guid", "Test", &hints, &|m| logged.lock().unwrap().push(m)).unwrap();
+	let logged = logged.into_inner().unwrap();
+	assert!(super::convert::v5_files(&dir).is_empty(), "converted files are deleted: {logged:?}");
+	assert!(logged.iter().any(|m| m.contains("Converted")), "{logged:?}");
+	let sessions = set.sessions();
+	assert_eq!(sessions.iter().map(|s| (s.slot, s.lock().host_key.clone())).collect::<Vec<_>>(), vec![(1, "c.example".to_string()), (2, "b.example".to_string())]);
+	assert_eq!(sessions[0].lock().occupants.iter().map(|o| o.key.as_str()).collect::<Vec<_>>(), vec!["a.example", "c.example"]);
+	for ms in [1000, 7000, MIN, 15 * MIN, HOUR, 4 * HOUR, 24 * HOUR] {
+		assert_eq!(live_counts(&sessions[0], start - HOUR, end + HOUR, ms), twin_counts(&[&a, &c], start - HOUR, end + HOUR, ms), "slot 1, {ms} ms columns");
+		assert_eq!(live_counts(&sessions[1], start - HOUR, end + HOUR, ms), twin_counts(&[&b], start - HOUR, end + HOUR, ms), "slot 2, {ms} ms columns");
+	}
+	assert!(live_counts(&sessions[1], start, end, HOUR).keys().all(|k| k.0 == 1), "a host pinged directly is in row 1");
+	compare(&Sim { live: Arc::clone(&sessions[1]), ..b }, start - HOUR, end + HOUR, &WIDTHS, "converted");
+	// Every summary file names both slots' hosts.
+	for name in files_in(&dir).iter().filter(|n| n.ends_with(".ptsum")) {
+		let f = std::fs::File::open(dir.join(name)).unwrap();
+		let s = frame::scan(&f, true).unwrap();
+		let mut named = std::collections::BTreeSet::new();
+		for fr in s.frames.iter().filter(|fr| fr.header.kind == FRAME_CATALOG) {
+			for (d, _) in Catalog::decode(&frame::read_frame(&f, fr).unwrap()).unwrap().hosts {
+				named.insert((d.slot, d.key));
+			}
+		}
+		assert!(named.contains(&(2, "b.example".to_string())) && named.contains(&(1, "c.example".to_string())), "{name}: {named:?}");
+	}
+	// Loading again converts nothing.
+	let again = ConfigDataSet::load(&root.0, "test-guid", "Test", &hints, &|m| panic!("{m}")).unwrap();
+	assert_eq!(again.sessions().len(), 2);
+}
+
+/// Version 4 data of a list of two hosts pinged directly (in TTL 0), where the first host was later replaced: converted
+/// into slots by the list's order, with a Host event at the change, and the pings in row 1.
+#[test]
+fn converts_version_4_hosts_into_slots() {
+	let root = TempDir::new("v4-slots");
+	let dir = root.0.join("test-guid");
+	std::fs::create_dir_all(&dir).unwrap();
+	let start = start_time();
+	let mk = |key: &str, seed| {
+		let mut s = Sim::make(key, 1, SessionMode::Direct, start, 1000, 1, seed);
+		s.old_direct = true;
+		s
+	};
+	let (mut a, mut b, mut c) = (mk("a.example", 1), mk("b.example", 2), mk("c.example", 3));
+	write_v4(&dir, &mut a, &[(start, start + 5 * HOUR)]);
+	write_v4(&dir, &mut b, &[(start, start + 5 * HOUR), (start + 6 * HOUR, start + 9 * HOUR)]);
+	write_v4(&dir, &mut c, &[(start + 6 * HOUR, start + 9 * HOUR)]);
+	let hints = Hints { process: false, hosts: vec![("c.example".into(), SessionMode::Direct), ("b.example".into(), SessionMode::Direct)] };
+	let set = ConfigDataSet::load(&root.0, "test-guid", "Test", &hints, &|_| {}).unwrap();
+	assert!(super::migrate::v4_segments(&dir, "test-guid").is_empty());
+	let sessions = set.sessions();
+	assert_eq!(sessions.iter().map(|s| (s.slot, s.lock().host_key.clone())).collect::<Vec<_>>(), vec![(1, "c.example".to_string()), (2, "b.example".to_string())]);
+	{
+		let st = sessions[0].lock();
+		let o: Vec<_> = st.occupants.iter().map(|o| (o.key.as_str(), o.configured)).collect();
+		assert_eq!(o, vec![("a.example", false), ("c.example", true)]);
+		assert_eq!(st.replied_ttls(), vec![1]);
+	}
+	for ms in [1000, MIN, HOUR] {
+		assert_eq!(live_counts(&sessions[0], start - HOUR, start + 10 * HOUR, ms), twin_counts(&[&a, &c], start - HOUR, start + 10 * HOUR, ms), "slot 1, {ms} ms columns");
+	}
+	compare(&Sim { live: Arc::clone(&sessions[1]), ..b }, start - HOUR, start + 10 * HOUR, &WIDTHS, "converted");
 }

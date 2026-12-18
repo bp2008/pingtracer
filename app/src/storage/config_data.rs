@@ -1,16 +1,17 @@
-//! The graph data of one ping configuration: a session per host, kept across runs, so that Stop followed by Start, or
-//! closing and reopening PingTracer, continues the same graphs.  The data is saved in the configuration's data directory
-//! (`data/{configuration guid}/`) by a [`ConfigStore`] (format version 5; see `docs/storage.md`); sessions hold only what
-//! is not saved yet, and read the rest from disk when the graphs ask for it.
+//! The graph data of one ping configuration: a session per graph slot, kept across runs, so that Stop followed by Start,
+//! or closing and reopening PingTracer, continues the same graphs, whatever hosts the slots have.  The data is saved in the
+//! configuration's data directory (`data/{configuration guid}/`) by a [`ConfigStore`] (format version 6; see
+//! `docs/storage.md`); sessions hold only what is not saved yet, and read the rest from disk when the graphs ask for it.
 //!
 //! **Retention** applies to the full-resolution data and is measured in monitoring time, not calendar time: the newest
 //! `retention` worth of time during which the configuration was running is kept, however long ago that was.  Whole day
 //! files are deleted once all of their data is older than the cutoff, only while the configuration runs (from Start on),
 //! never when it is merely loaded.  Summaries are kept for fixed times (see [`super::store`]).
 
+use super::convert::{self, Hints};
 use super::migrate;
-use super::records::RouteEvent;
-use super::session::{MonitoringSession, SessionMode};
+use super::records::{HOST_CONFIGURED, RouteEvent, RouteEventKind};
+use super::session::{MonitoringSession, Occupant};
 use super::store::{ConfigStore, Intervals, StoredEvent};
 use super::writer::{LogFn, RunWriter};
 use crate::clock;
@@ -70,63 +71,74 @@ impl ConfigDataSet {
 		Arc::clone(self.store.get_or_init(|| Arc::new(ConfigStore::open(&self.directory, &self.config_guid, &self.config_name))))
 	}
 
+	/// The sessions, by slot.
 	pub fn sessions(&self) -> Vec<Arc<MonitoringSession>> {
 		lock(&self.inner).sessions.clone()
 	}
 
-	pub fn find(&self, host_key: &str, mode: SessionMode) -> Option<Arc<MonitoringSession>> {
-		lock(&self.inner).sessions.iter().find(|s| s.host_key == host_key && s.mode == mode).cloned()
+	/// The session of a slot.
+	pub fn slot(&self, slot: u32) -> Option<Arc<MonitoringSession>> {
+		lock(&self.inner).sessions.iter().find(|s| s.slot == slot).cloned()
 	}
 
 	pub fn add(&self, session: Arc<MonitoringSession>) {
 		let runs = self.runs(clock::now_unix_ms());
 		let mut inner = lock(&self.inner);
-		inner.sessions.push(Arc::clone(&session));
+		let i = inner.sessions.partition_point(|s| s.slot <= session.slot);
+		inner.sessions.insert(i, Arc::clone(&session));
 		push_history(&inner, &runs, &session);
 	}
 
-	/// Opens the saved data for the given hosts, or with `all_of_mode`, for every host saved in that mode whose data is
-	/// within the newest `retention_ms` of monitoring time (a configuration that monitors a process finds its hosts as it
-	/// runs).  Data saved in the old format (version 4) is converted first, unless the configuration is running in another
-	/// PingTracer instance.  Nothing is deleted (but converted files).
-	pub fn load(
-		data_root: &Path,
-		config_guid: &str,
-		config_name: &str,
-		hosts: &[(String, SessionMode)],
-		all_of_mode: Option<SessionMode>,
-		retention_ms: i64,
-		log: &dyn Fn(String),
-	) -> Result<ConfigDataSet, String> {
+	/// Opens the saved data: a session for every slot that ever had data.  Data saved in an older format (version 4 or 5)
+	/// is converted first (`hints` says what the configuration is now, for assigning slots to older data), unless the
+	/// configuration is running in another PingTracer instance.  Nothing is deleted (but converted files).
+	pub fn load(data_root: &Path, config_guid: &str, config_name: &str, hints: &Hints, log: &dyn Fn(String)) -> Result<ConfigDataSet, String> {
 		let set = ConfigDataSet::new(data_root, config_guid, config_name)?;
 		let now = clock::now_unix_ms();
-		if set.directory.is_dir() && !migrate::v4_segments(&set.directory, config_guid).is_empty() {
+		let v4 = set.directory.is_dir() && !migrate::v4_segments(&set.directory, config_guid).is_empty();
+		let v5 = set.directory.is_dir() && !convert::v5_files(&set.directory).is_empty();
+		if v4 || v5 {
 			match try_acquire_run_lock(&set.directory) {
 				Ok(Some(_lock)) => {
-					let started = std::time::Instant::now();
 					// To the log file as well as the window: a service has no window, and a conversion takes a while.
 					let both = |m: String| {
 						crate::logger::info(&m);
 						log(m);
 					};
-					both(format!("Converting the saved data of {config_name} to the new format."));
 					let log = &both;
 					let store = set.store();
-					let r = migrate::migrate(&set.directory, config_guid, &store, now, log);
+					if v5 {
+						let started = std::time::Instant::now();
+						log(format!("Converting the saved data of {config_name} to the new format."));
+						match convert::convert_v5(&set.directory, &store, hints, now, log) {
+							Ok(r) => log(format!(
+								"Converted the saved data of {config_name} to the new format: {} pings from {} files in {:.1} s.",
+								r.pings,
+								r.files,
+								started.elapsed().as_secs_f64()
+							)),
+							Err(e) => log(format!("Unable to convert the saved data of {config_name} (the old files are kept and shown no more until it succeeds): {e}")),
+						}
+					}
+					if v4 {
+						let started = std::time::Instant::now();
+						log(format!("Converting the saved data of {config_name} to the new format."));
+						let r = migrate::migrate(&set.directory, config_guid, &store, hints, now, log);
+						log(format!(
+							"Converted the saved data of {config_name} to the new format: {} pings of {} days from {} files in {:.1} s.{}",
+							r.pings,
+							r.days,
+							r.files,
+							started.elapsed().as_secs_f64(),
+							if r.failed_days > 0 { format!(" {} days could not be converted; their old files are kept.", r.failed_days) } else { String::new() }
+						));
+					}
 					if let Err(e) = store.rollup(now) {
 						log(format!("Unable to summarize the converted data: {e}"));
 					}
 					store.close_files(true, now);
-					log(format!(
-						"Converted the saved data of {config_name} to the new format: {} pings of {} days from {} files in {:.1} s.{}",
-						r.pings,
-						r.days,
-						r.files,
-						started.elapsed().as_secs_f64(),
-						if r.failed_days > 0 { format!(" {} days could not be converted; their old files are kept.", r.failed_days) } else { String::new() }
-					));
 				}
-				Ok(None) => log(format!("The saved data of {config_name} is in the old format and is not shown while another PingTracer instance runs it.")),
+				Ok(None) => log(format!("The saved data of {config_name} is in an old format and is not shown while another PingTracer instance runs it.")),
 				Err(e) => log(format!("Unable to convert the saved data of {config_name}: {e}")),
 			}
 		}
@@ -138,35 +150,45 @@ impl ConfigDataSet {
 			log(p);
 		}
 		let runs = store.runs();
-		let cutoff = compute_cutoff(&runs, retention_ms);
-		let found: Vec<(String, SessionMode)>;
-		let catalog;
-		let hosts = match all_of_mode {
-			Some(mode) => {
-				let all: Vec<(String, SessionMode)> = store.catalog().iter().filter(|c| c.desc.mode == mode).map(|c| (c.desc.key.clone(), mode)).collect();
-				catalog = store.hosts_seen(&all, cutoff);
-				found = catalog.iter().filter(|c| c.desc.mode == mode && c.last_seen >= cutoff).map(|c| (c.desc.key.clone(), mode)).collect();
-				&found[..]
-			}
-			None => {
-				catalog = store.hosts_seen(hosts, i64::MIN);
-				hosts
-			}
-		};
 		let origin = runs.first().map_or(now, |r| r.0);
 		let events = store.events();
+		let catalog = store.catalog();
 		let mut sessions = Vec::new();
-		for (host_key, mode) in hosts {
-			if sessions.iter().any(|s: &Arc<MonitoringSession>| &s.host_key == host_key && s.mode == *mode) {
-				continue;
-			}
-			let Some(c) = catalog.iter().find(|c| &c.desc.key == host_key && c.desc.mode == *mode) else { continue };
-			let target = c.desc.targets.last().copied().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-			let session = MonitoringSession::new(target, &c.desc.display_name, *mode, c.desc.interval_ms, c.desc.timeout_ms, origin, false, Some(host_key));
+		for c in store.slots_seen() {
+			let d = &c.desc;
+			let target = d.targets.last().copied().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+			let session = MonitoringSession::new(target, &d.display_name, d.mode, d.interval_ms, d.timeout_ms, origin, false, Some(&d.key), d.slot);
 			session.attach_disk(&store);
-			session.load_descriptor(&c.desc, c.last_seen);
-			for e in events.iter().filter(|e| &e.key == host_key && e.mode == *mode) {
+			session.load_descriptor(d, c.last_seen);
+			let mut occupants = Vec::new();
+			for e in events.iter().filter(|e| e.slot == d.slot) {
 				load_event(&session, e);
+				// (A conversion that was interrupted and done again may have saved a change twice.)
+				if e.kind == RouteEventKind::Host && occupants.last().is_none_or(|o: &Occupant| o.key != e.key || o.mode != e.mode) {
+					occupants.push(Occupant {
+						since_unix_ms: e.time,
+						key: e.key.clone(),
+						mode: e.mode,
+						display_name: e.display_name.clone(),
+						configured: e.value & HOST_CONFIGURED != 0,
+					});
+				}
+			}
+			if let Some(first) = occupants.first() {
+				// The host before the first change: of the slot's hosts, the one whose data ended last before it.
+				let before = catalog
+					.iter()
+					.filter(|c| c.desc.slot == d.slot && !(c.desc.key == first.key && c.desc.mode == first.mode))
+					.max_by_key(|c| (c.last_seen <= first.since_unix_ms + 60_000, if c.last_seen <= first.since_unix_ms + 60_000 { c.last_seen } else { -c.last_seen }));
+				if let Some(c) = before {
+					let o = Occupant { since_unix_ms: origin, key: c.desc.key.clone(), mode: c.desc.mode, display_name: c.desc.display_name.clone(), configured: false };
+					occupants.insert(0, o);
+				}
+				session.set_occupants(occupants);
+			}
+			// Where the events end with a change of host, the newest description tells its route.
+			if d.mode != super::session::SessionMode::Direct && session.lock().destination_ttl == 0 {
+				session.load_destination_ttl(d.dest_ttl);
 			}
 			session.set_disk_floor(i64::MAX);
 			sessions.push(session);
@@ -297,7 +319,7 @@ fn load_event(s: &MonitoringSession, e: &StoredEvent) {
 			}
 			id
 		}
-		None => e.previous_ttl as u16,
+		None => e.value,
 	};
 	s.load_route_event(RouteEvent { time_ms: e.time - s.start_unix_ms, kind: e.kind, ttl: e.ttl, value, initial: e.initial });
 }

@@ -98,7 +98,7 @@ pub fn legacy_rate_to_interval_ms(rate: i32, pings_per_second: bool) -> i32 {
 }
 
 impl PingConfiguration {
-	fn from_element(e: &Element) -> PingConfiguration {
+	pub fn from_element(e: &Element) -> PingConfiguration {
 		let d = PingConfiguration::default();
 		let mut cfg = PingConfiguration {
 			guid: e.get_string("guid").filter(|g| !g.is_empty()).unwrap_or(d.guid),

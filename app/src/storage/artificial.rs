@@ -60,7 +60,7 @@ pub fn profile(dir: &Path, guid: &str) -> Vec<HostProfile> {
 	let cols = (last.1.div_euclid(HOUR) - c0 + 1) as usize;
 	let mut out = Vec::new();
 	for c in store.catalog() {
-		let q = store.query(&c.desc.key, c.desc.mode, c0, HOUR, cols, i64::MAX);
+		let q = store.query(c.desc.slot, c0, HOUR, cols, i64::MAX);
 		let mut hops = Vec::new();
 		for (ttl, cols) in &q.hops {
 			let (mut n, mut lost, mut alive_n, mut alive_lost, mut dead, mut hours) = (0u64, 0u64, 0u64, 0u64, 0u32, 0u32);
@@ -784,7 +784,7 @@ fn measure() {
 			let mut pings = 0u64;
 			for _ in 0..2 {
 				let t = Instant::now();
-				let q = store.query(&host.key, host.mode, last_col - cols as i64 + 1, ms, cols, i64::MAX);
+				let q = store.query(host.slot, last_col - cols as i64 + 1, ms, cols, i64::MAX);
 				times.push(t.elapsed().as_secs_f64() * 1000.0);
 				pings = q.hops.values().flatten().map(|s| s.n as u64).sum();
 			}

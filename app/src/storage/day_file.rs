@@ -1,5 +1,5 @@
-//! Viewing one full-resolution day file (`raw-YYYY-MM-DD.ptrc`, format version 5) on its own, from the History list: a
-//! read-only session per host the file holds.
+//! Viewing one full-resolution day file (`raw-YYYY-MM-DD.ptday`, format version 6) on its own, from the History list: a
+//! read-only session per graph slot the file holds.
 
 use super::codec::*;
 use super::config_data::merge_intervals;
@@ -79,12 +79,13 @@ pub fn open(path: &Path) -> io::Result<Opened> {
 		coverage.push((info.header.from, info.header.to));
 		let mut map: Vec<Arc<MonitoringSession>> = Vec::with_capacity(batch.hosts.len());
 		for d in &batch.hosts {
-			let s = match sessions.iter().find(|s| s.host_key == d.key && s.mode == d.mode) {
+			let s = match sessions.iter().find(|s| s.slot == d.slot) {
 				Some(s) => Arc::clone(s),
 				None => {
 					let target = d.targets.last().copied().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-					let s = MonitoringSession::new(target, &d.display_name, d.mode, d.interval_ms, d.timeout_ms, origin, true, Some(&d.key));
-					sessions.push(Arc::clone(&s));
+					let s = MonitoringSession::new(target, &d.display_name, d.mode, d.interval_ms, d.timeout_ms, origin, true, Some(&d.key), d.slot);
+					let i = sessions.partition_point(|x| x.slot < d.slot);
+					sessions.insert(i, Arc::clone(&s));
 					s
 				}
 			};

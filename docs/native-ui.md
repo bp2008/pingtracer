@@ -87,12 +87,21 @@ runs on a machine without a display (tested with no display: it monitored and se
 
 Comments explain the Rust where it is not obvious (ownership, `Arc<Mutex<…>>`, why something runs on another thread).
 
+For testing, two environment variables:
+
+- `PINGTRACER_FPS=1` logs the frames drawn per second, and the time spent in the interface code, every 10 seconds.
+- `PINGTRACER_SCREENSHOT=<path>.bmp` makes the window save a picture of itself there every 3 seconds. It works while
+  the window is behind others, where capturing the screen (or `PrintWindow`) shows nothing of the OpenGL drawing.
+
 ## Status
 
 Working and tested by hand in the window (on Windows; the graphs also on Linux):
 
 - Graphs: zoom levels and the scaling methods, zoom and layout animations, panning and pull-to-live, fill-forward,
   markers, the live strip, the axis, tooltips, the focus marker, saved sessions (History).
+- Graph slots (3.0.0-a5, `docs/storage.md`): rows that continue when a configuration's host, list or traceroute
+  setting is changed while it runs, the line marking each change (solid for an edit of the configuration), and a
+  program's hosts taking over freed slots.
 - Zoom goes out to a week per column, so years of saved history fit on one screen. The browser interface stops at 4
   hours. The time axis (`graph/axis.rs`) steps by the local calendar: clock times, then days, months and years.
   Every year boundary in view is marked, with its year in bold orange where there is room. Tooltips give the year
@@ -108,10 +117,11 @@ Working and tested by hand in the window (on Windows; the graphs also on Linux):
 - Two windows on one data folder: the second shows the first one's graphs through the local link, and takes over
   monitoring the moment the first closes (the graphs carry on in it).
 
+- The list of a monitored program's hosts below its graph (`flows.rs`), with a test program that opened and closed
+  connections to public DNS servers.
+
 Ported but not tested:
 
-- The list of a monitored program's hosts below its graph (`flows.rs`). Only "waiting for the program to start" was
-  seen; testing the rows needs a real program and real network traffic.
 - The background service with this window: installing, starting and stopping it need administrator rights (a UAC
   prompt), so I did not try them. The dialog showed the existing service's state correctly. The service itself is the
   unchanged backend.
@@ -135,5 +145,4 @@ Not done yet:
    web server would then serve the WebAssembly build instead of `ui/`, and `ui/` could be retired. That removes Node.js
    from the build and the duplication between the two interfaces; it adds a few MB (compressed) to the executable.
    This is the step that would let one interface replace the HTML, JavaScript and CSS entirely.
-2. Test the program-hosts list with real traffic.
-3. Test keyboard use and a screen reader in the window, now that accessibility costs 2.2 MB on Linux (above).
+2. Test keyboard use and a screen reader in the window, now that accessibility costs 2.2 MB on Linux (above).

@@ -1,5 +1,6 @@
-//! Saves a running configuration's data to its [`ConfigStore`] (format version 5; see `docs/storage.md`): one writer per
-//! run, for all of the run's sessions.
+//! Saves a running configuration's data to its [`ConfigStore`] (format version 6; see `docs/storage.md`): one writer per
+//! run, for all of the run's sessions (slots).  A slot's records are saved under the host that was in the slot when each
+//! was sent.
 //!
 //! Every flush (each `dataFlushIntervalSeconds`) writes a full-resolution frame of everything that can no longer change:
 //! completed pings older than the longest ping timeout plus a margin, so a reply that comes late but within the timeout is
@@ -311,7 +312,17 @@ impl RunWriter {
 		for e in st.entries.iter_mut() {
 			let s = e.session.lock();
 			let origin = e.session.start_unix_ms;
-			let mut data = HostData { desc: e.session.descriptor(&s), addrs: HashMap::new(), series: Vec::new(), events: Vec::new() };
+			// One part per host the slot had in this time (nearly always one).
+			let changes = e.session.occupant_changes_after(&s, from);
+			let part_of = |t: i64| changes.partition_point(|&c| c <= t);
+			let mut parts: Vec<HostData> = (0..=changes.len())
+				.map(|i| HostData {
+					desc: e.session.descriptor_at(&s, if i == 0 { from } else { changes[i - 1] }),
+					addrs: HashMap::new(),
+					series: Vec::new(),
+					events: Vec::new(),
+				})
+				.collect();
 			let note = |data: &mut HostData, id: u16| -> bool {
 				if id == ADDR_NONE {
 					return false;
@@ -326,19 +337,22 @@ impl RunWriter {
 			for h in s.hops() {
 				list.clear();
 				h.copy_stable_records(&mut e.cursors[h.ttl as usize], to - origin, &mut list);
-				let mut pings = Vec::with_capacity(list.len());
+				let mut pings: Vec<Vec<(i64, u16, u16)>> = vec![Vec::new(); parts.len()];
 				for r in &list {
 					let t = origin + r.time_ms;
 					if t < from {
 						st.dropped += 1;
 						continue;
 					}
-					let a = if !r.is_lost() && note(&mut data, r.addr) { r.addr } else { ADDR_NONE };
-					pings.push((t, r.rtt, a));
+					let p = part_of(t);
+					let a = if !r.is_lost() && note(&mut parts[p], r.addr) { r.addr } else { ADDR_NONE };
+					pings[p].push((t, r.rtt, a));
 				}
-				if let Some(last) = pings.last() {
-					e.last_seen = e.last_seen.max(last.0);
-					data.series.push((h.ttl, pings));
+				for (p, pings) in pings.into_iter().enumerate() {
+					if let Some(last) = pings.last() {
+						e.last_seen = e.last_seen.max(last.0);
+						parts[p].series.push((h.ttl, pings));
+					}
 				}
 			}
 			{
@@ -347,14 +361,14 @@ impl RunWriter {
 				let take = if final_flush { q.len() } else { q.iter().filter(|ev| origin + ev.time_ms < to).count() };
 				// Events are queued in time order.
 				for ev in q.drain(..take) {
-					if ev.kind == RouteEventKind::DestinationTtl || note(&mut data, ev.value) {
-						data.events.push(((origin + ev.time_ms).clamp(from, to - 1), ev.kind, ev.ttl, ev.value, ev.initial));
+					let t = (origin + ev.time_ms).clamp(from, to - 1);
+					let p = part_of(t);
+					if !ev.kind.has_address() || note(&mut parts[p], ev.value) {
+						parts[p].events.push((t, ev.kind, ev.ttl, ev.value, ev.initial));
 					}
 				}
 			}
-			if !data.series.is_empty() || !data.events.is_empty() {
-				hosts.push(data);
-			}
+			hosts.extend(parts.into_iter().filter(|d| !d.series.is_empty() || !d.events.is_empty()));
 		}
 		// Frames: full resolution per local day; route events (again) in the 1-minute file of their UTC month.
 		let mut a = from;
@@ -477,7 +491,11 @@ fn event_batch(hosts: &[HostData], a: i64, b: i64) -> EventBatch {
 }
 
 fn event_rec(host: usize, hd: &HostData, e: &(i64, RouteEventKind, u8, u16, bool), table: &mut AddrTable) -> EventRec {
-	let value = if e.1 == RouteEventKind::DestinationTtl { e.3 as u32 & 0xFF } else { hd.addr(e.3, table) };
+	let value = match e.1 {
+		RouteEventKind::DestinationTtl => e.3 as u32 & 0xFF,
+		RouteEventKind::Host => e.3 as u32,
+		_ => hd.addr(e.3, table),
+	};
 	EventRec { host, time: e.0, kind: e.1, ttl: e.2, value, initial: e.4 }
 }
 
@@ -488,16 +506,20 @@ fn summarize(entries: &[Entry], a: i64, b: i64) -> SummaryBatch {
 	for e in entries {
 		let s = e.session.lock();
 		let origin = e.session.start_unix_ms;
-		let mut h = None;
+		let changes = e.session.occupant_changes_after(&s, a);
+		// The accumulator's host index of each part (see `take`).
+		let mut parts: Vec<Option<usize>> = vec![None; changes.len() + 1];
 		for hop in s.hops() {
 			records.clear();
 			hop.records_in(a - origin, b - origin, &mut records);
 			if records.is_empty() {
 				continue;
 			}
-			let hi = *h.get_or_insert_with(|| acc.host(&e.session.descriptor(&s)));
 			let mut names: HashMap<u16, Option<(IpAddr, &str)>> = HashMap::new();
 			for r in &records {
+				let t = origin + r.time_ms;
+				let p = changes.partition_point(|&c| c <= t);
+				let hi = *parts[p].get_or_insert_with(|| acc.host(&e.session.descriptor_at(&s, if p == 0 { a } else { changes[p - 1] })));
 				let addr = if r.is_lost() || r.addr == ADDR_NONE {
 					None
 				} else {
