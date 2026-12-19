@@ -68,7 +68,7 @@ struct TraceState {
 struct Lifecycle {
 	started: bool,
 	stop_called: bool,
-	/// Set when the interval changes or pinging resumes: the next cycle is timed from now.
+	/// Set when the interval changes or pinging resumes: the next cycle is placed again (see `run_loop`).
 	reset: bool,
 	/// Set when pinging resumes: a cycle is sent at once.
 	run_now: bool,
@@ -129,10 +129,14 @@ impl RouteMonitor {
 		self.max_hops.store(v.clamp(1, 255), Ordering::Relaxed);
 	}
 
+	/// A new interval applies from the next cycle, which is due one new interval after the last one sent (or at once, if
+	/// that time has passed).  The same interval again changes nothing.
 	pub fn set_interval_ms(&self, v: i32) {
 		let v = v.max(50);
 		let mut life = self.life.lock().unwrap();
-		self.interval_ms.store(v, Ordering::Relaxed);
+		if self.interval_ms.swap(v, Ordering::Relaxed) == v {
+			return;
+		}
 		self.session.set_interval_ms(v);
 		if !self.paused.load(Ordering::Relaxed) {
 			life.reset = true;
@@ -180,6 +184,8 @@ impl RouteMonitor {
 	async fn run_loop(self: Arc<Self>) {
 		let mut next = Instant::now();
 		let mut phase: Option<SendPhase> = None;
+		// When the last cycle was sent.
+		let mut last_sent: Option<Instant> = None;
 		loop {
 			let paused = {
 				// Read under the lock, as set_paused changes it and its flags together.
@@ -197,7 +203,10 @@ impl RouteMonitor {
 					life.reset = false;
 					phase = None;
 					if !paused {
-						let (p, due) = SEND_PHASES.claim(Instant::now(), self.interval());
+						// Timed from the last cycle, not from now: otherwise every change would hold the next cycle back,
+						// and changes made faster than the interval (dragging the rate slider) would stop the pings.
+						let from = last_sent.unwrap_or_else(Instant::now);
+						let (p, due) = SEND_PHASES.claim(from, self.interval());
 						phase = Some(p);
 						next = due;
 					}
@@ -207,6 +216,7 @@ impl RouteMonitor {
 			if paused {
 				phase = None;
 			} else if Instant::now() >= next {
+				last_sent = Some(Instant::now());
 				self.run_cycle();
 				let now = Instant::now();
 				next = match phase {
@@ -507,7 +517,8 @@ mod tests {
 	}
 
 	/// Two hosts started together (as two configurations of IP addresses are) send their cycles apart, keep their rate, and
-	/// stay apart after one pauses and resumes, and after the other changes its interval.  Stopping releases their phases.
+	/// stay apart after one pauses and resumes, and after the other changes its interval; changes of interval do not hold
+	/// cycles back.  Stopping releases their phases.
 	/// Real time, on the program's runtime, so that Windows' 15.6 ms timer ticks are part of the test.  (The only test that
 	/// uses the process-wide registry, which it checks is empty at the end.)
 	#[test]
@@ -553,6 +564,29 @@ mod tests {
 		// The first cycle at the new interval is due 100 to 300 ms after the change.
 		assert!((5..=7).contains(&sa.len()), "{} cycles in 1.3 s at 200 ms", sa.len());
 		assert!(closest(&sa, &sb) >= apart, "after a new interval: sends {:?} apart", closest(&sa, &sb));
+
+		// The same interval again (as saving a configuration whose rate was previewed sends) changes nothing, however often.
+		let longest_wait = |s: &[Instant]| s.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(Duration::MAX);
+		let again = Instant::now();
+		for _ in 0..20 {
+			a.set_interval_ms(200);
+			wait(50);
+		}
+		let sa = pinger.sends_to(ta, again);
+		assert!((4..=6).contains(&sa.len()), "{} cycles in 1 s at 200 ms while the same interval was set again", sa.len());
+		assert!(longest_wait(&sa) < Duration::from_millis(240), "the same interval again held a cycle back: {:?}", longest_wait(&sa));
+
+		// Changes faster than the interval (dragging the rate slider) do not hold the cycles back: each is due one interval
+		// after the last one sent (moved by at most half the interval to keep clear of the other host).
+		let dragged = Instant::now();
+		for i in 0..20 {
+			a.set_interval_ms(if i % 2 == 0 { 210 } else { 200 });
+			wait(50);
+		}
+		let sa = pinger.sends_to(ta, dragged);
+		assert!(sa.len() >= 3, "{} cycles in 1 s while the interval kept changing", sa.len());
+		assert!(longest_wait(&sa) < Duration::from_millis(360), "changes of interval held a cycle back: {:?}", longest_wait(&sa));
+		assert_eq!(SEND_PHASES.len(), 2);
 
 		crate::rt::block_on(async {
 			a.stop().await;
