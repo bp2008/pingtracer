@@ -6,9 +6,11 @@
 //! - Click: places the focus marker (pausing a live view), which zooming keeps in place; a click on it removes it.
 //!   Double-click zooms in there.
 //! - Keys: End (live), Esc (remove the marker), Home, PgUp, PgDn, arrows, +/- (zoom), F (fit all).
+//! - Right-click: a menu to copy what is there, or monitor that host on its own (menu.rs).
 
 pub mod axis;
 pub mod bars;
+pub mod menu;
 pub mod render;
 
 use super::conn::Connection;
@@ -171,6 +173,8 @@ pub struct Outcome {
 	pub interacted: bool,
 	/// The session whose rows the pointer is on.
 	pub hovered_session: Option<u32>,
+	/// "Monitor … on its own" was chosen in the context menu: the new configuration to open in the editor.
+	pub monitor: Option<Config>,
 }
 
 pub struct GraphView {
@@ -187,6 +191,8 @@ pub struct GraphView {
 	pull: f32,
 	/// The focus marker's tooltip: when it was made, for which column (column, ms per column), its time and its rows.
 	focus_tip: Option<(Instant, (i64, i64), String, Vec<(String, String, String, Color32)>)>,
+	/// What the open context menu is about.
+	menu: Option<menu::MenuTarget>,
 	zoom_set: bool,
 	/// The session whose rows are highlighted.
 	pub highlight: Option<u32>,
@@ -212,6 +218,7 @@ impl GraphView {
 			toast: None,
 			pull: 0.0,
 			focus_tip: None,
+			menu: None,
 			zoom_set: false,
 			highlight: None,
 			view: ViewInfo::default(),
@@ -324,12 +331,24 @@ impl GraphView {
 		self.paint_live_edge(&painter, bars_rect, data, now, ppp);
 		self.paint_axis(&painter, Rect::from_min_max(pos2(plot.left(), bars_rect.bottom()), plot.max), data, now, ppp);
 		self.paint_focus_marker(&ctx, &painter, plot, bars_rect, data, now, ppp, pointer);
+		// The context menu, about the row and column right-clicked.
+		if resp.secondary_clicked() {
+			self.menu = pointer.and_then(|p| {
+				let row = self.r.row_at(((p.y - bars_rect.top()) * ppp).floor() as i32)?;
+				menu::target(&self.r, row, self.r.col_at_x(((p.x - bars_rect.left()) * ppp).floor() as i32), data, cfg, now)
+			});
+		}
+		if let Some(m) = &self.menu {
+			if resp.context_menu(|ui| out.monitor = menu::show(ui, m)).is_none() {
+				self.menu = None;
+			}
+		}
 		if let Some(p) = pointer {
 			self.paint_hover(&painter, bars_rect, p, ppp);
 			if let Some(row) = self.r.row_at(((p.y - bars_rect.top()) * ppp).floor() as i32) {
 				out.hovered_session = Some(row.sid);
 			}
-			if self.drag.is_none() {
+			if self.drag.is_none() && self.menu.is_none() {
 				self.tooltip(&ctx, p, bars_rect, data, ppp, live_state == Some(false));
 			}
 		}
@@ -805,40 +824,7 @@ impl GraphView {
 			format!("Hop {}", info.ttl)
 		};
 		let time = format::column_range(info.start_ms, info.end_ms, info.ms_per_col as f64, crate::gui::conn::local_now_ms());
-		let succ = info.n - info.lost.min(info.n);
-		let (value, color) = if info.n == 0 {
-			(
-				if info.pending {
-					"Waiting for a reply…".to_string()
-				} else if info.collapsed {
-					"This hop does not answer pings".into()
-				} else if info.outside {
-					"Not monitored at this time".into()
-				} else {
-					"No data".into()
-				},
-				Color32::from_gray(150),
-			)
-		} else if succ == 0 {
-			(if info.n == 1 { "Lost (no reply)".to_string() } else { format!("All {} pings lost", info.n) }, hex(0xff7070))
-		} else if info.n == 1 {
-			(format!("{} ms", info.avg.unwrap_or(0.0).round()), Color32::WHITE)
-		} else {
-			let mut v = format!(
-				"avg {} ms · min {} · max {} · {} pings",
-				info.avg.unwrap_or(0.0).round(),
-				info.min.unwrap_or(0.0),
-				info.max.unwrap_or(0.0),
-				info.n
-			);
-			let mut c = Color32::WHITE;
-			if info.lost > 0 {
-				let f = info.lost as f64 / info.n as f64;
-				v += &format!(" · {} lost ({:.*}%)", info.lost, if f < 0.1 { 1 } else { 0 }, f * 100.0);
-				c = hex(0xffb060);
-			}
-			(v, c)
-		};
+		let (value, color) = cell_result(&info, " · ", "");
 		let swatch = if info.address.is_some() && row.strip > 0 {
 			data.sessions.get(&row.sid).map(|s| bars::ADDRESS_PALETTE[s.address_index_at_hop(info.ttl, info.addr_id) % bars::ADDRESS_PALETTE.len()])
 		} else {
@@ -1227,6 +1213,42 @@ impl GraphView {
 }
 
 /// Text written downwards (rotated a quarter turn), with its top center at `top`.
+/// What a cell's pings were, as the tooltip says it, and its color: `sep` between the figures, `unit` after min and max.
+fn cell_result(info: &render::CellInfo, sep: &str, unit: &str) -> (String, Color32) {
+	let succ = info.n - info.lost.min(info.n);
+	if info.n == 0 {
+		let text = if info.pending {
+			"Waiting for a reply…"
+		} else if info.collapsed {
+			"This hop does not answer pings"
+		} else if info.outside {
+			"Not monitored at this time"
+		} else {
+			"No data"
+		};
+		(text.to_string(), Color32::from_gray(150))
+	} else if succ == 0 {
+		(if info.n == 1 { "Lost (no reply)".to_string() } else { format!("All {} pings lost", info.n) }, hex(0xff7070))
+	} else if info.n == 1 {
+		(format!("{} ms", info.avg.unwrap_or(0.0).round()), Color32::WHITE)
+	} else {
+		let mut v = format!(
+			"avg {} ms{sep}min {}{unit}{sep}max {}{unit}{sep}{} pings",
+			info.avg.unwrap_or(0.0).round(),
+			info.min.unwrap_or(0.0),
+			info.max.unwrap_or(0.0),
+			info.n
+		);
+		let mut c = Color32::WHITE;
+		if info.lost > 0 {
+			let f = info.lost as f64 / info.n as f64;
+			v += &format!("{sep}{} lost ({:.*}%)", info.lost, if f < 0.1 { 1 } else { 0 }, f * 100.0);
+			c = hex(0xffb060);
+		}
+		(v, c)
+	}
+}
+
 fn vertical_text(painter: &egui::Painter, top: Pos2, text: &str, font: FontId, color: Color32) {
 	let galley = painter.layout_no_wrap(text.to_string(), font, color);
 	let h = galley.size().y;

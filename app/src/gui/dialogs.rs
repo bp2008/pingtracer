@@ -30,8 +30,8 @@ pub struct Dialogs {
 	editor: Option<Editor>,
 	history: Option<HistoryState>,
 	opened_history: Option<(Option<u64>, String)>,
-	/// A configuration the editor saved, waiting for the server to give its guid: (request id, pane).
-	saving: Option<(String, Option<u64>)>,
+	/// A configuration the editor saved, waiting for the server to give its guid: (request id, pane, from a graph's menu).
+	saving: Option<(String, Option<u64>, bool)>,
 	/// The notice of data an older version left (see `show_old_data_folders`): put off until the window next opens.
 	old_folders_later: bool,
 	old_folders_confirm: bool,
@@ -70,6 +70,15 @@ struct SettingsForm {
 	error: String,
 }
 
+/// A new configuration the server saved, for the window to show.
+pub struct Created {
+	pub guid: String,
+	/// The pane the editor was opened from.
+	pub pane: Option<u64>,
+	/// Made from a graph's context menu ([`Dialogs::monitor`]): started, and shown beside that pane.
+	pub monitor: bool,
+}
+
 struct HistoryState {
 	pane: Option<u64>,
 }
@@ -90,6 +99,8 @@ struct Editor {
 	last_list: Option<Instant>,
 	/// The ping rate last sent to the running configuration as a preview.
 	previewed_interval: i64,
+	/// A new configuration filled in from a graph's context menu.
+	monitor: bool,
 }
 
 impl Editor {
@@ -112,6 +123,7 @@ impl Editor {
 			confirm_discard: false,
 			initial: String::new(),
 			last_list: None,
+			monitor: false,
 		};
 		e.initial = e.snapshot();
 		e
@@ -150,6 +162,16 @@ impl Dialogs {
 		self.editor = Some(Editor::new(config, pane));
 	}
 
+	/// Opens the editor on a new configuration filled in by a graph's context menu (graph/menu.rs), ready to save as it
+	/// is.  Once saved, the window starts it and shows it beside the pane it came from.
+	pub fn monitor(&mut self, form: Config, pane: Option<u64>) {
+		let mut e = Editor::new(Some(form), pane);
+		// Nothing saved to preview a ping rate on.
+		e.original = None;
+		e.monitor = true;
+		self.editor = Some(e);
+	}
+
 	pub fn open_history(&mut self, pane: Option<u64>, conn: &Connection) {
 		conn.send(json!({ "action": "listHistory" }));
 		self.history = Some(HistoryState { pane });
@@ -166,8 +188,8 @@ impl Dialogs {
 		Some((e.pane, e.form.clone()))
 	}
 
-	/// Shows the open dialogs.  Returns a new configuration's guid once the server saved it, with the pane to show it in.
-	pub fn show(&mut self, ctx: &egui::Context, model: &mut Model, conn: &mut Connection, prefs: &mut Prefs) -> Option<(String, Option<u64>)> {
+	/// Shows the open dialogs.  Returns a new configuration once the server saved it.
+	pub fn show(&mut self, ctx: &egui::Context, model: &mut Model, conn: &mut Connection, prefs: &mut Prefs) -> Option<Created> {
 		if self.help {
 			self.show_help(ctx);
 		}
@@ -184,9 +206,9 @@ impl Dialogs {
 		if self.old_folders_shown {
 			self.show_old_data_folders(ctx, model, conn);
 		}
-		if let Some((rid, pane)) = &self.saving {
+		if let Some((rid, pane, monitor)) = &self.saving {
 			if let Some(g) = model.saved.get(rid) {
-				let out = (g.clone(), *pane);
+				let out = Created { guid: g.clone(), pane: *pane, monitor: *monitor };
 				self.saving = None;
 				return Some(out);
 			}
@@ -584,7 +606,8 @@ impl Dialogs {
 				}
 				// The ping rate: a slider (or a number of milliseconds) and its description, then the choice between them.
 				theme::field(ui, if e.form.ping_interval_custom { "Milliseconds between pings" } else { "Ping rate" }, None, |ui| {
-					ui.horizontal(|ui| {
+					// Wraps in a narrow dialog (dragged towards the window's right edge).
+					ui.horizontal_wrapped(|ui| {
 						ui.spacing_mut().item_spacing.x = 8.0;
 						if e.form.ping_interval_custom {
 							ui.add(egui::TextEdit::singleline(&mut e.custom_ms).desired_width(114.0));
@@ -698,7 +721,7 @@ impl Dialogs {
 			if let Some(config) = validate(e) {
 				let rid = model.save_config(conn, &config);
 				if is_new {
-					self.saving = rid.map(|r| (r, e.pane));
+					self.saving = rid.map(|r| (r, e.pane, e.monitor));
 				}
 				self.editor = None;
 			}
@@ -867,9 +890,18 @@ pub(super) enum Part {
 	Footer,
 }
 
+/// The smallest a dialog shrinks to when dragged towards the window's right or bottom edge.
+const MODAL_MIN: egui::Vec2 = vec2(260.0, 170.0);
+/// How narrow a dialog's body lets its content become before scrolling sideways instead.
+const MODAL_MIN_BODY_W: f32 = 440.0;
+
 /// A dialog in the middle of the window, over a dimmed window, like the browser interface's (`.dlg`): a header with
 /// the title and a close button, the body, sized to its content up to 88% of the window's height and scrolling
 /// beyond that, and the footer.  Esc, the close button or a click outside asks to close it (the return value).
+///
+/// Its header drags it (to see the graph behind it, say), and a double-click there puts it back in the middle.  It
+/// never goes past the window's edges: dragged towards the right or bottom, it shrinks instead, and its body scrolls.
+/// Where it was put is kept for the next time it opens, while the window is open.
 pub(super) fn modal(ctx: &egui::Context, title: &str, width: f32, mut add: impl FnMut(&mut egui::Ui, Part)) -> bool {
 	let mut close = false;
 	let screen = ctx.content_rect();
@@ -882,12 +914,22 @@ pub(super) fn modal(ctx: &egui::Context, title: &str, width: f32, mut add: impl 
 			close = true;
 		}
 	});
-	let w = width.min(screen.width() * 0.95).floor();
-	let max_h = (screen.height() * 0.88).floor();
-	// Centered on the size the dialog had on the previous frame (the first frame guesses, and is redrawn at once).
+	let full_w = width.min(screen.width() * 0.95).floor();
+	let full_h = (screen.height() * 0.88).floor();
+	// Centered on the size the dialog had on the previous frame (the first frame guesses, and is redrawn at once),
+	// unless it was dragged: then its top left corner is where it was put, kept inside the window.
 	let last: Option<egui::Vec2> = ctx.data(|d| d.get_temp(id));
-	let h = last.map_or(max_h.min(400.0), |s| s.y);
-	let pos = egui::pos2((screen.center().x - w / 2.0).max(screen.left()), (screen.center().y - h / 2.0).max(screen.top() + 4.0)).round();
+	let put: Option<egui::Pos2> = ctx.data(|d| d.get_temp(id.with("put")));
+	let pos = match put {
+		Some(p) => clamp_modal(p, screen, full_w),
+		None => {
+			let h = last.map_or(full_h.min(400.0), |s| s.y);
+			pos2((screen.center().x - full_w / 2.0).max(screen.left()), (screen.center().y - h / 2.0).max(screen.top() + 4.0)).round()
+		}
+	};
+	// Shrunk to stay inside the window's right and bottom edges (its border is outside its size).
+	let w = full_w.min(screen.right() - pos.x - 2.0).floor();
+	let max_h = full_h.min(screen.bottom() - pos.y - 2.0).floor();
 	let out = egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
 		// An Area's room is its size on the previous frame: let the dialog grow to its limit.
 		ui.set_max_size(vec2(w + 2.0, max_h));
@@ -900,10 +942,42 @@ pub(super) fn modal(ctx: &egui::Context, title: &str, width: f32, mut add: impl 
 				ui.set_width(w);
 				ui.spacing_mut().item_spacing.y = 6.0;
 				let line = Color32::from_rgb(0x2e, 0x2e, 0x3e);
+				// Dragging the header moves the dialog.  Its area (as tall as the header was on the previous frame) is made
+				// before the header's close button, which is then on top of it and takes its own clicks.
+				let header_h: f32 = ctx.data(|d| d.get_temp(id.with("header"))).unwrap_or(40.0);
+				let drag = ui.interact(egui::Rect::from_min_size(ui.cursor().min, vec2(w, header_h)), id.with("drag"), Sense::click_and_drag());
+				if drag.dragged() {
+					ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+				} else if drag.hovered() {
+					ctx.set_cursor_icon(egui::CursorIcon::Grab);
+				}
+				let pointer = ctx.input(|i| i.pointer.interact_pos());
+				if drag.drag_started() {
+					if let Some(p) = pointer {
+						// Where the header was grabbed, so that spot stays under the pointer.
+						ctx.data_mut(|d| d.insert_temp(id.with("grab"), p - pos));
+					}
+				}
+				if drag.dragged() {
+					let grab: Option<egui::Vec2> = ctx.data(|d| d.get_temp(id.with("grab")));
+					if let (Some(p), Some(g)) = (pointer, grab) {
+						// Kept as the pointer puts it while dragging (shown inside the window), inside the window after.
+						let at = if drag.drag_stopped() { clamp_modal(p - g, screen, full_w) } else { p - g };
+						ctx.data_mut(|d| d.insert_temp(id.with("put"), at));
+						ctx.request_repaint();
+					}
+				} else if drag.drag_stopped() {
+					ctx.data_mut(|d| d.insert_temp(id.with("put"), pos));
+				}
+				if drag.double_clicked() {
+					ctx.data_mut(|d| d.remove::<egui::Pos2>(id.with("put")));
+					ctx.request_repaint();
+				}
 				// `.dlg-header`: the title, and the close button (always visible: `.dlg-close`).
 				let header = egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 10, top: 8, bottom: 8 }).show(ui, |ui| {
 					ui.horizontal(|ui| {
-						ui.label(RichText::new(title).size(15.0).strong().color(Color32::from_rgb(0xe8, 0xe8, 0xf0)));
+						// Not selectable, so that dragging it moves the dialog.
+						ui.add(egui::Label::new(RichText::new(title).size(15.0).strong().color(Color32::from_rgb(0xe8, 0xe8, 0xf0))).selectable(false));
 						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 							if ui.add(theme::Btn::icon(theme::Icon::Cross).named("Close").tone(theme::Tone::Bare).size(18.0).min_width(28.0)).on_hover_text("Close (Esc)").clicked() {
 								close = true;
@@ -912,12 +986,15 @@ pub(super) fn modal(ctx: &egui::Context, title: &str, width: f32, mut add: impl 
 					});
 				});
 				ui.painter().hline(header.response.rect.x_range(), header.response.rect.bottom(), egui::Stroke::new(1.0, line));
+				ctx.data_mut(|d| d.insert_temp(id.with("header"), header.response.rect.height()));
 				// The footer's height on the previous frame: the body takes the rest.
 				let footer_h: f32 = ctx.data(|d| d.get_temp(id.with("footer"))).unwrap_or(0.0);
 				let body_max = (max_h - header.response.rect.height() - footer_h).max(60.0);
-				egui::ScrollArea::vertical().id_salt(id.with("body")).max_height(body_max).auto_shrink([false, true]).show(ui, |ui| {
+				// Narrower than its content can go, the body scrolls sideways too.
+				let body_w = (w - 32.0).max((full_w - 32.0).min(MODAL_MIN_BODY_W));
+				egui::ScrollArea::new([body_w > w - 32.0, true]).id_salt(id.with("body")).max_height(body_max).auto_shrink([false, true]).show(ui, |ui| {
 					egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 16, top: 12, bottom: 12 }).show(ui, |ui| {
-						ui.set_width(w - 32.0);
+						ui.set_width(body_w);
 						add(ui, Part::Body);
 					});
 				});
@@ -943,6 +1020,12 @@ pub(super) fn modal(ctx: &egui::Context, title: &str, width: f32, mut add: impl 
 		ctx.request_repaint();
 	}
 	close || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+}
+
+/// A dialog's top left corner kept inside the window, with room for at least its smallest size ([`MODAL_MIN`]).
+fn clamp_modal(p: egui::Pos2, screen: egui::Rect, full_w: f32) -> egui::Pos2 {
+	let min = vec2(MODAL_MIN.x.min(full_w), MODAL_MIN.y.min(screen.height()));
+	pos2(p.x.min(screen.right() - min.x).max(screen.left()), p.y.min(screen.bottom() - min.y).max(screen.top())).round()
 }
 
 /// Asks before a dialog with unsaved changes closes: `asked` (Esc, the close button or a click outside) starts the
@@ -1046,6 +1129,7 @@ const HELP_KEYS: &[(&str, &str)] = &[
 	("Mouse wheel, + −", "Zoom in / out in time. While live, the latest data stays in view."),
 	("Click", "Pause and mark a spot; zooming keeps the marked spot in place. Click the marker or press Esc to remove it."),
 	("Double-click", "Mark a spot and zoom in on it"),
+	("Right-click", "Copy the address or host name there, or a summary of that spot as text; or monitor that host on its own in a new configuration"),
 	("Drag, Shift+wheel, ← →", "Scroll through time (dragging back pauses)"),
 	("PgUp PgDn", "Scroll one screen"),
 	("End, the strip at the right edge", "Go live: follow the latest data. Or drag on past the latest data until the badge reads \"Release to go live\", and let go."),

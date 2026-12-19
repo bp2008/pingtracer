@@ -16,6 +16,8 @@ pub enum Action {
 	Close,
 	Edit,
 	New,
+	/// Open the editor on this new configuration, chosen in the graph's context menu (graph/menu.rs).
+	Monitor(Config),
 	Activate,
 }
 
@@ -135,6 +137,9 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, pane: &Pane, st: &mut PaneState, cx: 
 		st.hovered_session = out.hovered_session;
 		if out.interacted {
 			actions.push(Action::Activate);
+		}
+		if let Some(c) = out.monitor {
+			actions.push(Action::Monitor(c));
 		}
 	}
 	st.was_running = status.is_running;

@@ -207,6 +207,8 @@ pub enum Icon {
 	Panes,
 	/// Four corners: show only the graphs.
 	Expand,
+	/// Two sheets, one over the other: copy.
+	Copy,
 }
 
 /// A button styled like the browser interface's: a 1-pixel border, a fill that lightens on hover, the hand pointer,
@@ -379,6 +381,32 @@ pub fn paint_icon(p: &egui::Painter, icon: Icon, c: egui::Pos2, w: f32, color: C
 			for (i, j) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
 				let min = pos2(left + i * (a + g), top + j * (a + g));
 				p.rect_filled(Rect::from_min_size(min / ppp, vec2(a, a) / ppp), 0.0, color);
+			}
+		}
+		Icon::Copy => {
+			// Copy: a sheet in front of another, offset up and to the right; strips on whole device pixels, and only the
+			// back sheet's edges the front one leaves uncovered (no fill, so it suits any background).
+			let ppp = p.pixels_per_point();
+			let a = (8.0 * ppp).round();
+			let off = (3.0 * ppp).round();
+			let t = (1.2 * ppp).round().max(1.0);
+			let left = (c.x * ppp - (a + off) / 2.0).round();
+			let top = (c.y * ppp - (a + off) / 2.0).round();
+			let r = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::from_min_max(pos2(left + x0, top + y0) / ppp, pos2(left + x1, top + y1) / ppp);
+			let (f, b) = (off, a + off);
+			for rect in [
+				// The back sheet: its left edge above the front one, its top, its right, its bottom right of the front one.
+				r(off, 0.0, off + t, f),
+				r(off, 0.0, b, t),
+				r(b - t, 0.0, b, a),
+				r(a, a - t, b, a),
+				// The front sheet.
+				r(0.0, f, a, f + t),
+				r(0.0, b - t, a, b),
+				r(0.0, f, t, b),
+				r(a - t, f, a, b),
+			] {
+				p.rect_filled(rect, 0.0, color);
 			}
 		}
 		Icon::Panes => {

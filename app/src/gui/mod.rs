@@ -778,6 +778,7 @@ impl App {
 				pane::Action::OpenHistory => self.dialogs.open_history(None, &self.conn),
 				pane::Action::Edit => self.dialogs.edit(self.model.config(pane.guid.as_deref().unwrap_or("")).cloned(), None),
 				pane::Action::New => self.dialogs.edit(None, None),
+				pane::Action::Monitor(c) => self.dialogs.monitor(c, None),
 				_ => {}
 			}
 		}
@@ -882,6 +883,7 @@ impl App {
 					self.dialogs.edit(self.model.config(&guid).cloned(), Some(pid));
 				}
 				pane::Action::New => self.dialogs.edit(None, Some(pid)),
+				pane::Action::Monitor(c) => self.dialogs.monitor(c, Some(pid)),
 			}
 		}
 	}
@@ -1201,7 +1203,15 @@ impl App {
 				self.startup = None;
 			}
 		}
-		if let Some((guid, pane)) = created {
+		if let Some(dialogs::Created { guid, pane, monitor: true }) = &created {
+			// A host chosen in a graph's context menu: monitored at once, in a new pane below that graph's (or on the
+			// one-graph page).
+			self.model.start(&self.conn, guid);
+			match pane.and_then(|pid| self.root.split(pid, Dir::Column, Some(guid.clone()))) {
+				Some(id) => self.active_pane = Some(id),
+				None => self.view = View::Config(guid.clone()),
+			}
+		} else if let Some(dialogs::Created { guid, pane, .. }) = created {
 			// A new configuration is shown in the pane it was made in.
 			match pane {
 				Some(pid) => {

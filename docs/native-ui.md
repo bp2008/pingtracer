@@ -99,6 +99,13 @@ Working and tested by hand in the window (on Windows; the graphs also on Linux):
 
 - Graphs: zoom levels and the scaling methods, zoom and layout animations, panning and pull-to-live, fill-forward,
   markers, the live strip, the axis, tooltips, the focus marker, saved sessions (History).
+- The graph's context menu (right-click, `graph/menu.rs`, issue 88): copy the address, the host name (or the reverse
+  DNS name), or a summary of the spot clicked as plain text (what the tooltip says, plus the configuration, the route's
+  destination, the hop, and the row's statistics in view); and "Monitor … on its own", which opens a new configuration
+  for that host with the graph's settings. A hop of a traced route is then pinged directly by its address; a
+  program's host keeps the program's traceroute setting; saving starts it in a new pane below.
+- Dialogs can be dragged by their header and stay inside the window: dragged towards the right or bottom edge they
+  shrink, and their body scrolls. A double-click on the header puts one back in the middle.
 - Graph slots (3.0.0-a5, `docs/storage.md`): rows that continue when a configuration's host, list or traceroute
   setting is changed while it runs, the line marking each change (solid for an edit of the configuration), and a
   program's hosts taking over freed slots.
