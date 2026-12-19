@@ -1,6 +1,6 @@
 [package]
 name = "pingtracer"
-version = "3.0.0-a5"
+version = "3.0.0-dev6"
 description = "PingTracer: continuous traceroute monitoring"
 build = "build.rs"
 authors = ["Brian Pearce"]
