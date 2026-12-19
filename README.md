@@ -18,6 +18,8 @@ Each row is one hop on the way to the destination, starting with your own router
 
 Some routers deliberately ignore part of the pings sent to them, so a hop in the middle can show loss that is not real.  If later hops and the destination look fine, that loss doesn't matter.
 
+Loss at only the first hop or two (usually your own router and modem) while every later hop looks fine is the same thing: your router limits how fast it answers the pings that find the route, and some routers drop a second one that arrives right after the first.  Every host being traced pings your router once per interval, so it adds up with many configurations or short intervals.  If the loss moves between configurations, or goes away when you stop all but one, ping less often or trace fewer hosts at once.  PingTracer already spreads the pings of different hosts apart in time.
+
 ## Linux
 
 If every ping shows as lost on Linux (for example on Ubuntu 24.04 or Linux Mint 22), allow PingTracer to send pings with `sudo setcap cap_net_raw=ep ./PingTracer`, and again after each update.  See [DEVELOPMENT.md](DEVELOPMENT.md#pinging-on-linux) for details and another fix.

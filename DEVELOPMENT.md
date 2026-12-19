@@ -103,6 +103,7 @@ In `app/src/`:
 | `client.rs`, `frames.rs` | Each client's send queue, and the binary frames of ping data |
 | `ping_session.rs` | One run of a configuration |
 | `route_monitor.rs` | Ping cycles and route tracking for one host |
+| `send_phase.rs` | Spreads the cycles of the hosts being pinged over time, so they do not all reach the first routers at once |
 | `event_log/` | Each configuration's event log (`Event Logs/` in the data folder): outages, loss and latency episodes, route changes, hourly statistics. Its `README.txt` documents the format and is written next to the logs |
 | `ping/windows.rs` | ICMP with IcmpSendEcho2 / Icmp6SendEcho2 (real round trip times for "TTL expired" replies) |
 | `ping/linux.rs` | ICMP with unprivileged ping sockets, or raw sockets (see [Pinging on Linux](#pinging-on-linux)) |

@@ -10,6 +10,7 @@
 //! - Records at TTLs beyond the destination (which can only echo the destination's own reply) are voided.
 
 use crate::ping::{PingOutcome, PingOutcomeKind, Pinger};
+use crate::send_phase::{self, SEND_PHASES, SendPhase};
 use crate::storage::records::{RTT_PENDING, RecordHandle};
 use crate::storage::session::{MonitoringSession, SessionState};
 use std::collections::HashMap;
@@ -173,34 +174,50 @@ impl RouteMonitor {
 		life.task = Some(crate::rt::spawn(async move { me.run_loop().await }));
 	}
 
+	/// Sends a cycle at once, then one every interval.  After the first cycle (and again after resuming or a change of
+	/// interval) the cycles are placed between those of the other hosts being pinged (see [`crate::send_phase`]); the
+	/// place is held until monitoring stops or pauses, when `phase` is dropped.
 	async fn run_loop(self: Arc<Self>) {
 		let mut next = Instant::now();
+		let mut phase: Option<SendPhase> = None;
 		loop {
-			{
+			let paused = {
+				// Read under the lock, as set_paused changes it and its flags together.
 				let mut life = self.life.lock().unwrap();
 				if life.stop_called {
 					return;
 				}
-				let now = Instant::now();
-				let interval = Duration::from_millis(self.interval_ms.load(Ordering::Relaxed) as u64);
+				let paused = self.paused.load(Ordering::Relaxed);
 				if life.run_now {
 					life.run_now = false;
 					life.reset = false;
-					next = now; // dispatched below
+					phase = None;
+					next = Instant::now(); // dispatched below
 				} else if life.reset {
 					life.reset = false;
-					next = now + interval;
+					phase = None;
+					if !paused {
+						let (p, due) = SEND_PHASES.claim(Instant::now(), self.interval());
+						phase = Some(p);
+						next = due;
+					}
 				}
-			}
-			let paused = self.paused.load(Ordering::Relaxed);
-			if !paused && Instant::now() >= next {
+				paused
+			};
+			if paused {
+				phase = None;
+			} else if Instant::now() >= next {
 				self.run_cycle();
-				let interval = Duration::from_millis(self.interval_ms.load(Ordering::Relaxed) as u64);
-				next += interval;
-				// After a stall (e.g. the computer slept), continue from now rather than catching up.
-				if next <= Instant::now() {
-					next = Instant::now() + interval;
-				}
+				let now = Instant::now();
+				next = match phase {
+					// Skips whole intervals after a stall (e.g. the computer slept), rather than catching up.
+					Some(_) => send_phase::following(next, self.interval(), now),
+					None => {
+						let (p, due) = SEND_PHASES.claim(now, self.interval());
+						phase = Some(p);
+						due
+					}
+				};
 			}
 			if paused {
 				self.wake.notified().await;
@@ -211,6 +228,10 @@ impl RouteMonitor {
 				}
 			}
 		}
+	}
+
+	fn interval(&self) -> Duration {
+		Duration::from_millis(self.interval_ms.load(Ordering::Relaxed) as u64)
 	}
 
 	/// Stops dispatching new cycles.  Pings still in flight are not waited for: once monitoring stops their outcome is
@@ -434,5 +455,109 @@ fn is_silent(st: &SessionState, ttl: u8, now: i64) -> bool {
 	match st.hop(ttl) {
 		Some(h) if h.sent_since_last_reply >= SILENT_AFTER_UNANSWERED_PINGS => h.last_reply_time_ms < 0 || now - h.last_reply_time_ms > SILENT_AFTER_NO_REPLY_MS,
 		_ => false,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::ping::BoxFuture;
+	use crate::storage::session::SessionMode;
+	use std::net::Ipv4Addr;
+
+	/// Answers every ping at once, and records when each was sent and to where.
+	#[derive(Default)]
+	struct Recorder {
+		sends: Mutex<Vec<(IpAddr, Instant)>>,
+	}
+
+	impl Pinger for Recorder {
+		fn ping(&self, target: IpAddr, _ttl: u8, _timeout_ms: u32) -> BoxFuture<PingOutcome> {
+			self.sends.lock().unwrap().push((target, Instant::now()));
+			Box::pin(async move { PingOutcome { kind: PingOutcomeKind::EchoReply, from: Some(target), rtt_ms: 1 } })
+		}
+		fn reverse_lookup(&self, _ip: IpAddr) -> BoxFuture<Option<String>> {
+			Box::pin(async { None })
+		}
+	}
+
+	impl Recorder {
+		fn sends_to(&self, target: IpAddr, since: Instant) -> Vec<Instant> {
+			self.sends.lock().unwrap().iter().filter(|(t, at)| *t == target && *at >= since).map(|(_, at)| *at).collect()
+		}
+	}
+
+	fn monitor(pinger: &Arc<Recorder>, last_octet: u8) -> (Arc<RouteMonitor>, IpAddr) {
+		let target = IpAddr::V4(Ipv4Addr::new(192, 0, 2, last_octet));
+		let session = MonitoringSession::new(target, "test", SessionMode::Direct, 100, 1000, 0, true, None, last_octet as u32);
+		let options = RouteMonitorOptions { trace_route: false, interval_ms: 100, paused: false, timeout_ms: 1000, max_hops: 30 };
+		(RouteMonitor::new(session, Arc::clone(pinger) as Arc<dyn Pinger>, options, Box::new(|_| {})), target)
+	}
+
+	/// The closest any send of `a` comes to a send of `b`.
+	fn closest(a: &[Instant], b: &[Instant]) -> Duration {
+		a.iter()
+			.flat_map(|x| b.iter().map(move |y| if x > y { *x - *y } else { *y - *x }))
+			.min()
+			.unwrap_or(Duration::MAX)
+	}
+
+	fn wait(ms: u64) {
+		std::thread::sleep(std::time::Duration::from_millis(ms));
+	}
+
+	/// Two hosts started together (as two configurations of IP addresses are) send their cycles apart, keep their rate, and
+	/// stay apart after one pauses and resumes, and after the other changes its interval.  Stopping releases their phases.
+	/// Real time, on the program's runtime, so that Windows' 15.6 ms timer ticks are part of the test.  (The only test that
+	/// uses the process-wide registry, which it checks is empty at the end.)
+	#[test]
+	fn hosts_started_together_send_apart() {
+		let pinger = Arc::new(Recorder::default());
+		let (a, ta) = monitor(&pinger, 1);
+		let (b, tb) = monitor(&pinger, 2);
+		// Apart by at least this much, out of the 50 ms they are placed apart: each wake may be up to a timer tick late.
+		let apart = Duration::from_millis(25);
+
+		let t0 = Instant::now();
+		a.start();
+		b.start();
+		wait(1300);
+		// The first cycles are sent at once, on starting; the cycles that follow are placed.
+		let since = t0 + Duration::from_millis(90);
+		let (sa, sb) = (pinger.sends_to(ta, since), pinger.sends_to(tb, since));
+		assert!((11..=13).contains(&sa.len()) && (11..=13).contains(&sb.len()), "{} and {} cycles in 1.2 s", sa.len(), sb.len());
+		assert!(closest(&sa, &sb) >= apart, "started together: sends {:?} apart", closest(&sa, &sb));
+		assert_eq!(SEND_PHASES.len(), 2);
+
+		// Pausing releases the phase; resuming sends a cycle at once, then takes a phase again.
+		b.set_paused(true);
+		wait(150);
+		assert_eq!(SEND_PHASES.len(), 1);
+		assert!(pinger.sends_to(tb, Instant::now() - Duration::from_millis(100)).is_empty(), "paused, yet sent");
+		let resumed = Instant::now();
+		b.set_paused(false);
+		wait(1000);
+		assert_eq!(SEND_PHASES.len(), 2);
+		let first = pinger.sends_to(tb, resumed);
+		assert!(first.first().is_some_and(|t| *t - resumed < Duration::from_millis(30)), "no cycle at once on resuming");
+		let since = resumed + Duration::from_millis(90);
+		let (sa, sb) = (pinger.sends_to(ta, since), pinger.sends_to(tb, since));
+		assert!(closest(&sa, &sb) >= apart, "after resuming: sends {:?} apart", closest(&sa, &sb));
+
+		// A new interval takes a new phase, clear of every cycle of the other host.
+		let changed = Instant::now();
+		a.set_interval_ms(200);
+		wait(1300);
+		assert_eq!(SEND_PHASES.len(), 2);
+		let (sa, sb) = (pinger.sends_to(ta, changed), pinger.sends_to(tb, changed));
+		// The first cycle at the new interval is due 100 to 300 ms after the change.
+		assert!((5..=7).contains(&sa.len()), "{} cycles in 1.3 s at 200 ms", sa.len());
+		assert!(closest(&sa, &sb) >= apart, "after a new interval: sends {:?} apart", closest(&sa, &sb));
+
+		crate::rt::block_on(async {
+			a.stop().await;
+			b.stop().await;
+		});
+		assert_eq!(SEND_PHASES.len(), 0);
 	}
 }
