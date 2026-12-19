@@ -1163,6 +1163,42 @@ fn a_changed_host_continues_the_slot() {
 	compare(&Sim { live: Arc::clone(s), ..sim }, start, now, &WIDTHS, "loaded after a change of host");
 }
 
+/// The interval in effect is recorded while running: when a run begins, when it changes, and when pinging pauses (0) and
+/// resumes; the same interval again records nothing.  Pruning keeps the one in effect at the cutoff, and the events are
+/// saved and read back.
+#[test]
+fn intervals_are_recorded() {
+	let root = TempDir::new("intervals");
+	let dir = root.0.join("test-guid");
+	let target = IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1));
+	// On the real clock, which the session times its events by.
+	let start = crate::clock::now_unix_ms();
+	let s = MonitoringSession::new(target, "a.example", SessionMode::Direct, 1000, 1000, start, false, Some("a.example"), 1);
+	let store = open_store(&dir);
+	let w = RunWriter::new_at(Arc::clone(&store), 0, no_log(), start);
+	w.add_session(&s);
+	let intervals = |s: &MonitoringSession| s.lock().route_events().iter().filter(|e| e.kind == RouteEventKind::Interval).map(|e| (e.value, e.initial)).collect::<Vec<_>>();
+	s.set_interval_ms(2000);
+	assert!(intervals(&s).is_empty(), "not running: nothing recorded");
+	s.set_running(true);
+	s.set_interval_ms(2000);
+	s.set_interval_ms(500);
+	s.set_paused(true);
+	s.set_interval_ms(250);
+	s.set_paused(false);
+	s.set_running(false);
+	s.set_running(true);
+	assert_eq!(intervals(&s), vec![(2000, true), (500, true), (0, true), (250, true)]);
+	s.load_records(1, &[PingSample::new(5, 12, ADDR_NONE)]);
+	w.close_at(true, crate::clock::now_unix_ms() + 1000);
+	let set = ConfigDataSet::load(&root.0, "test-guid", "Test", &Hints::default(), &|m| panic!("{m}")).unwrap();
+	let loaded = &set.sessions()[0];
+	assert_eq!(intervals(loaded), vec![(2000, true), (500, true), (0, true), (250, true)], "read back");
+	// Pruned past all but the last: that one is kept, as it is still in effect.
+	s.prune_before_unix(crate::clock::now_unix_ms() + 60_000);
+	assert_eq!(intervals(&s), vec![(250, true)]);
+}
+
 /// Makes a folder's files what version 5 wrote: no slots, a host pinged directly in TTL 0.  Version 6 data of one host
 /// per slot only (version 5 listed a host once per frame).
 fn downgrade_to_v5(dir: &Path) {
@@ -1198,7 +1234,7 @@ fn downgrade_to_v5(dir: &Path) {
 					for s in b.series.iter_mut() {
 						s.ttl = ttl(&b.hosts[s.host], s.ttl);
 					}
-					b.events.retain(|e| e.kind != RouteEventKind::Host);
+					b.events.retain(|e| !matches!(e.kind, RouteEventKind::Host | RouteEventKind::Interval));
 					b.hosts = b.hosts.iter().map(host).collect();
 					b.encode_as(from, PAYLOAD_FORMAT_V5)
 				}
@@ -1212,7 +1248,7 @@ fn downgrade_to_v5(dir: &Path) {
 				}
 				FRAME_EVENTS => {
 					let mut b = EventBatch::decode(&p, from).unwrap();
-					b.events.retain(|e| e.kind != RouteEventKind::Host);
+					b.events.retain(|e| !matches!(e.kind, RouteEventKind::Host | RouteEventKind::Interval));
 					for e in b.events.iter_mut() {
 						e.ttl = ttl(&b.hosts[e.host], e.ttl);
 					}

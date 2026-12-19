@@ -209,8 +209,9 @@ fn migrate_day(store: &ConfigStore, day: i64, segs: &[Segment], plan: &SlotPlan,
 		for e in st.route_events() {
 			let t = origin + e.time_ms;
 			let value = match e.kind {
-				RouteEventKind::DestinationTtl => e.value as u32 & 0xFF,
-				_ => match addr(&mut h.addrs, e.value) {
+				RouteEventKind::DestinationTtl => e.value & 0xFF,
+				RouteEventKind::Host | RouteEventKind::Interval => e.value,
+				RouteEventKind::HopAddress | RouteEventKind::Target => match addr(&mut h.addrs, e.value as u16) {
 					NO_ADDR => continue,
 					a => a,
 				},
@@ -306,7 +307,7 @@ fn raw_piece(hosts: &[Host], a: i64, b: i64, with_pings: bool) -> RawBatch {
 			}
 		}
 		for e in h.events.iter().filter(|e| e.0 >= a && e.0 < b) {
-			let value = if e.1 == RouteEventKind::DestinationTtl { e.3 } else { h.addr(e.3, &mut table) };
+			let value = if e.1.has_address() { h.addr(e.3, &mut table) } else { e.3 };
 			batch.events.push(EventRec { host, time: e.0, kind: e.1, ttl: e.2, value, initial: e.4 });
 			used = true;
 		}

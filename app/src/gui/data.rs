@@ -298,6 +298,8 @@ pub enum RouteKind {
 	Target,
 	/// Another host took the slot; `value` has [`HOST_CONFIGURED`] if the configuration was edited.
 	Host,
+	/// The ping interval in effect from then on, in milliseconds (0: paused).  Always marked initial (not drawn).
+	Interval,
 	Other(String),
 }
 
@@ -329,6 +331,9 @@ pub struct Session {
 	pub addresses: HashMap<u16, Address>,
 	/// Sorted by time.
 	pub route_events: Vec<RouteEvent>,
+	/// The [`RouteKind::Interval`] events as (time, interval ms, 0 while paused), sorted by time; and the longest interval.
+	pub intervals: Vec<(f64, i64)>,
+	pub longest_interval: i64,
 	/// ttl -> address ids in order of first appearance at that hop (for stable colors).
 	pub hop_addresses: HashMap<u8, Vec<u16>>,
 	pub replied_ttls: HashSet<u8>,
@@ -349,6 +354,8 @@ impl Session {
 			meta,
 			addresses: HashMap::new(),
 			route_events: Vec::new(),
+			intervals: Vec::new(),
+			longest_interval: 0,
 			hop_addresses: HashMap::new(),
 			zooms: HashMap::new(),
 			target_addr_ids: HashSet::new(),
@@ -678,6 +685,7 @@ impl DataStore {
 						"dest" => RouteKind::Dest,
 						"target" => RouteKind::Target,
 						"host" => RouteKind::Host,
+						"interval" => RouteKind::Interval,
 						other => RouteKind::Other(other.to_string()),
 					};
 					let ev = RouteEvent {
@@ -687,6 +695,10 @@ impl DataStore {
 						value: e.get("value").and_then(Value::as_i64).unwrap_or(0),
 						initial: e.get("initial").and_then(Value::as_bool).unwrap_or(false),
 					};
+					if ev.kind == RouteKind::Interval {
+						s.intervals.push((ev.t, ev.value));
+						s.longest_interval = s.longest_interval.max(ev.value);
+					}
 					if ev.kind == RouteKind::Addr {
 						let list = s.hop_addresses.entry(ev.ttl).or_default();
 						let a = ev.value as u16;
@@ -698,6 +710,9 @@ impl DataStore {
 				}
 				if s.route_events.windows(2).any(|w| w[0].t > w[1].t) {
 					s.route_events.sort_by(|a, b| a.t.total_cmp(&b.t));
+				}
+				if s.intervals.windows(2).any(|w| w[0].0 > w[1].0) {
+					s.intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
 				}
 				let channel = s.meta.channel.clone();
 				self.bump_meta(&channel);

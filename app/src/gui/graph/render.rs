@@ -792,13 +792,13 @@ impl Renderer {
 				interval = s.meta.interval_ms;
 			}
 		}
-		let per = interval / ms as f64;
-		if per < 1.0 { 0 } else { per.round() as i64 - 1 + fill_slack(per, ms) }
+		interval_reach(interval, ms)
 	}
 
-	/// How far back (in columns) fill-forward looks for earlier pings.
+	/// How far back (in columns) fill-forward looks for earlier pings: past the longest wait for a ping there has been.
 	fn fill_lookback(&self, data: &DataStore, ms: i64) -> i64 {
-		(3 * (self.fill_cols(data, ms) + 1)).max((30000.0 / ms as f64).ceil() as i64).min(4096)
+		let longest = data.sessions_of(&self.channel).iter().map(|s| s.longest_interval).max().unwrap_or(0);
+		(3 * (self.fill_cols(data, ms) + 1)).max(interval_reach(longest as f64, ms) + 1).max((30000.0 / ms as f64).ceil() as i64).min(4096)
 	}
 
 	// ------------------------------------------------------------------------------------------------------- frame
@@ -1575,7 +1575,8 @@ impl Renderer {
 		if d.is_none() {
 			let max_back = self.fill_lookback(data, ms);
 			let fill_cols = self.fill_cols(data, ms);
-			if let Some((back, _)) = pings_around(s, ms, row.ttl, c, max_back).filter(|(back, next)| fill_allows(c, *back, *next, fill_cols, max_back, ms)) {
+			let fills = |back: &[i64; 3], next: &[i64; 2]| interval_fill(&s.intervals, back[0], c, ms).unwrap_or_else(|| fill_allows(c, *back, *next, fill_cols, max_back, ms));
+			if let Some((back, _)) = pings_around(s, ms, row.ttl, c, max_back).filter(|(back, next)| c - back[0] <= max_back && fills(back, next)) {
 				col = back[0];
 				d = s.column(ms, row.ttl, col).filter(|(h, i)| h.n[*i] > 0);
 			}
@@ -1796,8 +1797,47 @@ fn fill_slack(per: f64, ms: i64) -> i64 {
 	(per * 0.1).ceil().max(shift) as i64
 }
 
-/// Fill-forward rule: an empty column x shows the most recent ping `back[0]` when it lies where no newer ping was due yet,
-/// and never less far than `fill_cols` (the interval set now).  When that was is judged from the spacing of the pings
+/// How many columns after a ping's column the next ping may still come at this interval (ms): one interval, plus 10% for
+/// timing jitter and at least as far as a cycle can be moved when it is placed among other hosts' cycles (see
+/// [`fill_slack`]).  Measured in time, so that a few milliseconds of lateness cannot cost a column when a ping fills
+/// about one.
+fn interval_reach(interval: f64, ms: i64) -> i64 {
+	if interval <= 0.0 {
+		return 0;
+	}
+	let slack = (interval * 0.1).max((crate::send_phase::MAX_SHIFT.as_millis() as f64).min(interval / 2.0));
+	(((interval + slack) / ms as f64).ceil() as i64 - 1).max(0)
+}
+
+/// Fill-forward from the session's record of its ping interval (see [`crate::gui::data::RouteKind::Interval`]): whether
+/// empty column x (absolute) shows the ping in column p1, that is, lies before the next ping could have been due at the
+/// longest interval in effect from p1's column on, and after no pause that began before x's column.  None if the record
+/// does not go back to p1 (data saved before intervals were recorded); [`fill_allows`] judges that from the pings.
+fn interval_fill(intervals: &[(f64, i64)], p1: i64, x: i64, ms: i64) -> Option<bool> {
+	let (t1, x0, x1) = ((p1 * ms) as f64, (x * ms) as f64, ((x + 1) * ms) as f64);
+	let i = intervals.partition_point(|e| e.0 <= t1);
+	if i == 0 {
+		return None;
+	}
+	let mut longest = intervals[i - 1].1;
+	for &(t, v) in &intervals[i..] {
+		if t >= x1 {
+			break;
+		}
+		if v <= 0 {
+			if t <= x0 {
+				return Some(false);
+			}
+		} else {
+			longest = longest.max(v);
+		}
+	}
+	Some(longest > 0 && x - p1 <= interval_reach(longest as f64, ms))
+}
+
+/// Fill-forward rule for data without a record of the interval: an empty column x shows the most recent ping `back[0]`
+/// when it lies where no newer ping was due yet, and never less far than `fill_cols` (the interval set now).  When that
+/// was is judged from the spacing of the pings
 /// around the wait (within `window` of x before it, and of `back[0]` after it):
 /// - A wait that has ended (by the ping `next[0]`) is no gap if it is no longer than the spacing just before it or just
 ///   after it: the interval may have changed during it.  A wait longer than both (the computer slept, or pinging was
@@ -1989,14 +2029,16 @@ fn compute_columns(ctx: &ColCtx, rows: &[Row], buf: &mut [u16], x0: i32, x1: i32
 							p3 = i64::MIN / 2;
 							next = None;
 						} else if x - last_x <= ctx.max_back
-							&& fill_allows(
-								x,
-								[last_x, p2, p3],
-								*next.get_or_insert_with(|| next_after(s, ms, ttl, lc + last_x, ctx.max_back).map(|n| n - lc)),
-								ctx.fill_cols,
-								ctx.max_back,
-								ms,
-							) {
+							&& interval_fill(&s.intervals, lc + last_x, lc + x, ms).unwrap_or_else(|| {
+								fill_allows(
+									x,
+									[last_x, p2, p3],
+									*next.get_or_insert_with(|| next_after(s, ms, ttl, lc + last_x, ctx.max_back).map(|n| n - lc)),
+									ctx.fill_cols,
+									ctx.max_back,
+									ms,
+								)
+							}) {
 							n = l_n;
 							lost = l_lost;
 							sum = l_sum;
@@ -2140,5 +2182,36 @@ mod tests {
 		// No more than half the interval: at 4 columns per interval, 2.
 		assert_eq!(fill_slack(4.0, 100), 2);
 		assert_eq!(fill_slack(1.0, 100), 0);
+	}
+
+	#[test]
+	fn fill_from_recorded_intervals() {
+		// One interval plus 10%, and at least as far as a cycle can be moved (200 ms, at most half an interval).
+		assert_eq!(interval_reach(1000.0, 100), 11);
+		assert_eq!(interval_reach(250.0, 100), 3);
+		assert_eq!(interval_reach(20_000.0, 1000), 21);
+		// A ping a column: a ping a few ms late still fills the column it skipped.
+		assert_eq!(interval_reach(1000.0, 1000), 1);
+		assert_eq!(interval_reach(0.0, 100), 0);
+		// At 100 ms per column: 250 ms from column 0, 700 ms from column 30 (time 3000), 250 ms again from column 38.
+		let iv = [(0.0, 250), (3000.0, 700), (3800.0, 250)];
+		// Before the change, the next ping is due within 3 columns.
+		assert_eq!(interval_fill(&iv, 10, 13, 100), Some(true));
+		assert_eq!(interval_fill(&iv, 10, 14, 100), Some(false));
+		// A wait that began before the change to 700 ms is judged by it: no gap, whatever the pings around it.
+		assert_eq!(interval_fill(&iv, 29, 37, 100), Some(true));
+		assert_eq!(interval_fill(&iv, 30, 38, 100), Some(true));
+		// Back at 250 ms, a wait from a ping after the change is short again.
+		assert_eq!(interval_fill(&iv, 39, 42, 100), Some(true));
+		assert_eq!(interval_fill(&iv, 39, 43, 100), Some(false));
+		// Paused at time 5000 (when column 50 begins), resumed at 9050: no fill in the columns that began paused.
+		let iv = [(0.0, 1000), (5000.0, 0), (9050.0, 1000)];
+		assert_eq!(interval_fill(&iv, 45, 49, 100), Some(true));
+		assert_eq!(interval_fill(&iv, 45, 50, 100), Some(false));
+		// Resumed within the column of the ping (paused when it began): the interval from the resume on.
+		assert_eq!(interval_fill(&iv, 90, 101, 100), Some(true));
+		assert_eq!(interval_fill(&iv, 90, 102, 100), Some(false));
+		// Before the first record: judged from the pings instead.
+		assert_eq!(interval_fill(&[(5000.0, 1000)], 10, 12, 100), None);
 	}
 }

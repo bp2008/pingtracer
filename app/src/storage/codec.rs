@@ -297,6 +297,7 @@ fn get_events(r: &mut ByteReader, from: i64, hosts: usize, addrs: usize) -> io::
 		let value = match kind {
 			RouteEventKind::DestinationTtl => (value & 0xFF) as u32,
 			RouteEventKind::Host => (value & 0xFFFF) as u32,
+			RouteEventKind::Interval => value.min(u32::MAX as u64) as u32,
 			_ => {
 				if value == 0 || value > addrs as u64 {
 					continue;

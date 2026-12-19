@@ -74,10 +74,14 @@ pub enum RouteEventKind {
 	/// The slot was given to another host (or the same host in the other mode).  Ttl is 0; Value is [`HOST_CONFIGURED`]
 	/// when the change was made by editing the configuration, else 0.
 	Host = 4,
+	/// The ping interval in effect changed, or a run began: Value is the interval in milliseconds, or 0 while pinging is
+	/// paused.  Ttl is 0.  Tells the graph when each ping was due, so that a long wait after a change of interval is not
+	/// mistaken for missing pings.  Always marked initial, so that it is not shown as a route change.
+	Interval = 5,
 }
 
 /// [`RouteEventKind::Host`]: the change was made by editing the configuration.
-pub const HOST_CONFIGURED: u16 = 1;
+pub const HOST_CONFIGURED: u32 = 1;
 
 impl RouteEventKind {
 	pub fn from_u8(v: u8) -> Option<RouteEventKind> {
@@ -86,6 +90,7 @@ impl RouteEventKind {
 			2 => Some(RouteEventKind::DestinationTtl),
 			3 => Some(RouteEventKind::Target),
 			4 => Some(RouteEventKind::Host),
+			5 => Some(RouteEventKind::Interval),
 			_ => None,
 		}
 	}
@@ -95,6 +100,7 @@ impl RouteEventKind {
 			RouteEventKind::Target => "target",
 			RouteEventKind::DestinationTtl => "dest",
 			RouteEventKind::Host => "host",
+			RouteEventKind::Interval => "interval",
 		}
 	}
 
@@ -113,8 +119,8 @@ pub struct RouteEvent {
 	/// HopAddress: the hop's TTL.  DestinationTtl: the new destination TTL.
 	pub ttl: u8,
 	/// HopAddress and Target: the new address id.  DestinationTtl: the previous destination TTL (0 if unknown).  Host:
-	/// flags ([`HOST_CONFIGURED`]).
-	pub value: u16,
+	/// flags ([`HOST_CONFIGURED`]).  Interval: milliseconds, 0 while paused.
+	pub value: u32,
 	/// True if this event is part of initial route discovery rather than a change.
 	pub initial: bool,
 }

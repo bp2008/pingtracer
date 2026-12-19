@@ -260,13 +260,13 @@ impl BlockSink<'_> {
 				let mut value = r.u16()?;
 				let initial = r.u8()? != 0;
 				let Some(kind) = RouteEventKind::from_u8(kind) else { return Ok(()) };
-				if kind != RouteEventKind::DestinationTtl {
+				if kind.has_address() {
 					value = self.map_address(value);
 					if value == ADDR_NONE {
 						return Ok(());
 					}
 				}
-				self.session.load_route_event(RouteEvent { time_ms: t + self.unix_to_session, kind, ttl, value, initial });
+				self.session.load_route_event(RouteEvent { time_ms: t + self.unix_to_session, kind, ttl, value: value as u32, initial });
 			}
 			_ => {}
 		}

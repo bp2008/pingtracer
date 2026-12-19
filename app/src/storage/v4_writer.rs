@@ -398,7 +398,7 @@ impl PingDataWriter {
 			body.put_i64(self.session.start_unix_ms + e.time_ms);
 			body.put_u8(e.kind as u8);
 			body.put_u8(e.ttl);
-			body.put_u16(e.value);
+			body.put_u16(e.value as u16);
 			body.put_u8(e.initial as u8);
 			write_block(&mut seg.output, BLOCK_ROUTE_EVENT, &body)?;
 			self.note_time(seg, e.time_ms);

@@ -213,14 +213,14 @@ impl SessionListener for Listener {
 			SessionEvent::RouteEvent(e) if !e.initial => {
 				let time = s.to_unix_ms(e.time_ms);
 				match e.kind {
-					RouteEventKind::HopAddress => Item::HopChanged { time, ttl: e.ttl, addr: st.addresses.address(e.value) },
+					RouteEventKind::HopAddress => Item::HopChanged { time, ttl: e.ttl, addr: st.addresses.address(e.value as u16) },
 					RouteEventKind::DestinationTtl => Item::HopCount { time, hops: e.ttl, previous: e.value as u8 },
-					RouteEventKind::Target => match st.addresses.address(e.value) {
+					RouteEventKind::Target => match st.addresses.address(e.value as u16) {
 						Some(ip) => Item::Target { time, ip },
 						None => return,
 					},
 					// Comes before the monitor of the new host starts following the slot (see `add_session`).
-					RouteEventKind::Host => return,
+					RouteEventKind::Host | RouteEventKind::Interval => return,
 				}
 			}
 			_ => return,

@@ -317,7 +317,7 @@ fn load_event(s: &MonitoringSession, e: &StoredEvent) {
 			if !e.host_name.is_empty() {
 				s.load_hostname(id, &e.host_name);
 			}
-			id
+			id as u32
 		}
 		None => e.value,
 	};

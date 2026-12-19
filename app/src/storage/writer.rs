@@ -64,7 +64,7 @@ struct HostData {
 	/// (ttl, pings as (Unix time, rtt, session address id or ADDR_NONE)).
 	series: Vec<(u8, Vec<(i64, u16, u16)>)>,
 	/// (Unix time, kind, ttl, value as in RouteEvent, initial).
-	events: Vec<(i64, RouteEventKind, u8, u16, bool)>,
+	events: Vec<(i64, RouteEventKind, u8, u32, bool)>,
 }
 
 impl HostData {
@@ -363,7 +363,7 @@ impl RunWriter {
 				for ev in q.drain(..take) {
 					let t = (origin + ev.time_ms).clamp(from, to - 1);
 					let p = part_of(t);
-					if !ev.kind.has_address() || note(&mut parts[p], ev.value) {
+					if !ev.kind.has_address() || note(&mut parts[p], ev.value as u16) {
 						parts[p].events.push((t, ev.kind, ev.ttl, ev.value, ev.initial));
 					}
 				}
@@ -490,11 +490,11 @@ fn event_batch(hosts: &[HostData], a: i64, b: i64) -> EventBatch {
 	batch
 }
 
-fn event_rec(host: usize, hd: &HostData, e: &(i64, RouteEventKind, u8, u16, bool), table: &mut AddrTable) -> EventRec {
+fn event_rec(host: usize, hd: &HostData, e: &(i64, RouteEventKind, u8, u32, bool), table: &mut AddrTable) -> EventRec {
 	let value = match e.1 {
-		RouteEventKind::DestinationTtl => e.3 as u32 & 0xFF,
-		RouteEventKind::Host => e.3 as u32,
-		_ => hd.addr(e.3, table),
+		RouteEventKind::DestinationTtl => e.3 & 0xFF,
+		RouteEventKind::Host | RouteEventKind::Interval => e.3,
+		RouteEventKind::HopAddress | RouteEventKind::Target => hd.addr(e.3 as u16, table),
 	};
 	EventRec { host, time: e.0, kind: e.1, ttl: e.2, value, initial: e.4 }
 }

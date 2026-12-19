@@ -118,11 +118,7 @@ pub fn open(path: &Path) -> io::Result<Opened> {
 		}
 		for e in &batch.events {
 			let s = &map[e.host];
-			let value = if e.kind == RouteEventKind::DestinationTtl {
-				e.value as u16
-			} else {
-				addr_ids[e.host].get_or_insert_with(|| ids(s))[e.value as usize]
-			};
+			let value = if e.kind.has_address() { addr_ids[e.host].get_or_insert_with(|| ids(s))[e.value as usize] as u32 } else { e.value };
 			s.load_route_event(RouteEvent { time_ms: e.time - s.start_unix_ms, kind: e.kind, ttl: e.ttl, value, initial: e.initial });
 		}
 	}

@@ -303,8 +303,8 @@ pub struct StoredEvent {
 	/// The address (HopAddress and Target events).
 	pub ip: Option<IpAddr>,
 	pub host_name: String,
-	/// The previous destination hop (DestinationTtl events), or the flags (Host events).
-	pub value: u16,
+	/// The previous destination hop (DestinationTtl events), the flags (Host events), or the interval (Interval events).
+	pub value: u32,
 	pub initial: bool,
 }
 
@@ -1499,7 +1499,7 @@ fn stored_events(b: &EventBatch) -> Vec<StoredEvent> {
 				let a = b.addrs.get(e.value as usize)?;
 				(Some(a.ip), a.host.clone(), 0)
 			} else {
-				(None, String::new(), e.value as u16)
+				(None, String::new(), e.value)
 			};
 			Some(StoredEvent {
 				slot: h.slot,

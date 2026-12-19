@@ -120,6 +120,8 @@ pub struct SessionState {
 	replied: [bool; 256],
 	route_state: Vec<Option<HopRouteState>>,
 	route_events: Vec<RouteEvent>,
+	/// The value of the last [`RouteEventKind::Interval`] event (recorded or loaded).
+	interval_noted: Option<u32>,
 	/// A longer timeout that pings sent before the timeout was lowered may still be waiting for, and until when.
 	earlier_timeout_ms: i32,
 	earlier_timeout_until_ms: i64,
@@ -215,6 +217,7 @@ impl MonitoringSession {
 				replied: [false; 256],
 				route_state: (0..256).map(|_| None).collect(),
 				route_events: Vec::new(),
+				interval_noted: None,
 				earlier_timeout_ms: 0,
 				earlier_timeout_until_ms: i64::MIN,
 				hostname_resolver: None,
@@ -356,6 +359,9 @@ impl MonitoringSession {
 			// The new host's route is not known yet.
 			st.destination_ttl = 0;
 		}
+		if e.kind == RouteEventKind::Interval {
+			st.interval_noted = Some(e.value);
+		}
 		Self::apply_target_event(&mut st, e);
 		if e.time_ms > st.last_record_time_ms {
 			st.last_record_time_ms = e.time_ms;
@@ -375,7 +381,7 @@ impl MonitoringSession {
 		if e.kind != RouteEventKind::Target {
 			return;
 		}
-		if let Some(ip) = st.addresses.address(e.value) {
+		if let Some(ip) = st.addresses.address(e.value as u16) {
 			st.target = ip;
 			if !st.targets.contains(&ip) {
 				st.targets.push(ip);
@@ -412,7 +418,7 @@ impl MonitoringSession {
 		rs.last_seen.insert(addr, time_ms);
 		if new_event {
 			let initial = time_ms - first < HOP_LEARNING_MS;
-			self.add_route_event(st, RouteEvent { time_ms, kind: RouteEventKind::HopAddress, ttl, value: addr, initial });
+			self.add_route_event(st, RouteEvent { time_ms, kind: RouteEventKind::HopAddress, ttl, value: addr as u32, initial });
 		}
 	}
 
@@ -432,7 +438,7 @@ impl MonitoringSession {
 		}
 		let old = st.destination_ttl;
 		st.destination_ttl = ttl;
-		let e = RouteEvent { time_ms: self.now_ms(), kind: RouteEventKind::DestinationTtl, ttl, value: old as u16, initial: initial || old == 0 };
+		let e = RouteEvent { time_ms: self.now_ms(), kind: RouteEventKind::DestinationTtl, ttl, value: old as u32, initial: initial || old == 0 };
 		self.add_route_event(st, e);
 		self.emit(st, SessionEvent::StateChanged);
 	}
@@ -442,6 +448,7 @@ impl MonitoringSession {
 		if st.is_running != running {
 			st.is_running = running;
 			self.emit(&st, SessionEvent::StateChanged);
+			self.note_interval(&mut st);
 		}
 	}
 
@@ -450,7 +457,22 @@ impl MonitoringSession {
 		if st.is_paused != paused {
 			st.is_paused = paused;
 			self.emit(&st, SessionEvent::StateChanged);
+			self.note_interval(&mut st);
 		}
+	}
+
+	/// While running, records the interval in effect (0 while paused) when it differs from the one last recorded: see
+	/// [`RouteEventKind::Interval`].
+	fn note_interval(&self, st: &mut SessionState) {
+		if !st.is_running {
+			return;
+		}
+		let value = if st.is_paused { 0 } else { st.interval_ms.max(1) as u32 };
+		if st.interval_noted == Some(value) {
+			return;
+		}
+		st.interval_noted = Some(value);
+		self.add_route_event(st, RouteEvent { time_ms: self.now_ms(), kind: RouteEventKind::Interval, ttl: 0, value, initial: true });
 	}
 
 	/// Puts another host in the slot (or the same host in the other mode): its rows continue from now on with the new
@@ -519,7 +541,7 @@ impl MonitoringSession {
 			if !st.targets.contains(&target) {
 				st.targets.push(target);
 			}
-			let e = RouteEvent { time_ms: self.now_ms(), kind: RouteEventKind::Target, ttl: 0, value: id, initial: false };
+			let e = RouteEvent { time_ms: self.now_ms(), kind: RouteEventKind::Target, ttl: 0, value: id as u32, initial: false };
 			self.add_route_event(&mut st, e);
 		}
 		if !display_name.trim().is_empty() && st.display_name != display_name {
@@ -586,6 +608,7 @@ impl MonitoringSession {
 		if st.interval_ms != interval_ms {
 			st.interval_ms = interval_ms;
 			self.emit(&st, SessionEvent::StateChanged);
+			self.note_interval(&mut st);
 		}
 	}
 
@@ -760,7 +783,13 @@ impl MonitoringSession {
 			h.prune_older_than(cutoff);
 		}
 		let remove = st.route_events.iter().take_while(|e| e.time_ms < cutoff).count();
+		// The interval in effect at the cutoff is kept: the graph needs it for the data after it.
+		let keep = st.route_events[..remove].iter().rposition(|e| e.kind == RouteEventKind::Interval);
+		let kept = keep.map(|i| st.route_events[i]);
 		st.route_events.drain(..remove);
+		if let Some(e) = kept {
+			st.route_events.insert(0, e);
+		}
 	}
 
 	// ----- Reverse DNS -----
