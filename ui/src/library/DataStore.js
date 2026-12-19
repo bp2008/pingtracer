@@ -56,7 +56,14 @@ export function occupantAt(meta, t)
 export function nameAt(meta, t)
 {
 	const o = occupantAt(meta, t);
-	return o && (meta.occupants || []).length > 1 && o.displayName ? o.displayName : meta.displayName;
+	return o && (meta.occupants || []).length > 1 ? (o.displayName || o.key || meta.displayName) : meta.displayName;
+}
+
+/** The host (as configured, or the address of a program's host) in a session's slot at time `t`. */
+export function hostAt(meta, t)
+{
+	const o = occupantAt(meta, t);
+	return (o && (meta.occupants || []).length > 1 ? o.key : '') || meta.target || meta.displayName;
 }
 
 /** Whether a slot had a traced route at some time (its rows are hops), though its host may be pinged directly now. */
@@ -319,12 +326,6 @@ export class SessionData
 		if (!list) return 0;
 		const i = list.indexOf(addrId);
 		return i < 0 ? 0 : i;
-	}
-
-	addressCountAtHop(ttl)
-	{
-		const list = this.hopAddresses.get(ttl);
-		return list ? list.length : 0;
 	}
 
 	_noteHopAddress(ttl, addrId)

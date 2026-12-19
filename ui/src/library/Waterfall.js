@@ -21,7 +21,7 @@
  *   composites them without resampling.
  * - Nothing here touches Vue reactivity; a waterfall reports its one-line summary through a callback.
  */
-import dataStore, { CHUNK_COLS, ADDR_NONE, everTraced } from './DataStore';
+import dataStore, { CHUNK_COLS, ADDR_NONE, everTraced, hostAt, nameAt } from './DataStore';
 import socket from './WebSocketService';
 
 /** Width (and minimum height) of a cell, in CSS pixels; rounded to whole device pixels. */
@@ -612,14 +612,16 @@ export class WaterfallView
 		const n = st ? st.n : 0;
 		const addrId = st ? st.addr : ADDR_NONE;
 		const a = addrId !== ADDR_NONE ? s.addresses.get(addrId) : null;
+		// The slot's host may have changed since: name the one it had then.
+		const name = nameAt(s.meta, t1 - 1);
 		let host;
-		if (row.direct) host = s.meta.displayName + (s.meta.target && s.meta.target !== s.meta.displayName ? ` [${s.meta.target}]` : '');
-		else if (row.unreached) host = `${s.meta.target || s.meta.displayName}: not reached`;
+		if (row.direct) host = name + (name === s.meta.displayName && s.meta.target && s.meta.target !== name ? ` [${s.meta.target}]` : '');
+		else if (row.unreached) host = `${hostAt(s.meta, t1 - 1)}: not reached`;
 		else if (a) host = a.host ? `${a.host} [${a.ip}]` : a.ip;
 		else host = this._hopName(row) || 'No reply';
 		const sessions = dataStore.getSessions(this.channel);
 		const title = row.direct ? host : `Hop ${row.ttl}${row.dest ? ' (destination)' : ''}: ${host}`;
-		const out = { title, group: sessions.length > 1 && !row.direct ? s.meta.displayName : null, startMs: t0, endMs: t1, n };
+		const out = { title, group: sessions.length > 1 && !row.direct ? name : null, startMs: t0, endMs: t1, n };
 		if (n > 0)
 		{
 			const succ = n - st.lost;

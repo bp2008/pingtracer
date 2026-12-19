@@ -212,6 +212,16 @@ impl SessionMeta {
 	pub fn name_at(&self, t: f64) -> &str {
 		match self.occupant_at(t) {
 			Some(o) if self.occupants.len() > 1 && !o.display_name.is_empty() => &o.display_name,
+			Some(o) if self.occupants.len() > 1 && !o.key.is_empty() => &o.key,
+			_ => &self.display_name,
+		}
+	}
+
+	/// The host (as configured, or the address of a program's host) in the slot at a time.
+	pub fn host_at(&self, t: f64) -> &str {
+		match self.occupant_at(t) {
+			Some(o) if self.occupants.len() > 1 && !o.key.is_empty() => &o.key,
+			_ if !self.target.is_empty() => &self.target,
 			_ => &self.display_name,
 		}
 	}
@@ -412,10 +422,6 @@ impl Session {
 	/// The index of an address among those seen at a hop (0 for the first), for a stable color.
 	pub fn address_index_at_hop(&self, ttl: u8, id: u16) -> usize {
 		self.hop_addresses.get(&ttl).and_then(|l| l.iter().position(|a| *a == id)).unwrap_or(0)
-	}
-
-	pub fn address_count_at_hop(&self, ttl: u8) -> usize {
-		self.hop_addresses.get(&ttl).map_or(0, Vec::len)
 	}
 
 	/// The address a hop answered from most recently, as text.

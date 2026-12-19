@@ -600,11 +600,17 @@ impl GraphView {
 
 	fn row_name(&self, row: &render::Row, data: &DataStore, cfg: &Config) -> String {
 		let Some(s) = data.sessions.get(&row.sid) else { return String::new() };
+		// The slot's host may have changed: name the one whose data is in view (the newest of it), else the one there now.
 		if row.direct {
-			return s.meta.display_name.clone();
+			let name = s.meta.name_at(row.seen_ms);
+			// A host saved by its address alone (a program's host, saved before its name was found): its name, if known now.
+			if let Some(a) = s.addresses.get(&row.label_addr).filter(|a| a.ip == name && !a.host.is_empty() && cfg.draw_server_names) {
+				return a.label();
+			}
+			return name.to_string();
 		}
 		if row.unreached {
-			return format!("* no reply: {} not reached", if s.meta.target.is_empty() { "destination" } else { &s.meta.target });
+			return format!("* no reply: {} not reached", s.meta.host_at(row.seen_ms));
 		}
 		let a = if row.label_addr != ADDR_NONE { s.addresses.get(&row.label_addr) } else { None };
 		match a {
@@ -740,8 +746,8 @@ impl GraphView {
 				clip.text(pos2(rect.right() - 4.0, ty), Align2::RIGHT_TOP, format!("{}", row.hi.round()), small.clone(), hex(0xc0c0c0));
 				clip.text(pos2(rect.right() - 4.0, y + plot_h - 1.0), Align2::RIGHT_BOTTOM, format!("{}", row.lo.round()), small, hex(0xc0c0c0));
 			}
-			// Where one traced route's rows end and the next one's begin.
-			if i > 0 && rows[i - 1].sid != row.sid && !rows[i - 1].direct {
+			// Where a traced route's rows begin or end (hosts pinged directly, one row each, follow each other without).
+			if i > 0 && rows[i - 1].sid != row.sid && !(rows[i - 1].direct && row.direct) {
 				let lh = (ppp.round().max(1.0)) / ppp;
 				painter.rect_filled(Rect::from_min_size(pos2(rect.left(), y - lh), vec2(w, lh)), 0.0, SESSION_BOUNDARY);
 			}

@@ -62,6 +62,7 @@
 import { GraphRenderer, ZOOM_LEVELS, ADDRESS_PALETTE_CSS, isValidZoom } from '@/library/GraphRenderer';
 import socket from '@/library/WebSocketService';
 import { formatColumnRange, formatClock, formatSpan } from '@/library/format';
+import { hostAt } from '@/library/DataStore';
 
 const ZOOM_STORAGE_KEY = 'pingtracer.msPerCol';
 /** Set once the user has placed a focus marker, after which the hint that explains it is no longer shown. */
@@ -839,7 +840,7 @@ export default {
 			this.tipY = plot.top + this.mouse.y;
 			if (!info) { this.tip = null; this.tipKey = ''; return; }
 			const title = info.direct ? info.sessionName
-				: info.row.unreached ? `Hop ${info.ttl} and beyond: ${info.row.session.meta.target} has not answered`
+				: info.row.unreached ? `Hop ${info.ttl} and beyond: ${hostAt(info.row.session.meta, info.startMs)} has not answered`
 					: `Hop ${info.ttl}`;
 			const time = formatColumnRange(info.startMs, info.endMs, info.msPerCol);
 			let value, valueClass = '';

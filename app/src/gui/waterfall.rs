@@ -648,18 +648,20 @@ impl Waterfall {
 		let s = data.sessions.get(&row.sid)?;
 		let st = combine(s, row.ttl, ms, a, b);
 		let addr = st.as_ref().map_or(ADDR_NONE, |x| x.addr);
+		// The slot's host may have changed since: name the one it had then.
+		let m = &s.meta;
+		let name = m.name_at(t1 - 1.0).to_string();
 		let host = if row.direct {
-			let m = &s.meta;
-			if !m.target.is_empty() && m.target != m.display_name { format!("{} [{}]", m.display_name, m.target) } else { m.display_name.clone() }
+			if name == m.display_name && !m.target.is_empty() && m.target != name { format!("{name} [{}]", m.target) } else { name.clone() }
 		} else if row.unreached {
-			format!("{}: not reached", if s.meta.target.is_empty() { &s.meta.display_name } else { &s.meta.target })
+			format!("{}: not reached", m.host_at(t1 - 1.0))
 		} else if let Some(a) = s.addresses.get(&addr) {
 			a.label()
 		} else {
 			s.hop_name(row.ttl).unwrap_or_else(|| "No reply".into())
 		};
 		let title = if row.direct { host } else { format!("Hop {}{}: {}", row.ttl, if row.dest { " (destination)" } else { "" }, host) };
-		let group = (data.sessions_of(&self.channel).len() > 1 && !row.direct).then(|| s.meta.display_name.clone());
+		let group = (data.sessions_of(&self.channel).len() > 1 && !row.direct).then_some(name);
 		let (value, bad) = match st {
 			None => ("No results".to_string(), false),
 			Some(st) if st.n == st.lost => {

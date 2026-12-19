@@ -17,7 +17,7 @@
  *   crosshair on a canvas of its own, so neither panning nor pointer movement redraws text needlessly.
  * - Nothing here touches Vue reactivity.
  */
-import dataStore, { CHUNK_COLS, ADDR_NONE, FLAG_MULTI_ADDR, HOST_CONFIGURED, everTraced, nameAt, occupantAt, slotCount } from './DataStore';
+import dataStore, { CHUNK_COLS, ADDR_NONE, FLAG_MULTI_ADDR, HOST_CONFIGURED, everTraced, hostAt, nameAt, occupantAt, slotCount } from './DataStore';
 import {
 	GlBars, CpuBars, C, cssOf, ADDRESS_PALETTE,
 	KIND_DATA, KIND_OUTSIDE, KIND_EMPTY, KIND_LOST, STATE_STRIP_SHIFT, STATE_DIM, STATE_MARKER_SHIFT, STATE_LEVEL_SHIFT,
@@ -1263,8 +1263,9 @@ export class GraphRenderer
 			row.y0 = y;
 			row.plotH = h;
 			row.h = h + (i < rows.length - 1 ? sep : 0);
-			// The address strip gives way in short rows: at most a quarter of the row.
-			row.strip = !row.collapsed && row.session.addressCountAtHop(row.ttl) > 1 ? Math.min(stripH, Math.max(1, Math.floor(h / 4))) : 0;
+			// The address strip (where the hop answered from more than one address in view) gives way in short rows: at
+			// most a quarter of the row.
+			row.strip = !row.collapsed && row.votes.size > 1 ? Math.min(stripH, Math.max(1, Math.floor(h / 4))) : 0;
 			y += row.h;
 			this._computeScale(row, cfg);
 		}
@@ -1457,7 +1458,9 @@ export class GraphRenderer
 			for (const [a, v] of recentVotes)
 				if (v > bestRecent || (v === bestRecent && a === prevLabel)) { bestRecent = v; labelAddr = a; }
 		}
-		return { key, session: s, ttl, stats: st, votes, dominantAddr: dominant, labelAddr, collapsed: false };
+		// When the row's newest data in view is from (the end of its column): the host then in the slot names the row.
+		const seenMs = isFinite(st.seenCol) ? (st.seenCol + 1) * ms - 1 : Infinity;
+		return { key, session: s, ttl, stats: st, votes, dominantAddr: dominant, labelAddr, seenMs, collapsed: false };
 	}
 
 	_computeScale(row, cfg)
@@ -1784,8 +1787,15 @@ export class GraphRenderer
 	_rowName(row, cfg)
 	{
 		const s = row.session;
-		if (row.direct) return s.meta.displayName;
-		if (row.unreached) return `* no reply: ${s.meta.target || 'destination'} not reached`;
+		// The slot's host may have changed: name the one whose data is in view (the newest of it), else the one there now.
+		if (row.direct)
+		{
+			const name = nameAt(s.meta, row.seenMs);
+			// A host saved by its address alone (a program's host, saved before its name was found): its name, if known now.
+			const a = row.labelAddr !== ADDR_NONE ? s.addresses.get(row.labelAddr) : null;
+			return a && a.ip === name && a.host && (cfg.drawServerNames ?? true) ? `${a.host} [${a.ip}]` : name;
+		}
+		if (row.unreached) return `* no reply: ${hostAt(s.meta, row.seenMs)} not reached`;
 		const a = row.labelAddr !== ADDR_NONE ? s.addresses.get(row.labelAddr) : null;
 		if (!a) return row.collapsed ? '* no reply' : (row.stats.n > 0 ? '* no reply' : '');
 		const showNames = cfg.drawServerNames ?? true;
@@ -1863,7 +1873,7 @@ export class GraphRenderer
 		// device pixels: a line there tells the routes apart.
 		const bounds = [];
 		for (let i = 1; i < this.rows.length; i++)
-			if (this.rows[i].session !== this.rows[i - 1].session && !this.rows[i - 1].direct) bounds.push(Math.max(0, this.rows[i].y0 - 1));
+			if (this.rows[i].session !== this.rows[i - 1].session && !(this.rows[i].direct && this.rows[i - 1].direct)) bounds.push(Math.max(0, this.rows[i].y0 - 1));
 		const key = JSON.stringify([this.W, this.H, dpr, this.emptyMessage, labels, bounds]);
 		if (key === this.labelKey) return;
 		this.labelKey = key;
@@ -2545,7 +2555,7 @@ function displayRow(src)
 {
 	return {
 		key: src.key, session: src.session, ttl: src.ttl, stats: src.stats, votes: src.votes, dominantAddr: src.dominantAddr,
-		labelAddr: src.labelAddr, silent: !!src.silent, unreached: !!src.unreached, direct: !!src.direct,
+		labelAddr: src.labelAddr, seenMs: src.seenMs, silent: !!src.silent, unreached: !!src.unreached, direct: !!src.direct,
 		collapsed: false, y0: 0, h: 0, plotH: 0, strip: 0, stripF: 0, lo: 0, hi: 1, yWorse: 0, yBad: 0, texRow: 0, pendX0: 0, pendX1: -1,
 	};
 }
@@ -2575,7 +2585,7 @@ function lerpGeo(f, g, e)
 
 function newStats()
 {
-	return { n: 0, lost: 0, succ: 0, sum: 0, min: Infinity, max: -Infinity, last: null, lastCol: -Infinity, jitterSum: 0, jitterN: 0, firstAvg: null, prevAvg: null };
+	return { n: 0, lost: 0, succ: 0, sum: 0, min: Infinity, max: -Infinity, last: null, lastCol: -Infinity, seenCol: -Infinity, jitterSum: 0, jitterN: 0, firstAvg: null, prevAvg: null };
 }
 
 /** Adds columns [i0, i1] of a hop chunk (whose first column is `base`) to running row statistics. */
@@ -2588,6 +2598,7 @@ function accumulateColumns(h, base, i0, i1, st, votes, recentFrom, recentVotes)
 		if (n === 0) continue;
 		const lost = L[i], succ = n - lost;
 		st.n += n;
+		if (base + i > st.seenCol) st.seenCol = base + i;
 		st.lost += lost;
 		if (succ === 0) continue;
 		st.succ += succ;
@@ -2678,6 +2689,7 @@ function mergeStats(st, votes, sm, base, recentVotes)
 {
 	if (sm.n === 0) return;
 	st.n += sm.n;
+	if (base + sm.seenCol > st.seenCol) st.seenCol = base + sm.seenCol;
 	st.lost += sm.lost;
 	if (sm.succ === 0) return;
 	st.succ += sm.succ;

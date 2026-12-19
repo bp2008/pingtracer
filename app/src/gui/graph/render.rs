@@ -84,6 +84,8 @@ pub struct Stats {
 	pub max: f64,
 	pub last: Option<f64>,
 	last_col: i64,
+	/// The newest column with pings (answered or not).
+	pub seen_col: i64,
 	pub jitter_sum: f64,
 	pub jitter_n: u32,
 	prev_avg: Option<f64>,
@@ -91,7 +93,7 @@ pub struct Stats {
 
 impl Default for Stats {
 	fn default() -> Self {
-		Stats { n: 0, lost: 0, succ: 0, sum: 0.0, min: f64::INFINITY, max: f64::NEG_INFINITY, last: None, last_col: i64::MIN, jitter_sum: 0.0, jitter_n: 0, prev_avg: None }
+		Stats { n: 0, lost: 0, succ: 0, sum: 0.0, min: f64::INFINITY, max: f64::NEG_INFINITY, last: None, last_col: i64::MIN, seen_col: i64::MIN, jitter_sum: 0.0, jitter_n: 0, prev_avg: None }
 	}
 }
 
@@ -109,6 +111,8 @@ pub struct Row {
 	pub dominant_addr: u16,
 	/// The address the label shows (the one answering most near the right edge).
 	pub label_addr: u16,
+	/// When the row's newest data in view is from (the end of its column): the host then in the slot names the row.
+	pub seen_ms: f64,
 	pub silent: bool,
 	/// A host pinged directly (row 1 of a slot whose rows are not hops).
 	pub direct: bool,
@@ -139,6 +143,7 @@ impl Row {
 			votes: HashMap::new(),
 			dominant_addr: ADDR_NONE,
 			label_addr: ADDR_NONE,
+			seen_ms: f64::INFINITY,
 			silent: false,
 			direct: false,
 			unreached: false,
@@ -1147,8 +1152,8 @@ impl Renderer {
 				rh += 1;
 				extra -= 1;
 			}
-			let (sid, ttl) = (rows[i].sid, rows[i].ttl);
-			let multi = data.sessions.get(&sid).is_some_and(|s| s.address_count_at_hop(ttl) > 1);
+			// The address strip: where the hop answered from more than one address in view.
+			let multi = rows[i].votes.len() > 1;
 			let row = &mut rows[i];
 			row.y0 = y;
 			row.plot_h = rh;
@@ -1186,6 +1191,9 @@ impl Renderer {
 			}
 		}
 		row.dominant_addr = dominant;
+		if row.stats.seen_col != i64::MIN {
+			row.seen_ms = ((row.stats.seen_col + 1) * ms - 1) as f64;
+		}
 		let prev_label = self.target_rows.iter().find(|r| r.key == key).map(|r| r.label_addr).unwrap_or(ADDR_NONE);
 		row.label_addr = dominant;
 		if !self.loaded_sessions.contains(&s.id) && prev_label != ADDR_NONE && row.votes.contains_key(&prev_label) {
@@ -1570,7 +1578,7 @@ impl Renderer {
 			unreached: row.unreached,
 			collapsed: row.collapsed,
 			session_name: s.meta.name_at((col * ms) as f64).to_string(),
-			target: s.meta.target.clone(),
+			target: s.meta.host_at((col * ms) as f64).to_string(),
 			start_ms: (col * ms) as f64,
 			end_ms: ((col + 1) * ms) as f64,
 			ms_per_col: ms,
@@ -1686,6 +1694,7 @@ fn accumulate(h: &HopChunk, base: i64, i0: usize, i1: usize, st: &mut Stats, vot
 		let succ = n - lost;
 		st.n += n;
 		st.lost += lost;
+		st.seen_col = st.seen_col.max(base + i as i64);
 		if succ == 0 {
 			continue;
 		}
