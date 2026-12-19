@@ -163,7 +163,7 @@ impl Connection {
 			}
 			None => {
 				self.subs.insert(channel.to_string(), Sub { frame: self.frame, unwanted_since: None });
-				self.send(json!({ "action": "subscribe", "channel": channel }));
+				self.send(json!({ "action": "subscribe", "channel": channel, "sent": true }));
 				// The server sends the channel's sessions again.  Anything left of an earlier subscription (messages that
 				// were on their way when it ended) is dropped before they arrive.
 				self.dropped.push(channel.to_string());
@@ -187,7 +187,7 @@ impl Connection {
 					self.next_sync = Some(Instant::now());
 					for channel in self.subs.keys() {
 						if let Some(t) = &self.transport {
-							t.send(json!({ "action": "subscribe", "channel": channel }).to_string());
+							t.send(json!({ "action": "subscribe", "channel": channel, "sent": true }).to_string());
 						}
 					}
 					events.push(Event::Connected);

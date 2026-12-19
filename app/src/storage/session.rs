@@ -51,10 +51,14 @@ pub enum SessionEvent<'a> {
 	SampleCompleted { ttl: u8, sample: PingSample },
 	/// A completed record was voided.  Carries the record as it was before.
 	SampleVoided { ttl: u8, previous: PingSample },
+	/// A ping was sent: a pending record was added at this time.
+	PingSent { ttl: u8, time_ms: i64 },
+	/// A pending record was voided before its result came: no [`SessionEvent::SampleCompleted`] follows for it.
+	PendingVoided { ttl: u8, time_ms: i64 },
 	AddressAdded { id: u16, ip: IpAddr },
 	HostnameResolved { id: u16, host: &'a str },
 	RouteEvent(RouteEvent),
-	/// The destination TTL, replied TTLs, interval, timeout, history, or running or paused state changed.
+	/// The destination TTL, replied TTLs, interval, timeout, history, or running state changed.
 	StateChanged,
 }
 
@@ -103,8 +107,6 @@ pub struct SessionState {
 	/// Every address this session has pinged as its destination, oldest first.
 	pub targets: Vec<IpAddr>,
 	pub is_running: bool,
-	/// Running, but sending no pings (the ping rate is 0).
-	pub is_paused: bool,
 	pub interval_ms: i32,
 	pub timeout_ms: i32,
 	/// TTL at which the destination replies, or 0 if unknown.  Always 0 in Direct mode (where the destination is row 1).
@@ -206,7 +208,6 @@ impl MonitoringSession {
 				gaps: Vec::new(),
 				targets: vec![target],
 				is_running: false,
-				is_paused: false,
 				interval_ms,
 				timeout_ms,
 				destination_ttl: 0,
@@ -277,7 +278,12 @@ impl MonitoringSession {
 		if now > st.last_record_time_ms {
 			st.last_record_time_ms = now;
 		}
-		st.hops[ttl as usize].get_or_insert_with(|| HopSeries::new(ttl)).begin(now)
+		let hop = st.hops[ttl as usize].get_or_insert_with(|| HopSeries::new(ttl));
+		let handle = hop.begin(now);
+		// The record's time (kept non-decreasing, so it can be later than now).
+		let time_ms = hop.last_time_ms();
+		self.emit(st, SessionEvent::PingSent { ttl, time_ms });
+		handle
 	}
 
 	/// Completes a pending ping.  `from` is the replying address (None for loss).  Returns false if the record no longer
@@ -306,6 +312,8 @@ impl MonitoringSession {
 		let no_replies_left = hop.reply_count == 0;
 		if previous.is_completed() {
 			self.emit(st, SessionEvent::SampleVoided { ttl, previous });
+		} else {
+			self.emit(st, SessionEvent::PendingVoided { ttl, time_ms: previous.time_ms });
 		}
 		if previous.is_success() && no_replies_left && st.replied[ttl as usize] {
 			// The only replies at this TTL turned out to be bogus (e.g. echoes from beyond the destination).
@@ -452,22 +460,13 @@ impl MonitoringSession {
 		}
 	}
 
-	pub fn set_paused(&self, paused: bool) {
-		let mut st = self.lock();
-		if st.is_paused != paused {
-			st.is_paused = paused;
-			self.emit(&st, SessionEvent::StateChanged);
-			self.note_interval(&mut st);
-		}
-	}
-
-	/// While running, records the interval in effect (0 while paused) when it differs from the one last recorded: see
+	/// While running, records the interval in effect when it differs from the one last recorded: see
 	/// [`RouteEventKind::Interval`].
 	fn note_interval(&self, st: &mut SessionState) {
 		if !st.is_running {
 			return;
 		}
-		let value = if st.is_paused { 0 } else { st.interval_ms.max(1) as u32 };
+		let value = st.interval_ms.max(1) as u32;
 		if st.interval_noted == Some(value) {
 			return;
 		}

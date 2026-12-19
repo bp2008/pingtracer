@@ -1166,8 +1166,8 @@ fn a_changed_host_continues_the_slot() {
 	compare(&Sim { live: Arc::clone(s), ..sim }, start, now, &WIDTHS, "loaded after a change of host");
 }
 
-/// The interval in effect is recorded while running: when a run begins, when it changes, and when pinging pauses (0) and
-/// resumes; the same interval again records nothing.  Pruning keeps the one in effect at the cutoff, and the events are
+/// The interval in effect is recorded while running: when a run begins and when it changes; the same interval again
+/// records nothing.  Pruning keeps the one in effect at the cutoff, and the events are
 /// saved and read back.
 #[test]
 fn intervals_are_recorded() {
@@ -1186,17 +1186,15 @@ fn intervals_are_recorded() {
 	s.set_running(true);
 	s.set_interval_ms(2000);
 	s.set_interval_ms(500);
-	s.set_paused(true);
 	s.set_interval_ms(250);
-	s.set_paused(false);
 	s.set_running(false);
 	s.set_running(true);
-	assert_eq!(intervals(&s), vec![(2000, true), (500, true), (0, true), (250, true)]);
+	assert_eq!(intervals(&s), vec![(2000, true), (500, true), (250, true)]);
 	s.load_records(1, &[PingSample::new(5, 12, ADDR_NONE)]);
 	w.close_at(true, crate::clock::now_unix_ms() + 1000);
 	let set = ConfigDataSet::load(&root.0, "test-guid", "Test", &Hints::default(), &|m| panic!("{m}")).unwrap();
 	let loaded = &set.sessions()[0];
-	assert_eq!(intervals(loaded), vec![(2000, true), (500, true), (0, true), (250, true)], "read back");
+	assert_eq!(intervals(loaded), vec![(2000, true), (500, true), (250, true)], "read back");
 	// Pruned past all but the last: that one is kept, as it is still in effect.
 	s.prune_before_unix(crate::clock::now_unix_ms() + 60_000);
 	assert_eq!(intervals(&s), vec![(250, true)]);

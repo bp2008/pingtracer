@@ -74,8 +74,7 @@ pub enum RouteEventKind {
 	/// The slot was given to another host (or the same host in the other mode).  Ttl is 0; Value is [`HOST_CONFIGURED`]
 	/// when the change was made by editing the configuration, else 0.
 	Host = 4,
-	/// The ping interval in effect changed, or a run began: Value is the interval in milliseconds, or 0 while pinging is
-	/// paused.  Ttl is 0.  Tells the graph when each ping was due, so that a long wait after a change of interval is not
+	/// The ping interval in effect changed, or a run began: Value is the interval in milliseconds.  Ttl is 0.  Tells the graph when each ping was due, so that a long wait after a change of interval is not
 	/// mistaken for missing pings.  Always marked initial, so that it is not shown as a route change.
 	Interval = 5,
 }
@@ -119,7 +118,7 @@ pub struct RouteEvent {
 	/// HopAddress: the hop's TTL.  DestinationTtl: the new destination TTL.
 	pub ttl: u8,
 	/// HopAddress and Target: the new address id.  DestinationTtl: the previous destination TTL (0 if unknown).  Host:
-	/// flags ([`HOST_CONFIGURED`]).  Interval: milliseconds, 0 while paused.
+	/// flags ([`HOST_CONFIGURED`]).  Interval: milliseconds.
 	pub value: u32,
 	/// True if this event is part of initial route discovery rather than a change.
 	pub initial: bool,

@@ -311,18 +311,8 @@ fn toolbar(ui: &mut egui::Ui, bar: Rect, pane: &Pane, st: &mut PaneState, cx: &m
 
 /// The status text ("Running", "Idle", …) in its color.
 fn status_label(ui: &mut egui::Ui, status: &super::model::Status) {
-	let paused = status.is_running && status.status == "Paused";
-	let color = if paused {
-		Color32::from_rgb(0xe0, 0xb0, 0x40)
-	} else if status.is_running {
-		Color32::from_rgb(0x7c, 0xd0, 0x7c)
-	} else {
-		Color32::from_gray(150)
-	};
-	let r = ui.add(egui::Label::new(RichText::new(&status.status).color(color)).selectable(false));
-	if paused {
-		r.on_hover_text("Running, but sending no pings: the ping rate is 0. Edit the configuration to raise it.");
-	}
+	let color = if status.is_running { Color32::from_rgb(0x7c, 0xd0, 0x7c) } else { Color32::from_gray(150) };
+	ui.add(egui::Label::new(RichText::new(&status.status).color(color)).selectable(false));
 }
 
 /// The pane's menu (`.tb-menu`): the counts, the zoom, a new configuration, saved sessions and the layout.

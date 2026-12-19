@@ -1,6 +1,7 @@
 //! Binary frames sent to the user interface (the data plane).  All numbers are little-endian.
 //!
 //! - LiveBatch (0x11): `[count u16]`, then per item `{sessionId u16, ttl u8, kind u8, timeUnixMs f64, rtt u16, addr u16}`.
+//!   Kinds 2 and 3 (rtt and addr 0) go only to clients that subscribed with `"sent": true`.
 //! - QueryResult (0x12): `[queryId u32][sessionId u16][msPerCol u32][startCol f64][colCount u16][hopCount u16]`, then per hop
 //!   `{ttl u8, nonEmpty u16, then per non-empty column {col u16, n u16, lost u16, min u16, max u16, sum f32, addr u16, flags u8}}`.
 
@@ -9,7 +10,8 @@ use crate::storage::hop_series::ColumnStats;
 pub const LIVE_BATCH: u8 = 0x11;
 pub const QUERY_RESULT: u8 = 0x12;
 
-/// One live ping result: kind 0 = a completed sample, 1 = a void (retracts a sample sent before).
+/// One live ping result: kind 0 = a completed sample, 1 = a void (retracts a sample sent before), 2 = a ping sent (its
+/// result is to come, as kind 0 with the same time), 3 = a ping sent whose result will not come (voided while pending).
 #[derive(Clone, Copy, Debug)]
 pub struct LiveItem {
 	pub session_id: u16,

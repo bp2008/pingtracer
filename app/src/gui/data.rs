@@ -182,7 +182,6 @@ pub struct SessionMeta {
 	pub dest_ttl: u8,
 	pub replied_ttls: Vec<u8>,
 	pub running: bool,
-	pub paused: bool,
 	/// The configuration's graph slot (from 1): the configuration's sessions are shown in this order.
 	pub slot: u32,
 	/// The hosts the slot had, oldest first (the last is the current one).
@@ -254,7 +253,6 @@ impl SessionMeta {
 			dest_ttl: f("destTtl").unwrap_or(0.0) as u8,
 			replied_ttls: v.get("repliedTtls").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|t| t as u8).collect()).unwrap_or_default(),
 			running: b("running"),
-			paused: b("paused"),
 			slot: f("slot").unwrap_or(0.0) as u32,
 			occupants: v
 				.get("occupants")
@@ -298,7 +296,7 @@ pub enum RouteKind {
 	Target,
 	/// Another host took the slot; `value` has [`HOST_CONFIGURED`] if the configuration was edited.
 	Host,
-	/// The ping interval in effect from then on, in milliseconds (0: paused).  Always marked initial (not drawn).
+	/// The ping interval in effect from then on, in milliseconds.  Always marked initial (not drawn).
 	Interval,
 	Other(String),
 }
@@ -331,7 +329,7 @@ pub struct Session {
 	pub addresses: HashMap<u16, Address>,
 	/// Sorted by time.
 	pub route_events: Vec<RouteEvent>,
-	/// The [`RouteKind::Interval`] events as (time, interval ms, 0 while paused), sorted by time; and the longest interval.
+	/// The [`RouteKind::Interval`] events as (time, interval ms), sorted by time; and the longest interval.
 	pub intervals: Vec<(f64, i64)>,
 	pub longest_interval: i64,
 	/// ttl -> address ids in order of first appearance at that hop (for stable colors).
@@ -342,6 +340,9 @@ pub struct Session {
 	target_addr_ids: HashSet<u16>,
 	/// ttl -> recent live results (send time, rtt), not necessarily in time order.
 	recent: HashMap<u8, Vec<(f64, u16)>>,
+	/// ttl -> the send times of pings whose results have not come yet, sorted (from a server that reports pings as they
+	/// are sent).  A ping's bar ends where the next ping was sent, answered or not; see [`Session::next_sent`].
+	sent: HashMap<u8, Vec<f64>>,
 	/// viewer -> the touch counter of its latest ensure call.
 	wants: HashMap<u64, u64>,
 }
@@ -360,8 +361,33 @@ impl Session {
 			zooms: HashMap::new(),
 			target_addr_ids: HashSet::new(),
 			recent: HashMap::new(),
+			sent: HashMap::new(),
 			wants: HashMap::new(),
 		}
+	}
+
+	/// Notes a ping sent (kind 2) or one whose result is in or will not come (kinds 0 and 3).
+	fn note_sent(&mut self, ttl: u8, kind: u8, t: f64) {
+		let list = self.sent.entry(ttl).or_default();
+		let i = list.partition_point(|&s| s < t);
+		if kind == 2 {
+			if list.get(i) != Some(&t) {
+				list.insert(i, t);
+			}
+			// Results come within the timeout; one that never came (the run was stopped) no longer matters after this.
+			let keep = t - self.meta.timeout_ms.max(4000.0) - self.meta.interval_ms.max(1000.0) - 60_000.0;
+			if list.first().is_some_and(|&s| s < keep) {
+				list.retain(|&s| s >= keep);
+			}
+		} else if list.get(i) == Some(&t) {
+			list.remove(i);
+		}
+	}
+
+	/// The send time of the first ping at this hop still awaiting its result that was sent at or after `t`.
+	pub fn next_sent(&self, ttl: u8, t: f64) -> Option<f64> {
+		let list = self.sent.get(&ttl)?;
+		list.get(list.partition_point(|&s| s < t)).copied()
 	}
 
 	fn note_recent(&mut self, ttl: u8, kind: u8, t: f64, rtt: u16) {
@@ -755,6 +781,20 @@ impl DataStore {
 			let rtt = u16::from_le_bytes([d[o + 12], d[o + 13]]);
 			let addr = u16::from_le_bytes([d[o + 14], d[o + 15]]);
 			let Some(s) = self.sessions.get_mut(&sid) else { continue };
+			if kind != 1 {
+				s.note_sent(ttl, kind, t);
+			}
+			if kind >= 2 {
+				// No result: only where the bars before it end changes.
+				for &ms in s.zooms.keys() {
+					let col = (t / ms as f64).floor() as i64;
+					let r = ranges.entry((sid, ms)).or_insert((col, col + 1));
+					r.0 = r.0.min(col);
+					r.1 = r.1.max(col + 1);
+				}
+				any = true;
+				continue;
+			}
 			s.note_recent(ttl, kind, t, rtt);
 			if kind == 0 && rtt != RTT_LOST && s.replied_ttls.insert(ttl) {
 				new_replies.push(s.meta.channel.clone());

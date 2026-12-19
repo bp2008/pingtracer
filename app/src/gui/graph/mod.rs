@@ -47,7 +47,15 @@ const WHEEL_PULL_END: Duration = Duration::from_millis(250);
 const MARKER_HIT: f32 = 5.0;
 const LAMP_W: f32 = 9.0;
 const STRIP_W: f32 = 28.0;
-const TOAST: Duration = Duration::from_millis(2600);
+
+/// How far the live view trails the clock, in ms.  A ping's columns come into view only this long after it was sent, so
+/// one answered by then is never seen awaiting its reply: the leading edge does not flicker between the two.
+const LIVE_LAG_MS: f64 = 300.0;
+
+/// The time the graph shows as the present (see [`LIVE_LAG_MS`]).
+fn graph_now(conn: &crate::gui::conn::Connection) -> f64 {
+	conn.server_now() - LIVE_LAG_MS
+}const TOAST: Duration = Duration::from_millis(2600);
 /// Year labels and ticks on the time axis.
 const AXIS_YEAR: Color32 = Color32::from_rgb(0xff, 0xa9, 0x4d);
 const LABEL_ROOM: f32 = 15.0;
@@ -219,25 +227,25 @@ impl GraphView {
 	}
 
 	pub fn zoom_in(&mut self, env: &mut Env) {
-		let now = env.conn.server_now();
+		let now = graph_now(env.conn);
 		self.r.zoom_step(-1, None, true, env.data, now);
 		self.save_zoom(env.prefs);
 	}
 
 	pub fn zoom_out(&mut self, env: &mut Env) {
-		let now = env.conn.server_now();
+		let now = graph_now(env.conn);
 		self.r.zoom_step(1, None, true, env.data, now);
 		self.save_zoom(env.prefs);
 	}
 
 	pub fn fit_all(&mut self, env: &mut Env) {
-		let now = env.conn.server_now();
+		let now = graph_now(env.conn);
 		self.r.fit_all(env.data, now);
 		self.save_zoom(env.prefs);
 	}
 
 	pub fn go_live(&mut self, env: &mut Env) {
-		let now = env.conn.server_now();
+		let now = graph_now(env.conn);
 		self.r.set_live(env.data, now);
 	}
 
@@ -263,7 +271,7 @@ impl GraphView {
 			let ms = env.prefs.ms_per_col().filter(|m| render::is_valid_zoom(*m)).unwrap_or_else(|| default_zoom_for_interval(cfg.ping_interval_ms, ppp));
 			self.r.ms = ms;
 		}
-		let now = env.conn.server_now();
+		let now = graph_now(env.conn);
 		let live_state = self.r.live_state(env.data);
 		let strip_w = if live_state.is_some() || self.reserve_strip { STRIP_W } else { 0.0 };
 		let plot = Rect::from_min_max(rect.min, pos2(rect.right() - strip_w, rect.bottom()));
@@ -280,7 +288,7 @@ impl GraphView {
 		}
 		self.input(&ctx, &resp, bars_rect, pointer, env, keys);
 		// The frame: the data in view, the rows, the column buffer.
-		let now = env.conn.server_now().max(now);
+		let now = graph_now(env.conn).max(now);
 		if self.drag.as_ref().is_some_and(|d| d.pull > 0.0) || self.wheel_pull > 0.0 {
 			self.r.hold_at_newest(env.data, now);
 		}
@@ -377,7 +385,7 @@ impl GraphView {
 
 	fn input(&mut self, ctx: &egui::Context, resp: &egui::Response, bars: Rect, pointer: Option<Pos2>, env: &mut Env, keys: bool) {
 		let ppp = ctx.pixels_per_point();
-		let now = env.conn.server_now();
+		let now = graph_now(env.conn);
 		let center = bars.center();
 		// Clicks: the focus marker.
 		if resp.double_clicked() {
@@ -1132,7 +1140,7 @@ impl GraphView {
 		painter.rect_filled(Rect::from_min_max(pos2(lamp_x, bars_rect.top()), pos2(lamp_x + LAMP_W, bars_rect.bottom())), 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 140));
 		for row in &self.r.rows {
 			let Some(s) = data.sessions.get(&row.sid) else { continue };
-			let probed = s.meta.running && !s.meta.paused && !(s.meta.mode == "trace" && s.meta.dest_ttl > 0 && row.ttl > s.meta.dest_ttl);
+			let probed = s.meta.running && !(s.meta.mode == "trace" && s.meta.dest_ttl > 0 && row.ttl > s.meta.dest_ttl);
 			if row.collapsed || !probed {
 				continue;
 			}

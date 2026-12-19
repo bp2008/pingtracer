@@ -12,10 +12,14 @@ pub const MIN_PING_INTERVAL_MS: i64 = 100;
 /// The longest interval between pings, in milliseconds (one day).
 pub const MAX_PING_INTERVAL_MS: i64 = 86_400_000;
 
-/// True if `ms` is a valid ping interval: 0 (paused), or from [`MIN_PING_INTERVAL_MS`] to [`MAX_PING_INTERVAL_MS`].
+/// True if `ms` is a valid ping interval: from [`MIN_PING_INTERVAL_MS`] to [`MAX_PING_INTERVAL_MS`].
 pub fn is_valid_ping_interval_ms(ms: i64) -> bool {
-	ms == 0 || (MIN_PING_INTERVAL_MS..=MAX_PING_INTERVAL_MS).contains(&ms)
+	(MIN_PING_INTERVAL_MS..=MAX_PING_INTERVAL_MS).contains(&ms)
 }
+
+/// The interval that replaces 0, which paused a configuration in version 3.0.0-a4 and earlier (and in PingTracer 2.x):
+/// one ping per second.  A configuration is stopped instead now.
+pub const PAUSED_REPLACEMENT_MS: i32 = 1000;
 
 /// A distinct set of hosts and monitoring options.
 #[derive(Clone, Debug)]
@@ -27,7 +31,7 @@ pub struct PingConfiguration {
 	/// If not empty, the executable name of a program (e.g. "Game.exe") whose remote hosts are found and monitored while it
 	/// runs, instead of `hosts`.  Windows only.
 	pub process_name: String,
-	/// Milliseconds between pings, or 0 while paused.
+	/// Milliseconds between pings.
 	pub ping_interval_ms: i32,
 	/// True if the editor shows the interval as milliseconds instead of the ping rate slider (only the editor uses this).
 	pub ping_interval_custom: bool,
@@ -85,11 +89,11 @@ impl Default for PingConfiguration {
 	}
 }
 
-/// Converts a PingTracer 2.x ping rate to an interval, as PingTracer 2.x did: 0 is paused, otherwise `rate` pings per
-/// second or one ping every `rate` seconds, never faster than [`MIN_PING_INTERVAL_MS`].
+/// Converts a PingTracer 2.x ping rate to an interval, as PingTracer 2.x did: `rate` pings per second or one ping every
+/// `rate` seconds, never faster than [`MIN_PING_INTERVAL_MS`].  0 (paused) becomes [`PAUSED_REPLACEMENT_MS`].
 pub fn legacy_rate_to_interval_ms(rate: i32, pings_per_second: bool) -> i32 {
 	if rate <= 0 {
-		0
+		PAUSED_REPLACEMENT_MS
 	} else if pings_per_second {
 		(MIN_PING_INTERVAL_MS as i32).max(1000 / rate)
 	} else {
@@ -132,6 +136,9 @@ impl PingConfiguration {
 		// A PingTracer 2.x hosts.cfg has a ping rate instead of an interval.
 		if let Some(rate) = e.get_opt_i32("rate") {
 			cfg.ping_interval_ms = legacy_rate_to_interval_ms(rate, e.get_bool("pingsPerSecond", true));
+		}
+		if cfg.ping_interval_ms == 0 {
+			cfg.ping_interval_ms = PAUSED_REPLACEMENT_MS;
 		}
 		cfg
 	}

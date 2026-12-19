@@ -15,7 +15,7 @@ use crate::storage::records::{RTT_PENDING, RecordHandle};
 use crate::storage::session::{MonitoringSession, SessionState};
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 use tokio::time::{Duration, Instant};
@@ -31,8 +31,6 @@ pub struct RouteMonitorOptions {
 	/// Ping every TTL up to the destination each cycle; otherwise only the destination.
 	pub trace_route: bool,
 	pub interval_ms: i32,
-	/// Start paused (see [`RouteMonitor::set_paused`]).
-	pub paused: bool,
 	pub timeout_ms: i32,
 	/// Largest TTL that will ever be probed.
 	pub max_hops: i32,
@@ -68,10 +66,8 @@ struct TraceState {
 struct Lifecycle {
 	started: bool,
 	stop_called: bool,
-	/// Set when the interval changes or pinging resumes: the next cycle is placed again (see `run_loop`).
+	/// Set when the interval changes: the next cycle is placed again (see `run_loop`).
 	reset: bool,
-	/// Set when pinging resumes: a cycle is sent at once.
-	run_now: bool,
 	task: Option<crate::rt::JoinHandle<()>>,
 }
 
@@ -81,7 +77,6 @@ pub struct RouteMonitor {
 	trace_route: bool,
 	direct_ttl: u8,
 	interval_ms: AtomicI32,
-	paused: AtomicBool,
 	timeout_ms: AtomicI32,
 	max_hops: AtomicI32,
 	life: Mutex<Lifecycle>,
@@ -99,10 +94,9 @@ impl RouteMonitor {
 			trace_route: options.trace_route,
 			direct_ttl: 128,
 			interval_ms: AtomicI32::new(options.interval_ms.max(50)),
-			paused: AtomicBool::new(options.paused),
 			timeout_ms: AtomicI32::new(options.timeout_ms.clamp(100, 60000)),
 			max_hops: AtomicI32::new(options.max_hops.clamp(1, 255)),
-			life: Mutex::new(Lifecycle { started: false, stop_called: false, reset: false, run_now: false, task: None }),
+			life: Mutex::new(Lifecycle { started: false, stop_called: false, reset: false, task: None }),
 			wake: Notify::new(),
 			trace: Mutex::new(TraceState {
 				cycle_number: 0,
@@ -138,25 +132,7 @@ impl RouteMonitor {
 			return;
 		}
 		self.session.set_interval_ms(v);
-		if !self.paused.load(Ordering::Relaxed) {
-			life.reset = true;
-			self.wake.notify_one();
-		}
-	}
-
-	/// While paused, the monitor stays started (the session keeps running and keeps its interval) but sends no pings.
-	/// Unpausing sends a cycle at once and then one every interval.
-	pub fn set_paused(&self, paused: bool) {
-		let mut life = self.life.lock().unwrap();
-		if self.paused.swap(paused, Ordering::Relaxed) == paused {
-			return;
-		}
-		if !life.started || life.stop_called {
-			return;
-		}
-		self.session.set_paused(paused);
 		life.reset = true;
-		life.run_now = !paused;
 		self.wake.notify_one();
 	}
 
@@ -172,50 +148,38 @@ impl RouteMonitor {
 			self.session.ensure_address(target);
 		}
 		self.session.set_interval_ms(self.interval_ms.load(Ordering::Relaxed));
-		self.session.set_paused(self.paused.load(Ordering::Relaxed));
 		self.session.set_running(true);
 		let me = Arc::clone(self);
 		life.task = Some(crate::rt::spawn(async move { me.run_loop().await }));
 	}
 
-	/// Sends a cycle at once, then one every interval.  After the first cycle (and again after resuming or a change of
-	/// interval) the cycles are placed between those of the other hosts being pinged (see [`crate::send_phase`]); the
-	/// place is held until monitoring stops or pauses, when `phase` is dropped.
+	/// Sends a cycle at once, then one every interval.  After the first cycle (and again after a change of interval) the
+	/// cycles are placed between those of the other hosts being pinged (see [`crate::send_phase`]); the place is held
+	/// until monitoring stops, when `phase` is dropped.
 	async fn run_loop(self: Arc<Self>) {
 		let mut next = Instant::now();
 		let mut phase: Option<SendPhase> = None;
 		// When the last cycle was sent.
 		let mut last_sent: Option<Instant> = None;
 		loop {
-			let paused = {
-				// Read under the lock, as set_paused changes it and its flags together.
+			{
 				let mut life = self.life.lock().unwrap();
 				if life.stop_called {
 					return;
 				}
-				let paused = self.paused.load(Ordering::Relaxed);
-				if life.run_now {
-					life.run_now = false;
+				if life.reset {
 					life.reset = false;
-					phase = None;
-					next = Instant::now(); // dispatched below
-				} else if life.reset {
-					life.reset = false;
-					phase = None;
-					if !paused {
-						// Timed from the last cycle, not from now: otherwise every change would hold the next cycle back,
-						// and changes made faster than the interval (dragging the rate slider) would stop the pings.
-						let from = last_sent.unwrap_or_else(Instant::now);
-						let (p, due) = SEND_PHASES.claim(from, self.interval());
-						phase = Some(p);
-						next = due;
-					}
+					// The old place is released first, so the new one need not keep clear of it.
+					drop(phase.take());
+					// Timed from the last cycle, not from now: otherwise every change would hold the next cycle back, and
+					// changes made faster than the interval (dragging the rate slider) would stop the pings.
+					let from = last_sent.unwrap_or_else(Instant::now);
+					let (p, due) = SEND_PHASES.claim(from, self.interval());
+					phase = Some(p);
+					next = due;
 				}
-				paused
-			};
-			if paused {
-				phase = None;
-			} else if Instant::now() >= next {
+			}
+			if Instant::now() >= next {
 				last_sent = Some(Instant::now());
 				self.run_cycle();
 				let now = Instant::now();
@@ -229,13 +193,9 @@ impl RouteMonitor {
 					}
 				};
 			}
-			if paused {
-				self.wake.notified().await;
-			} else {
-				tokio::select! {
-					_ = tokio::time::sleep_until(next) => {}
-					_ = self.wake.notified() => {}
-				}
+			tokio::select! {
+				_ = tokio::time::sleep_until(next) => {}
+				_ = self.wake.notified() => {}
 			}
 		}
 	}
@@ -500,7 +460,7 @@ mod tests {
 	fn monitor(pinger: &Arc<Recorder>, last_octet: u8) -> (Arc<RouteMonitor>, IpAddr) {
 		let target = IpAddr::V4(Ipv4Addr::new(192, 0, 2, last_octet));
 		let session = MonitoringSession::new(target, "test", SessionMode::Direct, 100, 1000, 0, true, None, last_octet as u32);
-		let options = RouteMonitorOptions { trace_route: false, interval_ms: 100, paused: false, timeout_ms: 1000, max_hops: 30 };
+		let options = RouteMonitorOptions { trace_route: false, interval_ms: 100, timeout_ms: 1000, max_hops: 30 };
 		(RouteMonitor::new(session, Arc::clone(pinger) as Arc<dyn Pinger>, options, Box::new(|_| {})), target)
 	}
 
@@ -517,8 +477,7 @@ mod tests {
 	}
 
 	/// Two hosts started together (as two configurations of IP addresses are) send their cycles apart, keep their rate, and
-	/// stay apart after one pauses and resumes, and after the other changes its interval; changes of interval do not hold
-	/// cycles back.  Stopping releases their phases.
+	/// stay apart after one changes its interval; changes of interval do not hold cycles back.  Stopping releases their phases.
 	/// Real time, on the program's runtime, so that Windows' 15.6 ms timer ticks are part of the test.  (The only test that
 	/// uses the process-wide registry, which it checks is empty at the end.)
 	#[test]
@@ -539,21 +498,6 @@ mod tests {
 		assert!((11..=13).contains(&sa.len()) && (11..=13).contains(&sb.len()), "{} and {} cycles in 1.2 s", sa.len(), sb.len());
 		assert!(closest(&sa, &sb) >= apart, "started together: sends {:?} apart", closest(&sa, &sb));
 		assert_eq!(SEND_PHASES.len(), 2);
-
-		// Pausing releases the phase; resuming sends a cycle at once, then takes a phase again.
-		b.set_paused(true);
-		wait(150);
-		assert_eq!(SEND_PHASES.len(), 1);
-		assert!(pinger.sends_to(tb, Instant::now() - Duration::from_millis(100)).is_empty(), "paused, yet sent");
-		let resumed = Instant::now();
-		b.set_paused(false);
-		wait(1000);
-		assert_eq!(SEND_PHASES.len(), 2);
-		let first = pinger.sends_to(tb, resumed);
-		assert!(first.first().is_some_and(|t| *t - resumed < Duration::from_millis(30)), "no cycle at once on resuming");
-		let since = resumed + Duration::from_millis(90);
-		let (sa, sb) = (pinger.sends_to(ta, since), pinger.sends_to(tb, since));
-		assert!(closest(&sa, &sb) >= apart, "after resuming: sends {:?} apart", closest(&sa, &sb));
 
 		// A new interval takes a new phase, clear of every cycle of the other host.
 		let changed = Instant::now();

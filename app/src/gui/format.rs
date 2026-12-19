@@ -210,45 +210,35 @@ pub fn pct(p: f64) -> String {
 }
 
 // ----- Ping rates -----
-// A configuration's ping rate is `pingIntervalMs`: milliseconds between pings, or 0 while paused.  The editor sets it with
-// PingTracer 2.x's rate slider (-10..10: n > 0 sends n pings per second, n < 0 one ping every -n seconds, 0 is paused),
-// or as a number of milliseconds.
+// A configuration's ping rate is `pingIntervalMs`: milliseconds between pings.  The editor sets it with a rate slider, or
+// as a number of milliseconds.  The slider's positions, left to right: 10 down to 2 seconds per ping, then 1 to 10 pings
+// per second (position n > 0 sends n pings per second; n <= 0, one ping every 2 - n seconds).
 
-pub const SLIDER_MIN: i32 = -10;
+pub const SLIDER_MIN: i32 = -8;
 pub const SLIDER_MAX: i32 = 10;
 pub const MIN_INTERVAL_MS: i64 = 100;
 pub const MAX_INTERVAL_MS: i64 = 86_400_000;
 
 pub fn slider_to_interval_ms(pos: i32) -> i64 {
-	if pos > 0 {
-		MIN_INTERVAL_MS.max(1000 / pos as i64)
-	} else if pos < 0 {
-		-pos as i64 * 1000
-	} else {
-		0
-	}
+	if pos > 0 { MIN_INTERVAL_MS.max(1000 / pos as i64) } else { (2 - pos) as i64 * 1000 }
 }
 
 pub fn slider_label(pos: i32) -> String {
 	if pos > 0 {
 		format!("{pos} ping{}/sec", if pos == 1 { "" } else { "s" })
-	} else if pos < 0 {
-		format!("{} sec/ping", -pos)
 	} else {
-		"0 pings/sec (paused)".into()
+		format!("{} sec/ping", 2 - pos)
 	}
 }
 
+/// The slider position nearest to an interval (1 ping per second for none).
 pub fn interval_ms_to_slider(ms: i64) -> i32 {
 	if ms <= 0 {
-		return 0;
+		return 1;
 	}
 	let mut best = 1;
 	let mut best_dist = f64::INFINITY;
 	for pos in (SLIDER_MIN..=SLIDER_MAX).rev() {
-		if pos == 0 {
-			continue;
-		}
 		let dist = (slider_to_interval_ms(pos) as f64 / ms as f64).ln().abs();
 		if dist < best_dist {
 			best = pos;
@@ -259,7 +249,7 @@ pub fn interval_ms_to_slider(ms: i64) -> i32 {
 }
 
 pub fn is_slider_interval(ms: i64) -> bool {
-	ms == 0 || slider_to_interval_ms(interval_ms_to_slider(ms)) == ms
+	slider_to_interval_ms(interval_ms_to_slider(ms)) == ms
 }
 
 /// An interval as a rate: "4 pings/sec", "1 ping/sec", "2.5 sec/ping", "paused".
@@ -312,9 +302,21 @@ mod tests {
 
 	#[test]
 	fn rates() {
+		// Left to right, each rate once: 10 down to 2 seconds per ping, then 1 to 10 pings per second.
+		let labels: Vec<String> = (SLIDER_MIN..=SLIDER_MAX).map(slider_label).collect();
+		assert_eq!(labels.first().unwrap(), "10 sec/ping");
+		assert_eq!(labels[7..10], ["3 sec/ping", "2 sec/ping", "1 ping/sec"]);
+		assert_eq!(labels.last().unwrap(), "10 pings/sec");
+		let ms: Vec<i64> = (SLIDER_MIN..=SLIDER_MAX).map(slider_to_interval_ms).collect();
+		assert!(ms.windows(2).all(|w| w[0] > w[1]), "{ms:?}");
+		for pos in SLIDER_MIN..=SLIDER_MAX {
+			assert_eq!(interval_ms_to_slider(slider_to_interval_ms(pos)), pos);
+		}
 		assert_eq!(interval_ms_to_slider(1000), 1);
 		assert_eq!(interval_ms_to_slider(250), 4);
-		assert_eq!(interval_ms_to_slider(5000), -5);
+		assert_eq!(interval_ms_to_slider(5000), -3);
+		assert_eq!(interval_ms_to_slider(0), 1);
+		assert!(!is_slider_interval(0));
 		assert_eq!(describe_interval_ms(2500), "2.5 sec/ping");
 		assert_eq!(describe_interval_ms(250), "4 pings/sec");
 	}

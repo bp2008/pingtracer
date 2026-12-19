@@ -38,7 +38,8 @@ Events
 START        Monitoring started: mode=ping or mode=traceroute, interval= between pings, timeout=, hosts= (or
              process= for a configuration that monitors a program), utc_offset=, version=.
 STOP         Monitoring stopped.  Nothing is known about the time until the next START.
-PAUSE        The ping rate was set to 0.  RESUME: pinging again (interval=).  INTERVAL: the rate changed (interval=).
+INTERVAL     The ping rate changed (interval=).  (Version 3.0.0-a4 and earlier could also log PAUSE: the rate was set
+             to 0, and RESUME: pinging again.)
 PROCESS      (program monitoring) state=running (instances=), stopped or waiting.
 HOST         Pinging of a host began: ip= is the address pinged.
 HOST_END     (program monitoring) The program stopped using the host, so it is no longer pinged.

@@ -272,11 +272,11 @@ Event kinds and their values:
 | 2 | The destination hop changed | 0 | the previous destination hop (0 if unknown) |
 | 3 | The host name resolved to another address, pinged from then on | 0 | an address ref |
 | 4 | Another host took the slot (or the same host in the other mode): the event's host is the new occupant | 0 | 1 if the change was made by editing the configuration, else 0 |
-| 5 | The ping interval in effect changed, or a run began; always marked initial | 0 | the interval in milliseconds, 0 while paused |
+| 5 | The ping interval in effect changed, or a run began; always marked initial | 0 | the interval in milliseconds |
 
 Interval events tell the graph when each ping was due, so that a longer wait after the interval was raised is not
 drawn as missing pings. A session records one when a run begins (unless the interval is the one last recorded) and
-when its interval changes, pinging pauses or it resumes; trimming old data from memory keeps the one still in effect.
+when its interval changes; trimming old data from memory keeps the one still in effect.
 Where none is known (data saved before version 3.0.0-a5 recorded them, or older than the route events kept), the
 graph judges a wait from the spacing of the pings around it.
 

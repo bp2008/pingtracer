@@ -35,6 +35,7 @@ use crate::web_server::WebServer;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 use crate::rt::JoinHandle;
@@ -173,8 +174,11 @@ impl SessionFeed {
 	}
 
 	fn send_live(&self, item: LiveItem) {
+		let sent = item.kind >= 2;
 		for c in lock(&self.subscribers).iter() {
-			c.enqueue_live(item);
+			if !sent || c.wants_sent.load(Ordering::Relaxed) {
+				c.enqueue_live(item);
+			}
 		}
 	}
 }
@@ -197,6 +201,14 @@ impl SessionListener for SessionFeed {
 				time_unix_ms: s.to_unix_ms(previous.time_ms) as f64,
 				rtt: previous.rtt,
 				addr: previous.addr,
+			}),
+			SessionEvent::PingSent { ttl, time_ms } | SessionEvent::PendingVoided { ttl, time_ms } => self.send_live(LiveItem {
+				session_id: s.id as u16,
+				ttl: *ttl,
+				kind: if matches!(event, SessionEvent::PingSent { .. }) { 2 } else { 3 },
+				time_unix_ms: s.to_unix_ms(*time_ms) as f64,
+				rtt: 0,
+				addr: 0,
 			}),
 			SessionEvent::AddressAdded { id, ip } => {
 				let host = st.addresses.hostname(*id).unwrap_or("");
@@ -243,8 +255,6 @@ fn session_json(s: &MonitoringSession, st: &SessionState, channel_key: &str) -> 
 		"destTtl": st.destination_ttl,
 		"repliedTtls": st.replied_ttls(),
 		"running": st.is_running,
-		// Running, but sending no pings (the configuration's ping interval is 0).
-		"paused": st.is_running && st.is_paused,
 		"readOnly": s.read_only,
 	})
 	.to_string()
@@ -898,7 +908,12 @@ impl Hub {
 				client.enqueue_json(json!({ "type": "time", "c": c, "s": clock::now_unix_ms() }).to_string());
 			}
 			"query" => self.handle_query(client, &msg),
-			"subscribe" => self.subscribe(client, &str_field("channel")),
+			"subscribe" => {
+				if msg.get("sent").and_then(Value::as_bool) == Some(true) {
+					client.wants_sent.store(true, Ordering::Relaxed);
+				}
+				self.subscribe(client, &str_field("channel"))
+			}
 			"unsubscribe" => self.unsubscribe(client, &str_field("channel")),
 			"start" => self.handle_start(&str_field("guid")),
 			"stop" => self.handle_stop(&str_field("guid")),
@@ -1589,10 +1604,11 @@ fn thousands(n: u64) -> String {
 	out
 }
 
-const PING_INTERVAL_ERROR: &str = "The ping interval must be a whole number of milliseconds from 100 to 86400000 (one day), or 0 to pause.";
+const PING_INTERVAL_ERROR: &str = "The ping interval must be a whole number of milliseconds from 100 to 86400000 (one day).";
 
-/// Reads a ping interval field.  Err if the field is present but is not a whole number of milliseconds that is 0 (paused)
-/// or a valid interval; Ok(None) if it is missing or null.
+/// Reads a ping interval field.  Err if the field is present but is not a whole number of milliseconds that is a valid
+/// interval; Ok(None) if it is missing or null.  0, which paused a configuration in earlier versions (the browser
+/// interface still offers it), is read as [`configs::PAUSED_REPLACEMENT_MS`].
 fn try_read_ping_interval_ms(t: &Value, name: &str) -> Result<Option<i32>, String> {
 	let ms = match t.get(name) {
 		None | Some(Value::Null) => return Ok(None),
@@ -1607,6 +1623,7 @@ fn try_read_ping_interval_ms(t: &Value, name: &str) -> Result<Option<i32>, Strin
 		}
 	};
 	match ms {
+		Some(0) => Ok(Some(configs::PAUSED_REPLACEMENT_MS)),
 		Some(ms) if configs::is_valid_ping_interval_ms(ms) => Ok(Some(ms as i32)),
 		_ => Err(PING_INTERVAL_ERROR.to_string()),
 	}

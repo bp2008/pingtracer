@@ -35,6 +35,9 @@ pub struct ClientConnection {
 	/// A client on this computer that PingTracer trusts: the application's own window (in process, or over the local
 	/// link to the service).  Only these may change where the web interface listens; a browser may not.
 	pub local: bool,
+	/// The client asked to be told of pings as they are sent (live items of kinds 2 and 3, see [`LiveItem`]).  The browser
+	/// interface does not: it would take them for results.
+	pub wants_sent: AtomicBool,
 	queue: Mutex<VecDeque<OutItem>>,
 	signal: Condvar,
 	closed: AtomicBool,
@@ -48,6 +51,7 @@ impl ClientConnection {
 			id,
 			owner,
 			local,
+			wants_sent: AtomicBool::new(false),
 			queue: Mutex::new(VecDeque::new()),
 			signal: Condvar::new(),
 			closed: AtomicBool::new(false),

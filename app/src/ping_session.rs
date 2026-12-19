@@ -30,8 +30,6 @@ const RERESOLVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// How often hosts that could not be resolved at start are retried.
 const RESOLVE_RETRY_SECONDS: u64 = 30;
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
-/// The interval a session is created with while the configuration is paused.
-const PAUSED_SESSION_INTERVAL_MS: i32 = 1000;
 /// How often a process configuration looks for the process and the hosts it communicates with.
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// A remote host counts as in use while the process has a TCP connection to it, or has exchanged data with it this
@@ -125,8 +123,6 @@ const EVENT_LOG_INTERVAL: Duration = Duration::from_secs(1);
 struct RunState {
 	is_running: bool,
 	interval_ms: i32,
-	/// True once start reported "Running" (or "Paused"), so that pausing and resuming may change the status.
-	running_status_shown: bool,
 	sessions: Vec<Arc<MonitoringSession>>,
 	monitors: Vec<Arc<RouteMonitor>>,
 	/// The host string each monitored session was started from.
@@ -228,10 +224,6 @@ impl PingSession {
 		self.settings.lock().unwrap().save_session_data
 	}
 
-	fn running_status(&self, interval_ms: i32) -> &'static str {
-		if interval_ms == 0 { "Paused" } else { "Running" }
-	}
-
 	fn make_pinger(&self, host: &str) -> Arc<dyn Pinger> {
 		if simulated::is_simulated_host(host) {
 			return Arc::new(simulated::SimulatedNetwork);
@@ -313,16 +305,9 @@ impl PingSession {
 			run.refresh_targets();
 			true
 		}));
-		let interval = {
-			let mut st = self.state.lock().unwrap();
-			st.timers.extend(timers);
-			if !self.stop_requested.load(Ordering::Relaxed) {
-				st.running_status_shown = true;
-			}
-			st.interval_ms
-		};
+		self.state.lock().unwrap().timers.extend(timers);
 		if !self.stop_requested.load(Ordering::Relaxed) {
-			self.status(self.running_status(interval));
+			self.status("Running");
 		}
 		true
 	}
@@ -441,17 +426,7 @@ impl PingSession {
 			let st = s.lock();
 			st.host_key == host_key && st.mode == mode
 		});
-		// While paused, a session keeps the interval it had (a new one gets a placeholder) until pings resume.
-		let configured = self.state.lock().unwrap().interval_ms;
-		let paused = configured <= 0;
-		let interval_ms = if !paused {
-			configured
-		} else {
-			match &existing {
-				Some(s) if s.lock().interval_ms > 0 => s.lock().interval_ms,
-				_ => PAUSED_SESSION_INTERVAL_MS,
-			}
-		};
+		let interval_ms = self.state.lock().unwrap().interval_ms;
 		// A resumed session keeps the address it pinged before while the name still resolves to it.
 		let keep = existing.as_ref().filter(|_| same_host).map(|s| s.lock().target);
 		let (ip, display_name) = match dns::resolve_host(host, self.config.prefer_ipv4, keep) {
@@ -485,7 +460,7 @@ impl PingSession {
 		let monitor = RouteMonitor::new(
 			Arc::clone(&session),
 			pinger,
-			RouteMonitorOptions { trace_route: self.trace_route, interval_ms, paused, timeout_ms, max_hops },
+			RouteMonitorOptions { trace_route: self.trace_route, interval_ms, timeout_ms, max_hops },
 			Box::new(move |m| log(m)),
 		);
 
@@ -530,7 +505,7 @@ impl PingSession {
 			"{}{}{}{}",
 			if self.trace_route { "Tracing route to " } else { "Pinging " },
 			display_name,
-			if paused { " (paused)".to_string() } else { format!(" every {interval_ms} ms") },
+			format!(" every {interval_ms} ms"),
 			if is_new {
 				String::new()
 			} else if changed {
@@ -541,11 +516,7 @@ impl PingSession {
 		));
 		{
 			// The interval may have changed while this host was being resolved; the monitor must not miss that.
-			let st = self.state.lock().unwrap();
-			if st.interval_ms > 0 {
-				monitor.set_interval_ms(st.interval_ms);
-			}
-			monitor.set_paused(st.interval_ms <= 0);
+			monitor.set_interval_ms(self.state.lock().unwrap().interval_ms);
 		}
 		monitor.start();
 		true
@@ -596,16 +567,9 @@ impl PingSession {
 				true
 			}),
 		];
-		let interval = {
-			let mut st = self.state.lock().unwrap();
-			st.timers.extend(timers);
-			if !self.stop_requested.load(Ordering::Relaxed) {
-				st.running_status_shown = true;
-			}
-			st.interval_ms
-		};
+		self.state.lock().unwrap().timers.extend(timers);
 		if !self.stop_requested.load(Ordering::Relaxed) {
-			self.status(self.running_status(interval));
+			self.status("Running");
 		}
 		true
 	}
@@ -845,36 +809,18 @@ impl PingSession {
 		(self.events.stopped)();
 	}
 
-	/// Changes the interval between pings of the running configuration (and of hosts it starts later), or pauses it with 0:
-	/// a paused configuration keeps running but sends no pings until the interval is raised again, when it pings at once.
+	/// Changes the interval between pings of the running configuration (and of hosts it starts later).
 	pub fn set_ping_interval(&self, interval_ms: i32) -> Result<(), String> {
 		if !is_valid_ping_interval_ms(interval_ms as i64) {
-			return Err(format!(
-				"The ping interval must be 0 (paused) or from {MIN_PING_INTERVAL_MS} to {MAX_PING_INTERVAL_MS} milliseconds."
-			));
+			return Err(format!("The ping interval must be from {MIN_PING_INTERVAL_MS} to {MAX_PING_INTERVAL_MS} milliseconds."));
 		}
-		let paused = interval_ms == 0;
-		let status_changed = {
-			let mut st = self.state.lock().unwrap();
-			let was_paused = st.interval_ms <= 0;
-			if st.interval_ms != interval_ms && st.is_running && !self.stop_requested.load(Ordering::Relaxed) {
-				match (was_paused, paused) {
-					(_, true) => self.event_log.note("-", "PAUSE", ""),
-					(true, false) => self.event_log.note("-", "RESUME", format!("interval={}", fmt_interval(interval_ms))),
-					(false, false) => self.event_log.note("-", "INTERVAL", format!("interval={}", fmt_interval(interval_ms))),
-				}
-			}
-			st.interval_ms = interval_ms;
-			for m in &st.monitors {
-				if !paused {
-					m.set_interval_ms(interval_ms);
-				}
-				m.set_paused(paused);
-			}
-			paused != was_paused && st.running_status_shown && !self.stop_requested.load(Ordering::Relaxed)
-		};
-		if status_changed {
-			self.status(self.running_status(interval_ms));
+		let mut st = self.state.lock().unwrap();
+		if st.interval_ms != interval_ms && st.is_running && !self.stop_requested.load(Ordering::Relaxed) {
+			self.event_log.note("-", "INTERVAL", format!("interval={}", fmt_interval(interval_ms)));
+		}
+		st.interval_ms = interval_ms;
+		for m in &st.monitors {
+			m.set_interval_ms(interval_ms);
 		}
 		Ok(())
 	}
@@ -970,11 +916,9 @@ impl PingSession {
 	}
 }
 
-/// "1s", "250ms", or "paused".
+/// "1s" or "250ms".
 fn fmt_interval(ms: i32) -> String {
-	if ms <= 0 {
-		"paused".into()
-	} else if ms % 1000 == 0 {
+	if ms % 1000 == 0 {
 		format!("{}s", ms / 1000)
 	} else {
 		format!("{ms}ms")

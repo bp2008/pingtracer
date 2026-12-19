@@ -95,15 +95,15 @@ struct Editor {
 impl Editor {
 	fn new(config: Option<Config>, pane: Option<u64>) -> Editor {
 		let mut form = config.clone().unwrap_or_default();
-		let ms = if form.ping_interval_ms == 0 || (MIN_INTERVAL_MS..=MAX_INTERVAL_MS).contains(&form.ping_interval_ms) { form.ping_interval_ms } else { 1000 };
+		let ms = if (MIN_INTERVAL_MS..=MAX_INTERVAL_MS).contains(&form.ping_interval_ms) { form.ping_interval_ms } else { 1000 };
 		form.ping_interval_ms = ms;
-		form.ping_interval_custom = ms != 0 && (form.ping_interval_custom || !format::is_slider_interval(ms));
+		form.ping_interval_custom = form.ping_interval_custom || !format::is_slider_interval(ms);
 		let mut e = Editor {
 			pane,
 			hosts_text: form.hosts.join(", "),
 			process_mode: !form.process_name.is_empty(),
 			slider: format::interval_ms_to_slider(ms),
-			custom_ms: if ms > 0 { ms.to_string() } else { "1000".into() },
+			custom_ms: ms.to_string(),
 			original: config,
 			previewed_interval: ms,
 			form,
@@ -600,16 +600,15 @@ impl Dialogs {
 						} else {
 							ui.spacing_mut().slider_width = 220.0;
 							ui.add(egui::Slider::new(&mut e.slider, SLIDER_MIN..=SLIDER_MAX).show_value(false)).on_hover_text(
-								"Right of the middle: pings per second.  Left of the middle: seconds per ping.\nThe middle: paused (the configuration keeps running but sends no pings).\nA rate of 1 ping per second is recommended for long-term monitoring.",
+								"Right: pings per second.  Left: seconds per ping.\nA rate of 1 ping per second is recommended for long-term monitoring.",
 							);
-							let color = if e.slider == 0 { Color32::from_rgb(0xe3, 0xc4, 0x6f) } else { theme::TEXT };
 							let (r, _) = ui.allocate_exact_size(vec2(140.0, 22.0), Sense::hover());
-							ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, format::slider_label(e.slider), egui::FontId::proportional(13.0), color);
+							ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, format::slider_label(e.slider), egui::FontId::proportional(13.0), theme::TEXT);
 							e.form.ping_interval_ms = format::slider_to_interval_ms(e.slider);
 						}
 						if theme::check(ui, &mut e.form.ping_interval_custom, "Enter milliseconds").on_hover_text("Enter the time between pings in milliseconds instead of using the slider").changed() {
 							if e.form.ping_interval_custom {
-								e.custom_ms = if e.form.ping_interval_ms > 0 { e.form.ping_interval_ms.to_string() } else { "1000".into() };
+								e.custom_ms = e.form.ping_interval_ms.to_string();
 							} else {
 								e.slider = format::interval_ms_to_slider(e.form.ping_interval_ms);
 							}

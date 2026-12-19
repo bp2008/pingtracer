@@ -191,6 +191,11 @@ impl HopSeries {
 		}
 	}
 
+	/// The time of the newest record (that of a record just appended, after clamping).
+	pub fn last_time_ms(&self) -> i64 {
+		self.last_time_ms
+	}
+
 	/// Appends a pending record.  Times are clamped to be non-decreasing so that binary search remains valid.
 	pub fn begin(&mut self, time_ms: i64) -> RecordHandle {
 		self.sent_since_last_reply += 1;

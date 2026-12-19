@@ -380,7 +380,7 @@ impl Model {
 		self.configurations.sort_by_key(|c| rank.get(&c.guid).copied().unwrap_or(usize::MAX));
 	}
 
-	/// Changes the interval of a running configuration without saving it, to preview an edit (0: paused).
+	/// Changes the interval of a running configuration without saving it, to preview an edit.
 	pub fn set_ping_interval(&self, conn: &Connection, guid: &str, interval_ms: i64) {
 		conn.send(json!({ "action": "setPingInterval", "guid": guid, "intervalMs": interval_ms }));
 	}
