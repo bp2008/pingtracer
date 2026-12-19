@@ -161,20 +161,38 @@ else
 		Write-Host ''
 		if ($null -eq $answer) { Write-Host '  (No answer: nothing to read input from.)' }
 		elseif ($answer.Trim() -eq '' -or $answer.Trim() -match '^[Yy]') {
-			# Close the windows (each saves its data as it closes), then stop the service.
+			# Close the windows (each saves its data as it closes), then stop the service.  Each process is watched through a
+			# handle to it, which says when it has ended: an ended process can stay in the list of processes for a while (as
+			# long as another process, such as the service, has it open), so looking it up by id would say it still runs.
 			$closed = @()
 			foreach ($w in $windows)
 			{
 				$hs = Get-ProgramWindows $w.ProcessId
 				if ($hs.Count -eq 0) { $warnings += "Process $($w.ProcessId) has no PingTracer window to close; close it yourself."; continue }
+				$proc = $null
+				try { $proc = [Diagnostics.Process]::GetProcessById([int]$w.ProcessId) } catch { }
 				foreach ($h in $hs) { [void][BuildWin.User32]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) } # WM_CLOSE
-				$closed += $w
+				$closed += [pscustomobject]@{ Info = $w; Proc = $proc }
 			}
-			foreach ($w in $closed)
+			foreach ($c in $closed)
 			{
-				Write-Host "  Closing process $($w.ProcessId)..."
-				try { Wait-Process -Id $w.ProcessId -Timeout 30 -ErrorAction Stop } catch { }
-				if (Get-Process -Id $w.ProcessId -ErrorAction SilentlyContinue) { $warnings += "Process $($w.ProcessId) did not close within 30 seconds." }
+				Write-Host -NoNewline "  Closing process $($c.Info.ProcessId)... "
+				$sw = [Diagnostics.Stopwatch]::StartNew()
+				$ended = $true
+				if ($c.Proc)
+				{
+					try { $ended = $c.Proc.WaitForExit(30000) }
+					catch
+					{
+						# Waiting on the handle failed: look the process up by id instead, a few times a second.
+						Write-Host -NoNewline "(waiting on it failed: $($_.Exception.Message); checking by id) "
+						$c.Proc = $null
+						while ($sw.Elapsed.TotalSeconds -lt 30 -and (Get-Process -Id $c.Info.ProcessId -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 200 }
+						$ended = -not (Get-Process -Id $c.Info.ProcessId -ErrorAction SilentlyContinue)
+					}
+				}
+				if ($ended) { Write-Host ('closed in {0:N1} s.' -f $sw.Elapsed.TotalSeconds) }
+				else { Write-Host 'still running.'; $warnings += "Process $($c.Info.ProcessId) did not close within 30 seconds." }
 			}
 			$service_stopped = $false
 			if ($service)
@@ -194,10 +212,10 @@ else
 				try { Start-Service -Name $service.Name -ErrorAction Stop }
 				catch { $warnings += "Could not start the $($service.Name) service again: $($_.Exception.Message)" }
 			}
-			foreach ($w in $closed)
+			foreach ($c in $closed)
 			{
-				if (Get-Process -Id $w.ProcessId -ErrorAction SilentlyContinue) { continue }
-				$a = Get-Arguments $w.CommandLine
+				if ($c.Proc) { if (-not $c.Proc.HasExited) { continue } } elseif (Get-Process -Id $c.Info.ProcessId -ErrorAction SilentlyContinue) { continue }
+				$a = Get-Arguments $c.Info.CommandLine
 				Write-Host "  Starting PingTracer$(if ($a) { " $a" })..."
 				if ($a) { Start-Process -FilePath $Out -ArgumentList $a -WorkingDirectory (Split-Path $Out) }
 				else { Start-Process -FilePath $Out -WorkingDirectory (Split-Path $Out) }
