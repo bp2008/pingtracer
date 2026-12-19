@@ -187,7 +187,8 @@ fn study() {
 	let Ok(root) = std::env::var("PT_DATA") else { return };
 	let root = std::path::PathBuf::from(root);
 	for guid in ["4a48c8f0-b1a0-4b8c-a7f5-91a80728028d", "b91e13da-4638-418c-a532-5007042ccb61", "8497a185-bf9e-4a11-8912-67d5b1e8afc4"] {
-		let dir = root.join(guid);
+		// In by-guid since 3.0.0-a5's release, in the data folder itself before.
+		let dir = Some(super::config_data::config_dir(&root, guid)).filter(|d| d.is_dir()).unwrap_or_else(|| root.join(guid));
 		let mut by_host: BTreeMap<String, (HostDesc, BTreeMap<u8, Vec<(i64, u16, Option<IpAddr>)>>)> = BTreeMap::new();
 		let mut v4_bytes = 0u64;
 		let mut files: Vec<_> = super::data_file::data_files_in(&dir);

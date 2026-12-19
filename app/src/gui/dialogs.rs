@@ -32,11 +32,31 @@ pub struct Dialogs {
 	opened_history: Option<(Option<u64>, String)>,
 	/// A configuration the editor saved, waiting for the server to give its guid: (request id, pane).
 	saving: Option<(String, Option<u64>)>,
+	/// The notice of data an older version left (see `show_old_data_folders`): put off until the window next opens.
+	old_folders_later: bool,
+	old_folders_confirm: bool,
+	/// The notice was shown on the last frame.
+	old_folders_shown: bool,
 }
 
 impl Default for Dialogs {
 	fn default() -> Self {
-		Dialogs { desktop: None, log: false, log_height: 190.0, log_stick: true, log_error: None, help: false, settings: None, editor: None, history: None, opened_history: None, saving: None }
+		Dialogs {
+			desktop: None,
+			log: false,
+			log_height: 190.0,
+			log_stick: true,
+			log_error: None,
+			help: false,
+			settings: None,
+			editor: None,
+			history: None,
+			opened_history: None,
+			saving: None,
+			old_folders_later: false,
+			old_folders_confirm: false,
+			old_folders_shown: false,
+		}
 	}
 }
 
@@ -109,7 +129,7 @@ impl Editor {
 impl Dialogs {
 	/// A dialog that takes the keyboard is open (the graph and window shortcuts are off).
 	pub fn modal_open(&self) -> bool {
-		self.settings.is_some() || self.editor.is_some() || self.history.is_some()
+		self.settings.is_some() || self.editor.is_some() || self.history.is_some() || self.old_folders_shown
 	}
 
 	pub fn toggle_log(&mut self, model: &mut Model) {
@@ -159,6 +179,10 @@ impl Dialogs {
 		}
 		if self.editor.is_some() {
 			self.show_editor(ctx, model, conn);
+		}
+		self.old_folders_shown = !model.old_data_folders.is_empty() && !self.old_folders_later && self.settings.is_none() && self.editor.is_none() && self.history.is_none();
+		if self.old_folders_shown {
+			self.show_old_data_folders(ctx, model, conn);
 		}
 		if let Some((rid, pane)) = &self.saving {
 			if let Some(g) = model.saved.get(rid) {
@@ -372,6 +396,74 @@ impl Dialogs {
 		}
 		if close {
 			self.settings = None;
+		}
+	}
+
+	/// Data directories an older version of PingTracer saved at the old place (`data/<guid>`) after this version had moved
+	/// them into `data/by-guid`, where the same configurations have data already.  They are not combined: the user may
+	/// delete them, or keep them for the older version.
+	fn show_old_data_folders(&mut self, ctx: &egui::Context, model: &Model, conn: &mut Connection) {
+		let folders = &model.old_data_folders;
+		let (mut delete, mut later, mut open_folder) = (false, false, false);
+		let close = modal(ctx, "Data saved by an older version", 760.0, |ui, part| {
+			if part == Part::Footer {
+				if ui.add(dialog_btn("Delete these folders").tone(Tone::Stop)).clicked() {
+					delete = true;
+				}
+				if ui.add(dialog_btn("Open the data folder")).clicked() {
+					open_folder = true;
+				}
+				if ui.add(dialog_btn("Not now")).clicked() {
+					later = true;
+				}
+				return;
+			}
+			ui.label(
+				"An older version of PingTracer (3.0.0-a5 or earlier) saved graph data in these folders after this version had moved each \
+				 configuration's data into the by-guid folder.  This version does not read them: the same configurations have newer data in \
+				 by-guid, and the two cannot be combined.  Delete them, or keep them to view with the older version.",
+			);
+			ui.add_space(6.0);
+			egui::Grid::new("old-data-folders").num_columns(4).striped(true).spacing(vec2(14.0, 4.0)).show(ui, |ui| {
+				for t in ["Configuration", "Last saved", "Files", "Size"] {
+					ui.label(RichText::new(t).strong());
+				}
+				ui.end_row();
+				for f in folders {
+					let n = |k: &str| f.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+					let s = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+					let name = if s("name").is_empty() { format!("(deleted configuration {})", s("guid")) } else { s("name") };
+					ui.label(name).on_hover_text(s("path"));
+					ui.label(if n("lastWriteMs") > 0.0 { format::date_time(n("lastWriteMs")) } else { String::new() });
+					ui.label(format!("{}", n("files")));
+					ui.label(format::bytes(n("sizeBytes")));
+					ui.end_row();
+				}
+			});
+			if let Some(s) = &model.settings {
+				ui.label(RichText::new(format!("Folder: {}", s.data_directory)).size(11.0).color(theme::HELP));
+			}
+		});
+		if self.old_folders_confirm {
+			let question = format!("Delete {} folder(s) of graph data saved by the older version?  This cannot be undone.", folders.len());
+			match confirm(ctx, &question, "Delete") {
+				Some(true) => {
+					conn.send(json!({ "action": "deleteOldDataFolders" }));
+					self.old_folders_confirm = false;
+				}
+				Some(false) => self.old_folders_confirm = false,
+				None => {}
+			}
+		} else if delete {
+			self.old_folders_confirm = true;
+		} else if open_folder {
+			if let Some(s) = &model.settings {
+				if let Err(e) = crate::host::shell_open(&s.data_directory) {
+					self.log_error = Some((e, Instant::now()));
+				}
+			}
+		} else if later || close {
+			self.old_folders_later = true;
 		}
 	}
 

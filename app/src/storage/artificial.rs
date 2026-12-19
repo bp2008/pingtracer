@@ -671,7 +671,7 @@ fn write_config(cfg: &Config, sh: &Shared, start: i64, store: &ConfigStore, seed
 }
 
 /// Writes 25 years of artificial data for each configuration of `PT_PROFILE` that has data (or those listed in `PT_GUIDS`,
-/// comma-separated) to `PT_OUT\data`.  The configurations' directories there must not exist yet.
+/// comma-separated) to `PT_OUT\data\by-guid`.  The configurations' directories there must not exist yet.
 #[test]
 #[ignore]
 fn generate() {
@@ -721,7 +721,7 @@ fn generate() {
 		if p.is_empty() {
 			continue;
 		}
-		let dir = Path::new(&out).join("data").join(&guid);
+		let dir = super::config_data::config_dir(&Path::new(&out).join("data"), &guid);
 		assert!(!dir.exists(), "{} exists already", dir.display());
 		configs.push((build_config(&mut rng, &shared, start, &guid, &p), dir));
 	}
@@ -752,12 +752,12 @@ fn generate() {
 	println!("Done in {:.1} s", started.elapsed().as_secs_f64());
 }
 
-/// Times opening each configuration of `PT_OUT\data` and graph queries over it.
+/// Times opening each configuration of `PT_OUT\data\by-guid` and graph queries over it.
 #[test]
 #[ignore]
 fn measure() {
 	let Ok(out) = std::env::var("PT_OUT") else { return };
-	for e in std::fs::read_dir(Path::new(&out).join("data")).unwrap().flatten().filter(|e| e.path().is_dir()) {
+	for e in std::fs::read_dir(Path::new(&out).join("data").join(super::config_data::BY_GUID_FOLDER)).unwrap().flatten().filter(|e| e.path().is_dir()) {
 		let guid = e.file_name().to_string_lossy().into_owned();
 		let t = Instant::now();
 		let store = ConfigStore::open(&e.path(), &guid, &guid);

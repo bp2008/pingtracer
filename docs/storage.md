@@ -33,7 +33,35 @@ These are long-term archives. The rules near the end ("Changing the format") say
 | 15 minutes | 15 min | `15m-YYYY.ptsum` | UTC year | 366 days | daily rollup |
 | 1 hour | 1 h | `1h.ptsum` | (one file) | forever | daily rollup |
 
-The files are in the configuration's data directory, `data/<configuration GUID>/`, next to `running.lock`.
+The files are in the configuration's data directory, `data/by-guid/<configuration GUID>/`, next to `running.lock`.
+
+**`data/by-guid/`** came in with the release of 3.0.0-a5; before it, the data directories were in `data` itself. At
+startup, with the data folder's instance lock held, every folder in `data` named like a GUID (or for a configuration)
+moves into `by-guid` (`move_into_by_guid` in `config_data.rs`). One that cannot move then (a program has a file in it
+open) moves when its configuration's data is next opened. An older version run after the move saves at the old place
+again: a folder for a configuration with nothing in `by-guid` simply moves at the next start, but one beside a folder of
+the same name in `by-guid` is left where it is, since combining two sets of day and summary files is not supported. It
+is reported in the log, and the window lists those folders (configuration, files, size, last saved) and offers to
+delete them; until then this version ignores them. Deleting a configuration deletes its folder at both places.
+
+**`data/by-name/`** has a link to each configuration's data directory, named for the configuration, so its files can be
+found without knowing its GUID (`name_links.rs`). It is brought up to date when PingTracer starts, when a
+configuration is added, renamed or deleted, and when one starts (which makes its data directory on its first run). Only
+configurations with a data directory are linked.
+
+- **Windows:** directory junctions, which need no special rights and which every program follows like a folder. A
+  junction holds an absolute path, so after the data folder moves (portable mode) its junctions are made again at the
+  next start. Where a junction cannot be made (FAT32 and exFAT drives, network shares), a shortcut (`Name.lnk`) is made
+  instead. Deleting a junction in Explorer deletes only the link.
+- **Linux:** symbolic links to `../by-guid/<guid>`, which stay correct when the data folder moves.
+- **Names:** the configuration's name (else its program or hosts), with what the platform does not allow in file names
+  replaced by `_` (on Windows `< > : " / \ | ? *`, control characters, trailing dots and device names such as `CON`,
+  which get a `_` in front; on Linux `/`, control characters and a leading dot), cut to 60 characters (and 180 bytes)
+  to keep paths short. Names that would be the same, ignoring case on every platform, are numbered: `Home`,
+  `Home (2)`. A link keeps its name, and its number, as long as that is still a name for its configuration.
+- The folder is PingTracer's: links and shortcuts in it that are not the ones wanted are removed. Anything else put
+  there is left alone, and its name is not used. Programs that walk the data folder (backups, size counts) may follow
+  the links and see each file twice; PingTracer's own walks do not.
 
 - **Retention is measured in monitoring time**, not calendar time. A day file is deleted once the newer data adds up to
   the retention period. A configuration that was stopped for a year still has its last month of full-resolution data.

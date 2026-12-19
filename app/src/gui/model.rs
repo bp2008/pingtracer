@@ -202,6 +202,9 @@ pub struct Model {
 	pub net_interfaces: Option<Value>,
 	/// rid -> the guid the server saved a configuration as (see save_config).
 	pub saved: HashMap<String, String>,
+	/// Data directories an older version left at the old place, beside newer ones (see config_data::move_into_by_guid):
+	/// [{ guid, name, path, sizeBytes, files, lastWriteMs }].
+	pub old_data_folders: Vec<Value>,
 	next_rid: u64,
 }
 
@@ -269,6 +272,7 @@ impl Model {
 			}
 			"settings" => self.settings = Some(ServerSettings::from_json(v)),
 			"history" => self.history = Some(v.clone()),
+			"oldDataFolders" => self.old_data_folders = v.get("folders").and_then(Value::as_array).cloned().unwrap_or_default(),
 			"channelError" => {
 				self.channel_errors.insert(s("channel"), s("message"));
 			}

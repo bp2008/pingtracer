@@ -62,7 +62,11 @@ impl Monitor {
 		// Only the process holding the lock culls the logs: windows that are clients of the service log to the same folder.
 		static CULLING: std::sync::Once = std::sync::Once::new();
 		CULLING.call_once(logger::start_culling_thread);
+		// Configurations' data directories move into data/by-guid (3.0.0-a5 kept them in data itself).
+		let known: Vec<String> = crate::configs::load_all().into_iter().map(|c| c.guid).collect();
+		let old_data_folders = storage::config_data::move_into_by_guid(&loaded.data_root(), &known, &|m| logger::info(m));
 		let hub = Hub::new(Arc::new(Mutex::new(loaded)), headless);
+		hub.set_old_data_folders(old_data_folders);
 		hub.start();
 		let web = WebServer::start(&hub, files, port);
 		hub.set_web_server(Some(Arc::clone(&web)));

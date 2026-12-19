@@ -28,7 +28,7 @@ use crate::settings::{MAX_LOG_SIZE_LIMIT_MB, MAX_RETENTION_SECONDS, MIN_RETENTIO
 use crate::storage::config_data::{self, ConfigDataSet};
 use crate::storage::data_file::{self, FILE_EXTENSION};
 use crate::storage::store::RAW_EXTENSION;
-use crate::storage::{convert, day_file, reader};
+use crate::storage::{convert, day_file, name_links, reader};
 use crate::storage::records::RouteEvent;
 use crate::storage::session::{MonitoringSession, SessionEvent, SessionListener, SessionState};
 use crate::web_server::WebServer;
@@ -273,6 +273,9 @@ pub struct Hub {
 	web: Mutex<Option<Arc<WebServer>>>,
 	/// True when PingTracer runs without a window (the background service): the application's windows are clients.
 	headless: bool,
+	/// GUIDs of the data directories an older version left at the old place, beside `by-guid` folders of the same name
+	/// (see [`config_data::move_into_by_guid`]).  The windows offer to delete them.
+	old_data_folders: Mutex<Vec<String>>,
 }
 
 impl Hub {
@@ -287,7 +290,79 @@ impl Hub {
 			hub: Mutex::new(HubState::default()),
 			log: Mutex::new(VecDeque::new()),
 			status_timer: Mutex::new(None),
+			old_data_folders: Mutex::new(Vec::new()),
 		})
+	}
+
+	/// Sets the data directories an older version left at the old place (see `old_data_folders`), and warns of them.
+	pub fn set_old_data_folders(&self, guids: Vec<String>) {
+		if !guids.is_empty() {
+			let message = format!(
+				"Warning: an older version of PingTracer saved data for {} configuration(s) in {}, where this version no longer looks (it keeps \
+				 each configuration's data in {}).  It was not moved there, because data for the same configurations is there already.",
+				guids.len(),
+				full_path(&self.data_root()),
+				config_data::BY_GUID_FOLDER,
+			);
+			logger::info(&message);
+			self.on_log(message);
+		}
+		*lock(&self.old_data_folders) = guids;
+	}
+
+	/// The data directories an older version left at the old place, for the windows: { folders: [{ guid, name, path,
+	/// sizeBytes, files, lastWriteMs }] }.
+	fn old_data_folders_json(&self) -> String {
+		let root = self.data_root();
+		let names: HashMap<String, String> = configs::load_all().into_iter().map(|c| (c.guid.clone(), c.shown_name())).collect();
+		let folders: Vec<Value> = lock(&self.old_data_folders)
+			.iter()
+			.map(|guid| {
+				let dir = config_data::old_config_dir(&root, guid);
+				let (mut size, mut files, mut last) = (0u64, 0u64, 0i64);
+				for m in std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()) {
+					size += m.len();
+					files += 1;
+					let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
+					last = last.max(t);
+				}
+				json!({
+					"guid": guid,
+					"name": names.get(guid).cloned().unwrap_or_default(),
+					"path": full_path(&dir),
+					"sizeBytes": size,
+					"files": files,
+					"lastWriteMs": last,
+				})
+			})
+			.collect();
+		json!({ "type": "oldDataFolders", "folders": folders }).to_string()
+	}
+
+	/// Deletes the data directories an older version left at the old place, except any a PingTracer runs from.
+	fn handle_delete_old_data_folders(self: &Arc<Self>) {
+		let hub = Arc::clone(self);
+		crate::rt::spawn_blocking(move || {
+			let root = hub.data_root();
+			let guids = lock(&hub.old_data_folders).clone();
+			let mut left = Vec::new();
+			for guid in guids {
+				let dir = full_path(&config_data::old_config_dir(&root, &guid));
+				match config_data::delete_old_dir(&root, &guid) {
+					Ok(true) => hub.on_log(format!("Deleted {dir}, which an older version of PingTracer made.")),
+					Ok(false) => {
+						hub.on_log(format!("Unable to delete {dir}: an older version of PingTracer is running with it."));
+						left.push(guid);
+					}
+					Err(e) => {
+						hub.on_log(format!("Unable to delete {dir}: {e}"));
+						left.push(guid);
+					}
+				}
+			}
+			*lock(&hub.old_data_folders) = left;
+			hub.broadcast_local(hub.old_data_folders_json());
+		});
 	}
 
 	/// Starts the status timer and the configurations that were running when PingTracer last closed.
@@ -302,6 +377,7 @@ impl Hub {
 			}
 		}));
 		self.resume_running_configurations();
+		self.update_name_links();
 	}
 
 	fn on_status_timer(self: &Arc<Self>) {
@@ -355,6 +431,19 @@ impl Hub {
 
 	fn data_root(&self) -> PathBuf {
 		lock(&self.settings).data_root()
+	}
+
+	/// Brings the data directory's `by-name` folder (links named for the configurations to their data directories, see
+	/// storage/name_links.rs) up to date, in the background.  Called whenever a configuration is added, renamed or
+	/// deleted, or a data directory may have been made.
+	fn update_name_links(&self) {
+		let root = self.data_root();
+		crate::rt::spawn_blocking(move || {
+			let out = name_links::sync(&root, || configs::load_all().iter().map(|c| (c.guid.clone(), c.shown_name())).collect());
+			for e in out.errors {
+				logger::info(format!("{}: {e}", name_links::FOLDER_NAME));
+			}
+		});
 	}
 
 	fn get_runtime(&self, guid: &str) -> Arc<ConfigRuntime> {
@@ -637,6 +726,9 @@ impl Hub {
 			}
 		}
 		client.enqueue_json(self.configurations_json());
+		if client.local && !lock(&self.old_data_folders).is_empty() {
+			client.enqueue_json(self.old_data_folders_json());
+		}
 		let runtimes: Vec<_> = lock(&self.runtimes).values().cloned().collect();
 		for rt in runtimes {
 			client.enqueue_json(status_json(&rt));
@@ -833,6 +925,8 @@ impl Hub {
 				}
 			}
 			"listHistory" => client.enqueue_json(self.history_json()),
+			// Only the application's own windows offer it.
+			"deleteOldDataFolders" if client.local => self.handle_delete_old_data_folders(),
 			// The processes that use the network, for the configuration editor's process picker.
 			"listProcesses" => client.enqueue_json(process_net::processes_json()),
 			// Only the application's own windows may change where the web interface listens: a browser could otherwise lock
@@ -945,6 +1039,8 @@ impl Hub {
 				return;
 			}
 		};
+		// Taking the lock makes the data directory, if this is the first run.
+		self.update_name_links();
 		if lock(&self.settings).save_session_data && d.is_stale() {
 			self.on_log(format!("Reloading the saved data for {}: another PingTracer instance has run it since it was loaded.", cfg.display_name));
 			let Some(reloaded) = await_data(self.begin_load(rt, &cfg)).await else { return };
@@ -1121,6 +1217,7 @@ impl Hub {
 		}
 
 		configs::save_one(&cfg);
+		self.update_name_links();
 		let rt = self.find_runtime(&cfg.guid);
 		// New data files name the configuration as it is called now.
 		if let Some(d) = rt.as_ref().and_then(|rt| lock(&rt.inner).data.clone()) {
@@ -1202,6 +1299,7 @@ impl Hub {
 		}
 		self.set_remembered(guid, false);
 		configs::delete_one(guid);
+		self.update_name_links();
 		self.broadcast(self.configurations_json());
 		self.broadcast(json!({ "type": "configDeleted", "guid": guid }).to_string());
 	}
@@ -1294,7 +1392,7 @@ impl Hub {
 			.collect();
 		// Day files: one per configuration and day, holding all of its hosts.
 		let configs: HashMap<String, PingConfiguration> = configs::load_all().into_iter().map(|c| (c.guid.to_ascii_lowercase(), c)).collect();
-		if let Ok(dirs) = std::fs::read_dir(&root) {
+		if let Ok(dirs) = std::fs::read_dir(root.join(config_data::BY_GUID_FOLDER)) {
 			for dir in dirs.flatten().filter(|d| d.file_type().is_ok_and(|t| t.is_dir())) {
 				let Ok(list) = std::fs::read_dir(dir.path()) else { continue };
 				for e in list.flatten() {
@@ -1309,7 +1407,7 @@ impl Hub {
 					let display = cfg.map_or(info.config_name.clone(), |c| c.display_name.clone());
 					let trace = cfg.is_some_and(|c| c.do_trace_route);
 					files.push((info.start_unix_ms, json!({
-						"fileName": format!("{}/{}", dir.file_name().to_string_lossy(), name),
+						"fileName": format!("{}/{}/{}", config_data::BY_GUID_FOLDER, dir.file_name().to_string_lossy(), name),
 						"sizeBytes": meta.map_or(0, |m| m.len()),
 						"startMs": info.start_unix_ms,
 						"lastWriteMs": modified,

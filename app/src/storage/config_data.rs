@@ -42,6 +42,96 @@ pub struct ConfigDataSet {
 	inner: Mutex<Inner>,
 }
 
+/// The folder, in the data directory, holding each configuration's data directory (named for its GUID).  Version
+/// 3.0.0-a5 and earlier kept them in the data directory itself; [`move_into_by_guid`] moves them.
+pub const BY_GUID_FOLDER: &str = "by-guid";
+
+/// A configuration's data directory: `<data root>/by-guid/<guid>`.
+pub fn config_dir(data_root: &Path, config_guid: &str) -> PathBuf {
+	data_root.join(BY_GUID_FOLDER).join(config_guid)
+}
+
+/// True if `name` has the form of a GUID: hex digits in groups of 8, 4, 4, 4 and 12, separated by dashes.
+pub fn looks_like_guid(name: &str) -> bool {
+	let groups: Vec<&str> = name.split('-').collect();
+	groups.len() == 5 && groups.iter().zip([8, 4, 4, 4, 12]).all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Moves the data directories that version 3.0.0-a5 and earlier kept in the data directory itself (`<data root>/<guid>`)
+/// into `by-guid`: each folder named like a GUID, or named for one of `known` (the configurations' GUIDs).  Call while
+/// holding the data folder's instance lock, before the configurations' data is opened.  A folder that cannot be moved
+/// now (a program has a file in it open) is moved when its configuration's data is next opened.
+///
+/// Returns the GUIDs of the folders left where they are because `by-guid` has one of the same name: an older version run
+/// after the move made them.  Merging the two is not attempted; see [`delete_old_dir`].
+pub fn move_into_by_guid(data_root: &Path, known: &[String], log: &dyn Fn(String)) -> Vec<String> {
+	let Ok(entries) = std::fs::read_dir(data_root) else { return Vec::new() };
+	let (mut moved, mut left) = (0, Vec::new());
+	for e in entries.flatten() {
+		// Not links: file_type does not follow them.
+		if !e.file_type().is_ok_and(|t| t.is_dir()) {
+			continue;
+		}
+		let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
+		if !(looks_like_guid(&name) || known.iter().any(|k| *k == name)) {
+			continue;
+		}
+		match move_old_dir(data_root, &name) {
+			OldDir::Moved => moved += 1,
+			OldDir::Duplicate => left.push(name),
+			OldDir::Failed(m) => log(m),
+			OldDir::None => {}
+		}
+	}
+	if moved > 0 {
+		log(format!("Moved {moved} configuration data directories into {}.", data_root.join(BY_GUID_FOLDER).display()));
+	}
+	left
+}
+
+/// What [`move_old_dir`] found.
+#[derive(Debug, PartialEq)]
+pub enum OldDir {
+	/// Nothing at the old place.
+	None,
+	Moved,
+	/// Left at the old place, because `by-guid` has a folder for the configuration already.
+	Duplicate,
+	/// Unable to move it: why.
+	Failed(String),
+}
+
+/// The place version 3.0.0-a5 and earlier kept a configuration's data directory: `<data root>/<guid>`.
+pub fn old_config_dir(data_root: &Path, config_guid: &str) -> PathBuf {
+	data_root.join(config_guid)
+}
+
+/// Moves a configuration's data directory from where 3.0.0-a5 and earlier kept it into `by-guid`, if it is there.
+pub fn move_old_dir(data_root: &Path, config_guid: &str) -> OldDir {
+	let from = old_config_dir(data_root, config_guid);
+	let special = [BY_GUID_FOLDER, super::name_links::FOLDER_NAME].iter().any(|f| config_guid.eq_ignore_ascii_case(f));
+	if !is_valid_guid(config_guid) || special || !std::fs::symlink_metadata(&from).is_ok_and(|m| m.is_dir()) {
+		return OldDir::None;
+	}
+	let to = config_dir(data_root, config_guid);
+	if to.exists() {
+		return OldDir::Duplicate;
+	}
+	match std::fs::create_dir_all(data_root.join(BY_GUID_FOLDER)).and_then(|_| std::fs::rename(&from, &to)) {
+		Ok(()) => OldDir::Moved,
+		Err(e) => OldDir::Failed(format!("Unable to move {} to {}: {e}", from.display(), to.display())),
+	}
+}
+
+/// Deletes a data directory an older version left at the old place (see [`move_into_by_guid`]).  Ok(false) (and nothing
+/// deleted) if a PingTracer is running the configuration from it.
+pub fn delete_old_dir(data_root: &Path, config_guid: &str) -> std::io::Result<bool> {
+	if !is_valid_guid(config_guid) {
+		return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid configuration id."));
+	}
+	delete_dir(&old_config_dir(data_root, config_guid))
+}
+
 /// True if `guid` is safe to use as a directory name.
 pub fn is_valid_guid(guid: &str) -> bool {
 	!guid.trim().is_empty() && !guid.contains("..") && !guid.chars().any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control())
@@ -57,9 +147,13 @@ impl ConfigDataSet {
 		if !is_valid_guid(config_guid) {
 			return Err("Invalid configuration id.".into());
 		}
+		// Where an older version left it, if moving it at startup failed.
+		if let OldDir::Failed(m) = move_old_dir(data_root, config_guid) {
+			crate::logger::info(m);
+		}
 		Ok(ConfigDataSet {
 			config_guid: config_guid.to_string(),
-			directory: data_root.join(config_guid),
+			directory: config_dir(data_root, config_guid),
 			config_name: config_name.to_string(),
 			store: OnceLock::new(),
 			inner: Mutex::new(Inner { sessions: Vec::new(), current_run_start: None, writer: None }),
@@ -424,7 +518,13 @@ pub fn delete_data(data_root: &Path, config_guid: &str) -> std::io::Result<bool>
 	if !is_valid_guid(config_guid) {
 		return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid configuration id."));
 	}
-	let dir = data_root.join(config_guid);
+	// And any copy an older version left at the old place, which would otherwise be moved into by-guid at the next start.
+	Ok(delete_dir(&old_config_dir(data_root, config_guid))? && delete_dir(&config_dir(data_root, config_guid))?)
+}
+
+/// Deletes a configuration's data directory, unless a PingTracer is running the configuration (Ok(false)).
+fn delete_dir(dir: &Path) -> std::io::Result<bool> {
+	let dir = dir.to_path_buf();
 	if !dir.is_dir() {
 		return Ok(true);
 	}

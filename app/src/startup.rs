@@ -68,6 +68,10 @@ fn is_pingtracer(exe: &str) -> bool {
 	Path::new(exe.trim()).file_stem().is_some_and(|s| s.to_string_lossy().to_ascii_lowercase().starts_with("pingtracer"))
 }
 
+/// For other shortcuts PingTracer makes (storage::name_links).
+#[cfg(windows)]
+pub(crate) use platform::{new_link, text, with_com};
+
 #[cfg(windows)]
 mod platform {
 	use super::*;
@@ -90,7 +94,7 @@ mod platform {
 	}
 
 	/// Runs `f` with COM initialized on this thread.
-	fn with_com<T>(f: impl FnOnce() -> windows::core::Result<T>) -> Result<T, String> {
+	pub(crate) fn with_com<T>(f: impl FnOnce() -> windows::core::Result<T>) -> Result<T, String> {
 		// SAFETY: balanced by CoUninitialize when it succeeded (S_FALSE too: already initialized here).
 		let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
 		let r = f().map_err(|e| e.message().to_string());
@@ -100,14 +104,16 @@ mod platform {
 		r
 	}
 
-	fn new_link() -> windows::core::Result<(IShellLinkW, IPersistFile)> {
+	/// A new shell shortcut object, and its file interface.
+	pub(crate) fn new_link() -> windows::core::Result<(IShellLinkW, IPersistFile)> {
 		// SAFETY: creating the shell's own shortcut object.
 		let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)? };
 		let file: IPersistFile = link.cast()?;
 		Ok((link, file))
 	}
 
-	fn text(buf: &[u16]) -> String {
+	/// The text before the first null in `buf`.
+	pub(crate) fn text(buf: &[u16]) -> String {
 		let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
 		String::from_utf16_lossy(&buf[..end])
 	}

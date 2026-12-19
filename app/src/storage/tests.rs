@@ -817,7 +817,7 @@ fn another_instance_makes_it_stale() {
 #[test]
 fn load_opens_sessions_from_the_catalog() {
 	let root = TempDir::new("load");
-	let dir = root.0.join("test-guid");
+	let dir = super::config_data::config_dir(&root.0, "test-guid");
 	let start = start_time();
 	let (sim, _store, w, now) = run_sim(&dir, start, 2, MIN, 1000);
 	sim.live.set_destination_ttl(&mut sim.live.lock(), 6, true);
@@ -886,7 +886,7 @@ fn write_v4(dir: &Path, sim: &mut Sim, runs: &[(i64, i64)]) {
 #[test]
 fn converts_version_4() {
 	let root = TempDir::new("v4");
-	let dir = root.0.join("test-guid");
+	let dir = super::config_data::config_dir(&root.0, "test-guid");
 	std::fs::create_dir_all(&dir).unwrap();
 	let start = start_time();
 	let mut sim = Sim::new("host.example", start, 1000, 5, 42);
@@ -912,7 +912,7 @@ fn converts_version_4() {
 #[test]
 fn interrupted_conversion_resumes() {
 	let root = TempDir::new("v4-retry");
-	let dir = root.0.join("test-guid");
+	let dir = super::config_data::config_dir(&root.0, "test-guid");
 	std::fs::create_dir_all(&dir).unwrap();
 	let start = start_time();
 	let mut sim = Sim::new("host.example", start, 2000, 4, 4);
@@ -953,9 +953,12 @@ fn real_data_conversion() {
 		let f: Vec<u64> = std::fs::read_dir(d).unwrap().flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).collect();
 		(f.iter().sum(), f.len())
 	};
-	for e in std::fs::read_dir(&src).unwrap().flatten().filter(|e| e.path().is_dir()) {
+	// The configurations' data directories: in by-guid since 3.0.0-a5's release, in the data folder itself before.
+	let by_guid = Path::new(&src).join(super::config_data::BY_GUID_FOLDER);
+	let src_dirs = if by_guid.is_dir() { by_guid } else { PathBuf::from(&src) };
+	for e in std::fs::read_dir(&src_dirs).unwrap().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
 		let guid = e.file_name().to_string_lossy().into_owned();
-		let dir = work.0.join(&guid);
+		let dir = super::config_data::config_dir(&work.0, &guid);
 		copy_dir(&e.path(), &dir);
 		let cfg = configs.iter().find(|c| c.guid == guid);
 		let hints = cfg.map(|c| Hints { process: c.is_process(), hosts: crate::ping_session::session_keys(c) }).unwrap_or_default();
@@ -1106,7 +1109,7 @@ fn last_seen_comes_from_the_data() {
 #[test]
 fn a_changed_host_continues_the_slot() {
 	let root = TempDir::new("occupant");
-	let dir = root.0.join("test-guid");
+	let dir = super::config_data::config_dir(&root.0, "test-guid");
 	let start = start_time();
 	let store = open_store(&dir);
 	let w = RunWriter::new_at(Arc::clone(&store), 0, no_log(), start);
@@ -1169,7 +1172,7 @@ fn a_changed_host_continues_the_slot() {
 #[test]
 fn intervals_are_recorded() {
 	let root = TempDir::new("intervals");
-	let dir = root.0.join("test-guid");
+	let dir = super::config_data::config_dir(&root.0, "test-guid");
 	let target = IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1));
 	// On the real clock, which the session times its events by.
 	let start = crate::clock::now_unix_ms();
@@ -1289,7 +1292,7 @@ fn live_counts(s: &MonitoringSession, t0: i64, t1: i64, ms: i64) -> BTreeMap<(u8
 #[test]
 fn converts_version_5() {
 	let root = TempDir::new("v5");
-	let dir = root.0.join("test-guid");
+	let dir = super::config_data::config_dir(&root.0, "test-guid");
 	let start = start_time();
 	let store = open_store(&dir);
 	let w = RunWriter::new_at(Arc::clone(&store), 0, no_log(), start);
@@ -1359,7 +1362,7 @@ fn converts_version_5() {
 #[test]
 fn converts_version_4_hosts_into_slots() {
 	let root = TempDir::new("v4-slots");
-	let dir = root.0.join("test-guid");
+	let dir = super::config_data::config_dir(&root.0, "test-guid");
 	std::fs::create_dir_all(&dir).unwrap();
 	let start = start_time();
 	let mk = |key: &str, seed| {
@@ -1386,4 +1389,63 @@ fn converts_version_4_hosts_into_slots() {
 		assert_eq!(live_counts(&sessions[0], start - HOUR, start + 10 * HOUR, ms), twin_counts(&[&a, &c], start - HOUR, start + 10 * HOUR, ms), "slot 1, {ms} ms columns");
 	}
 	compare(&Sim { live: Arc::clone(&sessions[1]), ..b }, start - HOUR, start + 10 * HOUR, &WIDTHS, "converted");
+}
+
+// ----- Data directories in by-guid -----
+
+#[test]
+fn old_data_directories_move_into_by_guid() {
+	use super::config_data::{BY_GUID_FOLDER, OldDir, config_dir, move_into_by_guid, move_old_dir, old_config_dir};
+	let root = TempDir::new("by-guid");
+	let (g1, g2, g3) = ("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "custom-id");
+	for g in [g1, g2, g3, "not-a-guid", "by-name"] {
+		std::fs::create_dir_all(old_config_dir(&root.0, g)).unwrap();
+		std::fs::write(old_config_dir(&root.0, g).join("raw-2026-12-01.ptday"), g).unwrap();
+	}
+	std::fs::write(root.0.join("33333333-3333-4333-8333-333333333333"), "a file, not a folder").unwrap();
+	let logged = std::sync::Mutex::new(Vec::new());
+	// Folders named like GUIDs, and for known configurations, move; nothing else does.
+	let left = move_into_by_guid(&root.0, &[g3.to_string()], &|m| logged.lock().unwrap().push(m));
+	assert!(left.is_empty());
+	assert_eq!(files_in(&root.0.join(BY_GUID_FOLDER)), vec![g1, g2, g3]);
+	assert_eq!(files_in(&root.0), vec!["33333333-3333-4333-8333-333333333333", BY_GUID_FOLDER, "by-name", "not-a-guid"]);
+	assert_eq!(std::fs::read_to_string(config_dir(&root.0, g1).join("raw-2026-12-01.ptday")).unwrap(), g1);
+	assert_eq!(logged.lock().unwrap().len(), 1, "one line for all: {:?}", logged.lock().unwrap());
+	// Done: nothing more to move.
+	assert!(move_into_by_guid(&root.0, &[], &|m| panic!("{m}")).is_empty());
+
+	// An older version, run afterwards, makes the old folder again: it is left, and reported.
+	std::fs::create_dir(old_config_dir(&root.0, g1)).unwrap();
+	std::fs::write(old_config_dir(&root.0, g1).join("raw-2026-12-02.ptday"), "older").unwrap();
+	assert_eq!(move_into_by_guid(&root.0, &[], &|m| panic!("{m}")), vec![g1]);
+	assert_eq!(move_old_dir(&root.0, g1), OldDir::Duplicate);
+	// Opening the configuration's data uses by-guid, and leaves the old folder alone.
+	let set = ConfigDataSet::new(&root.0, g1, "One").unwrap();
+	assert_eq!(set.directory, config_dir(&root.0, g1));
+	assert!(old_config_dir(&root.0, g1).join("raw-2026-12-02.ptday").is_file());
+	// Deleting it leaves the newer data.
+	assert!(super::config_data::delete_old_dir(&root.0, g1).unwrap());
+	assert!(!old_config_dir(&root.0, g1).exists());
+	assert!(config_dir(&root.0, g1).join("raw-2026-12-01.ptday").is_file());
+
+	// An old folder of a configuration with nothing in by-guid (made by the older version) moves when its data is opened.
+	let g4 = "44444444-4444-4444-8444-444444444444";
+	std::fs::create_dir(old_config_dir(&root.0, g4)).unwrap();
+	let set = ConfigDataSet::new(&root.0, g4, "Four").unwrap();
+	assert!(set.directory.is_dir() && !old_config_dir(&root.0, g4).exists());
+
+	// Deleting a configuration deletes both.
+	std::fs::create_dir(old_config_dir(&root.0, g2)).unwrap();
+	assert!(super::config_data::delete_data(&root.0, g2).unwrap());
+	assert!(!old_config_dir(&root.0, g2).exists() && !config_dir(&root.0, g2).exists());
+}
+
+#[test]
+fn guid_forms() {
+	use super::config_data::looks_like_guid;
+	assert!(looks_like_guid("4a48c8f0-b1a0-4b8c-a7f5-91a80728028d"));
+	assert!(looks_like_guid("4A48C8F0-B1A0-4B8C-A7F5-91A80728028D"));
+	for not in ["by-guid", "4a48c8f0-b1a0-4b8c-a7f5-91a80728028", "4a48c8f0b1a04b8ca7f591a80728028d", "4a48c8f0-b1a0-4b8c-a7f5-91a80728028g", ""] {
+		assert!(!looks_like_guid(not), "{not}");
+	}
 }

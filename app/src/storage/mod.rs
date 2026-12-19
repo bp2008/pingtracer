@@ -11,6 +11,7 @@ pub mod day_file;
 pub mod frame;
 pub mod hop_series;
 pub mod migrate;
+pub mod name_links;
 pub mod reader;
 pub mod records;
 pub mod session;

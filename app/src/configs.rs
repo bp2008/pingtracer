@@ -183,6 +183,18 @@ impl PingConfiguration {
 		self.hosts.iter().filter(|h| !h.trim().is_empty()).cloned().collect::<Vec<_>>().join(",")
 	}
 
+	/// The name the configuration is shown with: its display name, else its program or hosts.
+	pub fn shown_name(&self) -> String {
+		let name = self.display_name.trim();
+		if !name.is_empty() {
+			name.to_string()
+		} else if self.is_process() {
+			self.process_name.trim().to_string()
+		} else {
+			self.host_string()
+		}
+	}
+
 	/// The configuration as the user interface sees it.
 	pub fn to_json(&self) -> Value {
 		json!({
