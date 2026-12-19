@@ -783,7 +783,8 @@ impl Renderer {
 		}
 	}
 
-	/// The fill-forward distance: each ping's bar extends until the next ping is due (plus 10% for timing jitter).
+	/// The fill-forward distance at the interval set now: each ping's bar extends until the next ping is due (plus
+	/// [`fill_slack`]).
 	fn fill_cols(&self, data: &DataStore, ms: i64) -> i64 {
 		let mut interval = 1000.0;
 		for s in data.sessions_of(&self.channel) {
@@ -792,7 +793,7 @@ impl Renderer {
 			}
 		}
 		let per = interval / ms as f64;
-		if per < 1.0 { 0 } else { per.round() as i64 - 1 + (per * 0.1).ceil() as i64 }
+		if per < 1.0 { 0 } else { per.round() as i64 - 1 + fill_slack(per, ms) }
 	}
 
 	/// How far back (in columns) fill-forward looks for earlier pings.
@@ -855,7 +856,9 @@ impl Renderer {
 				loaded = false;
 			}
 			let cc = CHUNK_COLS as i64;
-			data.prepare(sid, ms, (lc - max_back).div_euclid(cc), rc.div_euclid(cc));
+			// Fill-forward looks at the pings on both sides of the view (live, there are none after it yet).
+			let ahead = if self.live { 0 } else { max_back };
+			data.prepare(sid, ms, (lc - max_back).div_euclid(cc), (rc + ahead).div_euclid(cc));
 		}
 		// Data that arrived: the columns it changed (and those filled forward from them) need recomputing.
 		let mut bulk_elsewhere = false;
@@ -874,7 +877,12 @@ impl Renderer {
 							}
 							continue;
 						}
-						let x0 = (ch.c0 - dlc).max(0);
+						// Also the waits before it: whether they are filled depends on the two pings after them.
+						let first = self.rows.iter().filter(|r| r.sid == ch.session).filter_map(|r| {
+							let s = data.sessions.get(&r.sid)?;
+							Some(recent_pings(s, ms, r.ttl, ch.c0, max_back).get(1).copied().unwrap_or(ch.c0 - max_back))
+						});
+						let x0 = (first.min().unwrap_or(ch.c0) - dlc).max(0);
 						let x1 = (ch.c1 - dlc + max_back + 1).min(w);
 						if x1 > x0 {
 							self.mark_x(x0 as i32, x1 as i32);
@@ -1566,8 +1574,8 @@ impl Renderer {
 		let mut d = s.column(ms, row.ttl, col).filter(|(h, i)| h.n[*i] > 0);
 		if d.is_none() {
 			let max_back = self.fill_lookback(data, ms);
-			let back = recent_pings(s, ms, row.ttl, c, max_back);
-			if !back.is_empty() && fill_allows(c, back[0], back.get(1).copied().unwrap_or(i64::MIN), back.get(2).copied().unwrap_or(i64::MIN), self.fill_cols(data, ms), max_back) {
+			let fill_cols = self.fill_cols(data, ms);
+			if let Some((back, _)) = pings_around(s, ms, row.ttl, c, max_back).filter(|(back, next)| fill_allows(c, *back, *next, fill_cols, max_back, ms)) {
 				col = back[0];
 				d = s.column(ms, row.ttl, col).filter(|(h, i)| h.n[*i] > 0);
 			}
@@ -1747,22 +1755,94 @@ fn recent_pings(s: &Session, ms: i64, ttl: u8, c: i64, max_back: i64) -> Vec<i64
 	out
 }
 
-/// Fill-forward rule: an empty column x shows the most recent ping p1 when it lies where no newer ping was due yet, judged
-/// from the recent spacing between pings (the smaller of the last two gaps) plus 10%, and never less than `fill_cols`.
-fn fill_allows(x: i64, p1: i64, p2: i64, p3: i64, fill_cols: i64, max_back: i64) -> bool {
-	let lo = x - max_back;
-	let mut gap = i64::MAX;
-	if p2 >= lo {
-		gap = p1 - p2;
+/// Columns (absolute, oldest first) of up to the two earliest non-empty columns in (c, c + max_fwd].
+fn next_pings(s: &Session, ms: i64, ttl: u8, c: i64, max_fwd: i64) -> Vec<i64> {
+	let mut out = Vec::with_capacity(2);
+	let stop = c + max_fwd;
+	let cc = CHUNK_COLS as i64;
+	let mut col = c + 1;
+	while col <= stop && out.len() < 2 {
+		let ci = col.div_euclid(cc);
+		let base = ci * cc;
+		if let Some(h) = s.hops(ms, ci).and_then(|hops| hops.get(&ttl)) {
+			let i_stop = (stop - base).min(cc - 1);
+			let mut i = col - base;
+			while i <= i_stop && out.len() < 2 {
+				if h.n[i as usize] > 0 {
+					out.push(base + i);
+				}
+				i += 1;
+			}
+		}
+		col = base + cc;
 	}
-	if p3 >= lo {
-		gap = gap.min(p2 - p3);
+	out
+}
+
+/// True if a gap between runs (nothing monitored) begins after column `c0` and before column `c1`.
+fn run_gap_between(s: &Session, ms: i64, c0: i64, c1: i64) -> bool {
+	let (t0, t1) = (((c0 + 1) * ms) as f64, (c1 * ms) as f64);
+	s.meta.gaps.iter().any(|(g0, _)| *g0 >= t0 && *g0 < t1)
+}
+
+/// The columns a ping's bar may extend past when the next ping is due: 10% for timing jitter, and at least as far as a
+/// cycle can be moved when it is placed among the other hosts' cycles (on starting, resuming or a change of interval; see
+/// [`crate::send_phase`]).  `per`: columns per interval.
+fn fill_slack(per: f64, ms: i64) -> i64 {
+	if per < 2.0 {
+		return 0;
 	}
+	let shift = (crate::send_phase::MAX_SHIFT.as_millis() as f64 / ms as f64).ceil().min((per / 2.0).floor());
+	(per * 0.1).ceil().max(shift) as i64
+}
+
+/// Fill-forward rule: an empty column x shows the most recent ping `back[0]` when it lies where no newer ping was due yet,
+/// and never less far than `fill_cols` (the interval set now).  When that was is judged from the spacing of the pings
+/// around the wait (within `window` of x before it, and of `back[0]` after it):
+/// - A wait that has ended (by the ping `next[0]`) is no gap if it is no longer than the spacing just before it or just
+///   after it: the interval may have changed during it.  A wait longer than both (the computer slept, or pinging was
+///   paused) is.
+/// - Still waiting (the newest ping), the bar extends by the smaller of the last two spacings, so that one long wait
+///   (a stall) does not extend the next.
+///
+/// `back` holds the last pings up to x, newest first; `next` the pings after `back[0]`, oldest first (none if a gap
+/// between runs comes first); missing ones are `NO_PING_BACK` and `NO_PING_NEXT`.
+fn fill_allows(x: i64, back: [i64; 3], next: [i64; 2], fill_cols: i64, window: i64, ms: i64) -> bool {
+	let (lo, hi) = (x - window, back[0] + window);
+	let reach = |spacing: i64| spacing - 1 + fill_slack(spacing as f64, ms);
 	let mut allow = fill_cols;
-	if gap != i64::MAX {
-		allow = allow.max(gap - 1 + if gap >= 2 { (gap as f64 * 0.1).ceil() as i64 } else { 0 });
+	if back[1] >= lo {
+		let mut before = back[0] - back[1];
+		if next[0] > hi && back[2] >= lo {
+			before = before.min(back[1] - back[2]);
+		}
+		allow = allow.max(reach(before));
 	}
-	x - p1 <= allow
+	if next[0] <= hi && next[1] <= hi {
+		allow = allow.max(reach(next[1] - next[0]));
+	}
+	x - back[0] <= allow
+}
+
+/// A missing ping for [`fill_allows`]: far outside any window, without overflowing when subtracted.
+const NO_PING_BACK: i64 = i64::MIN / 4;
+const NO_PING_NEXT: i64 = i64::MAX / 4;
+
+/// The pings around absolute column `c` for [`fill_allows`]: the last ones before it, and the ones after the last.
+fn pings_around(s: &Session, ms: i64, ttl: u8, c: i64, window: i64) -> Option<([i64; 3], [i64; 2])> {
+	let b = recent_pings(s, ms, ttl, c, window);
+	let p1 = *b.first()?;
+	let back = [p1, b.get(1).copied().unwrap_or(NO_PING_BACK), b.get(2).copied().unwrap_or(NO_PING_BACK)];
+	Some((back, next_after(s, ms, ttl, p1, window)))
+}
+
+/// The pings after absolute column `p1` (the last one before a wait) for [`fill_allows`].
+fn next_after(s: &Session, ms: i64, ttl: u8, p1: i64, window: i64) -> [i64; 2] {
+	let n = next_pings(s, ms, ttl, p1, window);
+	if n.first().is_some_and(|&n1| run_gap_between(s, ms, p1, n1)) {
+		return [NO_PING_NEXT; 2];
+	}
+	[0, 1].map(|i| n.get(i).copied().unwrap_or(NO_PING_NEXT))
 }
 
 /// Markers of a row in columns [c0, c1]: column -> 1 (hop address change), 2 (route change: of the destination's hop,
@@ -1843,8 +1923,10 @@ fn compute_columns(ctx: &ColCtx, rows: &[Row], buf: &mut [u16], x0: i32, x1: i32
 		let mut gi = 0;
 		let is_strip = row.strip > 0;
 		let markers = markers_for(s, ttl, lc + x0 as i64, lc + x1 as i64 - 1, ms);
-		// Fill-forward state: the last three non-empty columns (as view x) and the values of the last one.
+		// Fill-forward state: the last three non-empty columns (as view x) and the values of the last one, and the pings
+		// after the last one (as view x; found at the first empty column after it).
 		let (mut last_x, mut p2, mut p3) = (i64::MIN / 2, i64::MIN / 2, i64::MIN / 2);
+		let mut next: Option<[i64; 2]> = None;
 		let (mut l_n, mut l_lost, mut l_sum, mut l_max, mut l_addr, mut l_flags) = (0u16, 0u16, 0.0f64, 0u16, ADDR_NONE, 0u8);
 		{
 			let back = recent_pings(s, ms, ttl, lc + x0 as i64, ctx.max_back);
@@ -1891,6 +1973,7 @@ fn compute_columns(ctx: &ColCtx, rows: &[Row], buf: &mut [u16], x0: i32, x1: i32
 						p3 = p2;
 						p2 = last_x;
 						last_x = x;
+						next = None;
 						l_n = n;
 						l_lost = lost;
 						l_sum = sum;
@@ -1904,7 +1987,16 @@ fn compute_columns(ctx: &ColCtx, rows: &[Row], buf: &mut [u16], x0: i32, x1: i32
 							last_x = i64::MIN / 2;
 							p2 = i64::MIN / 2;
 							p3 = i64::MIN / 2;
-						} else if x - last_x <= ctx.max_back && fill_allows(x, last_x, p2, p3, ctx.fill_cols, ctx.max_back) {
+							next = None;
+						} else if x - last_x <= ctx.max_back
+							&& fill_allows(
+								x,
+								[last_x, p2, p3],
+								*next.get_or_insert_with(|| next_after(s, ms, ttl, lc + last_x, ctx.max_back).map(|n| n - lc)),
+								ctx.fill_cols,
+								ctx.max_back,
+								ms,
+							) {
 							n = l_n;
 							lost = l_lost;
 							sum = l_sum;
@@ -2020,8 +2112,33 @@ mod tests {
 
 	#[test]
 	fn fill_rule() {
-		// Pings every 4 columns: column 3 after the last is filled, 5 is not.
-		assert!(fill_allows(13, 10, 6, 2, 0, 100));
-		assert!(!fill_allows(15, 10, 6, 2, 0, 100));
+		const NB: i64 = NO_PING_BACK;
+		const NN: i64 = NO_PING_NEXT;
+		let none = [NN; 2];
+		// At 1 s per column.  Pings every 4 columns: column 4 after the last is filled (10% slack), 5 is not.
+		assert!(fill_allows(14, [10, 6, 2], none, 0, 100, 1000));
+		assert!(!fill_allows(15, [10, 6, 2], none, 0, 100, 1000));
+		// The interval went from 2 columns to 10 after the ping in column 10: the wait until 20 is no gap, judged from the
+		// pings after it, whatever the interval is now.
+		assert!(fill_allows(19, [10, 8, 6], [20, 30], 0, 100, 1000));
+		assert!(!fill_allows(19, [10, 8, 6], none, 0, 100, 1000));
+		// A few pings at the slower interval between faster ones (fast at 8, 9, 10; slow at 14, 18; fast again from 20):
+		// every wait is no gap.
+		assert!(fill_allows(13, [10, 9, 8], [14, 18], 0, 100, 1000));
+		assert!(fill_allows(17, [14, 10, 9], [18, 20], 0, 100, 1000));
+		assert!(fill_allows(19, [18, 14, 10], [20, 21], 0, 100, 1000));
+		// The newest ping after a long wait: its bar extends by the shorter spacing, not the long wait.
+		assert!(!fill_allows(43, [40, 10, 8], none, 0, 100, 1000));
+		// Paused (or the computer slept): a wait longer than the spacing on both sides is a gap.
+		assert!(!fill_allows(20, [10, 8, 6], [40, 42], 0, 100, 1000));
+		// At 100 ms per column and a 1 s interval: a cycle placed among other hosts' may come 200 ms late (2 columns).
+		assert_eq!(fill_slack(10.0, 100), 2);
+		let fill_cols = 9 + fill_slack(10.0, 100);
+		assert!(fill_allows(11, [0, NB, NB], [12, 22], fill_cols, 100, 100));
+		assert!(fill_allows(11, [0, NB, NB], [12, 22], 0, 100, 100));
+		assert!(!fill_allows(12, [0, NB, NB], none, fill_cols, 100, 100));
+		// No more than half the interval: at 4 columns per interval, 2.
+		assert_eq!(fill_slack(4.0, 100), 2);
+		assert_eq!(fill_slack(1.0, 100), 0);
 	}
 }
