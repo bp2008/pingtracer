@@ -34,6 +34,8 @@ mod frames;
 mod gui;
 mod host;
 mod hub;
+#[cfg(windows)]
+mod known_folder;
 mod legacy;
 mod local_link;
 mod log_budget;

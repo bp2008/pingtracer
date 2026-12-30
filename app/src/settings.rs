@@ -299,8 +299,14 @@ pub fn default_data_folder(exe: &Path) -> PathBuf {
 	}
 }
 
-/// The data folder everyone on the computer shares, with the service: `%ProgramData%\PingTracer` (Windows only).
+/// The data folder everyone on the computer shares, with the service: `%ProgramData%\PingTracer` (Windows only).  Windows is
+/// asked for it, as the installer does, so that the windows, the service and the installer agree whatever their environment
+/// variables say.
 pub fn shared_folder() -> PathBuf {
+	#[cfg(windows)]
+	if let Ok(root) = crate::known_folder::program_data() {
+		return root.join("PingTracer");
+	}
 	let root = std::env::var_os("ProgramData").filter(|p| !p.is_empty()).map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
 	root.join("PingTracer")
 }

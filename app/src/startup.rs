@@ -76,21 +76,15 @@ pub(crate) use platform::{new_link, text, with_com};
 mod platform {
 	use super::*;
 	use windows::Win32::System::Com::{
-		CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ,
+		CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, STGM_READ,
 	};
-	use windows::Win32::UI::Shell::{FOLDERID_Startup, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellLink};
+	use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 	use windows::core::{HSTRING, Interface, PCWSTR};
 
 	const EXT: &str = ".lnk";
 
 	pub fn system_folder() -> Result<PathBuf, String> {
-		// SAFETY: the returned string is freed with CoTaskMemFree, as the function requires.
-		unsafe {
-			let p = SHGetKnownFolderPath(&FOLDERID_Startup, KF_FLAG_DEFAULT, None).map_err(|e| format!("The startup folder is unknown: {e}"))?;
-			let s = p.to_string().unwrap_or_default();
-			CoTaskMemFree(Some(p.0 as *const _));
-			Ok(PathBuf::from(s))
-		}
+		crate::known_folder::startup().map_err(|e| format!("The startup folder is unknown: {e}"))
 	}
 
 	/// Runs `f` with COM initialized on this thread.

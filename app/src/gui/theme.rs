@@ -19,13 +19,22 @@ pub const ERROR: Color32 = Color32::from_rgb(0xff, 0x80, 0x80);
 pub const OK: Color32 = Color32::from_rgb(0x6c, 0xd0, 0x6c);
 pub const WARN: Color32 = Color32::from_rgb(0xe8, 0xc0, 0x50);
 
+/// The first of these font files that can be read.  Names without a folder are in Windows' fonts folder.
+fn read_font(candidates: &[&str]) -> Option<Vec<u8>> {
+	#[cfg(windows)]
+	let folder = crate::known_folder::fonts().unwrap_or_else(|_| r"C:\Windows\Fonts".into());
+	#[cfg(not(windows))]
+	let folder = std::path::PathBuf::new();
+	candidates.iter().find_map(|p| std::fs::read(folder.join(p)).ok())
+}
+
 /// The system's interface font as the first choice (Segoe UI on Windows; DejaVu Sans, Noto Sans or Cantarell on
 /// Linux), egui's built-in fonts after it, and fonts found on the system for any other character (eframe's
 /// `system_fonts` feature).
 pub fn install_fonts(ctx: &egui::Context) {
 	let mut fonts = FontDefinitions::default();
 	let candidates: &[&str] = if cfg!(windows) {
-		&["C:\\Windows\\Fonts\\segoeui.ttf"]
+		&["segoeui.ttf"]
 	} else {
 		&[
 			"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -36,7 +45,7 @@ pub fn install_fonts(ctx: &egui::Context) {
 			"/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
 		]
 	};
-	if let Some(bytes) = candidates.iter().find_map(|p| std::fs::read(p).ok()) {
+	if let Some(bytes) = read_font(candidates) {
 		// Segoe UI's ascent makes room for accents above the capitals, so text centered on its line box sits visibly
 		// low (in buttons, beside icons and dots): lift it by that much.
 		let tweak = egui::FontTweak { y_offset_factor: -CAP_DROP, ..Default::default() };
@@ -47,7 +56,7 @@ pub fn install_fonts(ctx: &egui::Context) {
 	}
 	// The log's font, as the browser interface's (`Consolas, monospace`): narrower and shorter than egui's own.
 	let mono: &[&str] = if cfg!(windows) {
-		&["C:\\Windows\\Fonts\\consola.ttf"]
+		&["consola.ttf"]
 	} else {
 		&[
 			"/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
@@ -55,7 +64,7 @@ pub fn install_fonts(ctx: &egui::Context) {
 			"/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
 		]
 	};
-	if let Some(bytes) = mono.iter().find_map(|p| std::fs::read(p).ok()) {
+	if let Some(bytes) = read_font(mono) {
 		fonts.font_data.insert("system-mono".into(), Arc::new(FontData::from_owned(bytes)));
 		if let Some(list) = fonts.families.get_mut(&FontFamily::Monospace) {
 			list.insert(0, "system-mono".into());
