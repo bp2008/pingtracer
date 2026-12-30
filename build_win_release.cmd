@@ -2,6 +2,8 @@
 rem Builds PingTracer for Windows x64: Releases\windows-x64\PingTracer.exe, one file with the user interface inside,
 rem and the zip to publish, Releases\<version>\PingTracer-<version>-windows-x64-portable.zip.  The program in the zip is the
 rem same file named PingTracer-Portable.exe: "portable" in its name makes it keep its data beside itself.
+rem If Inno Setup 6 (https://jrsoftware.org/isinfo.php) is installed, also makes the installer,
+rem Releases\<version>\PingTracer-<version>-windows-x64-setup.exe, from installer\PingTracer.iss.
 rem
 rem Needs Rust (https://rustup.rs, with the Visual Studio C++ build tools it asks for) and Node.js (https://nodejs.org).
 rem The finished program needs only OpenGL 2 or newer, which every Windows 10 and 11 graphics driver has.
@@ -67,6 +69,19 @@ set STEP=Copying the build to %INTER%
 if not exist "%INTER%" mkdir "%INTER%"
 copy /y "app\target\%TARGET%\release\PingTracer.exe" "%INTER%\PingTracer-intermediate.exe" >nul || goto :fail
 
+set STEP=Building the installer
+rem (In variables, since "(x86)" in a path would end a parenthesized block.)
+set ISCC=
+for %%d in ("%ProgramFiles(x86)%" "%ProgramFiles%" "%LOCALAPPDATA%\Programs") do if exist "%%~d\Inno Setup 6\ISCC.exe" set "ISCC=%%~d\Inno Setup 6\ISCC.exe"
+set SETUP=PingTracer-%VERSION%-windows-x64-setup
+echo.
+if not defined ISCC echo === No installer: Inno Setup 6 is not installed (https://jrsoftware.org/isinfo.php) ===
+if not defined ISCC goto :finish
+echo === Building the installer ===
+"%ISCC%" /Qp "/DAppVersion=%VERSION%" "/DSourceExe=%CD%\%INTER%\PingTracer-intermediate.exe" "/DOutputDir=%CD%\Releases\%VERSION%" "/DOutputName=%SETUP%" installer\PingTracer.iss || goto :fail
+echo Releases\%VERSION%\%SETUP%.exe
+
+:finish
 rem Makes the zip (from the intermediate file), copies the program to %OUT% and shows how it went: exit code 0 done,
 rem 2 built but not copied (in use), 1 failed.
 echo.

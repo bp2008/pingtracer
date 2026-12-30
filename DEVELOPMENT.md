@@ -18,7 +18,9 @@ Not ported yet: https for the web interface, installing the background service o
 
 ### Data folder
 
-PingTracer 3 keeps its data in a `pt3` folder inside the data folder of PingTracer 1.x and 2.x (`%APPDATA%\PingTracer\pt3`), so that the older versions, which save `settings.cfg` and `hosts.cfg` in their own format and take no lock, can still be used beside it.  On the first run, PingTracer 3 copies the older versions' `settings.cfg` and `hosts.cfg` (leaving them as they were) and converts the copies: host history becomes configurations, and ping rates become intervals.  Graph data that development builds of PingTracer 3 saved in the older folder (`data`) is moved.
+On Windows, PingTracer 3 keeps its data in `%ProgramData%\PingTracer`, which everyone on the computer shares and may change, since its settings are for the whole computer.  Elsewhere it is `PingTracer/pt3` in the platform's configuration directory.  Up to 3.0.0-dev6 it was `%APPDATA%\PingTracer\pt3` on Windows; `data_move.rs` moves that, when a window starts or the installer updates the service.  It stays in use while another PingTracer uses it.
+
+PingTracer 1.x and 2.x can still be used beside it: they keep their files in `%APPDATA%\PingTracer`.  On the first run, PingTracer 3 copies the older versions' `settings.cfg` and `hosts.cfg` (leaving them as they were) and converts the copies: host history becomes configurations, and ping rates become intervals.  Graph data that development builds of PingTracer 3 saved in the older folder (`data`) is moved.
 
 The portable version is the same executable with "portable" in its file name, such as `PingTracer-Portable.exe`.  Its data folder is the `pt3` folder beside the executable, however it is started, and it imports from PingTracer 1.x and 2.x if their `settings.cfg` is beside the executable.  Without that word in the name, nothing beside the executable or in the current directory matters.  (Up to 3.0.0-dev6, the current directory decided: a `pt3` folder or an older version's `settings.cfg` there.  To keep using such a folder, put the portable executable next to its `pt3` folder.)  `--data "folder"` overrides both.
 
@@ -26,7 +28,7 @@ The portable version is the same executable with "portable" in its file name, su
 
 PingTracer also serves its user interface to browsers, at `http://localhost:8010/` by default.  **Web interface & service** in PingTracer's main menu shows the address and sets the port and the network access: only this computer by default, or all network interfaces, or particular network adapters.  The web interface has no password, so the dialog warns to only allow access from networks you trust.  Only PingTracer's own window can change these settings, never a browser.
 
-The same dialog installs PingTracer as a **Windows service**, which monitors from the moment the computer starts, whether or not anyone is signed in, and restarts by itself if it fails.  While a PingTracer window is monitoring, the service waits, and it takes over when that window closes; windows opened while the service monitors are its clients and work as before.  The service runs the executable from where it was when installed, with the data folder of the person who installed it.  Installing, uninstalling and moving the service need administrator rights (a UAC prompt); that person may start and stop it without one, for example to replace `PingTracer.exe` with a new version.  When the service runs a different copy of PingTracer than the window's, the dialog offers to move the service to the window's copy.
+The same dialog installs PingTracer as a **Windows service**, which monitors from the moment the computer starts, whether or not anyone is signed in, and restarts by itself if it fails.  While a PingTracer window is monitoring, the service waits, and it takes over when that window closes; windows opened while the service monitors are its clients and work as before.  The service runs the executable from where it was when installed, with the data folder of the window that installed it.  It runs as its own account, `NT SERVICE\PingTracer`, which has few rights (up to 3.0.0-dev6 it was LocalSystem); installing gives that account access to the data folder and the executable, and puts it in the Performance Log Users group, which seeing a program's UDP traffic needs.  Windows makes it a small profile folder in `C:\Windows\ServiceProfiles`, which it keeps open until the computer restarts, so uninstalling usually leaves that.  The portable version cannot be installed as a service.  Installing, uninstalling and moving the service need administrator rights (a UAC prompt); that person may start and stop it without one, for example to replace `PingTracer.exe` with a new version.  When the service runs a different copy of PingTracer than the window's, the dialog offers to move the service to the window's copy.
 
 The service is the same executable started with `--service`.  Run that way from a terminal (on any platform), PingTracer runs without a window until Ctrl+C, and windows for the same data folder connect to it.
 
@@ -63,6 +65,12 @@ The version is in `app/Cargo.toml` (only there), and may have a pre-release part
 
 Besides the executable, each release build script zips it as `Releases/<version>/PingTracer-<version>-<platform>.zip`, so that a release's folder collects every platform's zip, ready to upload to the GitHub release.  The Windows zip is the portable version, with the program named `PingTracer-Portable.exe`.  The platforms are named `windows-x64-portable` and `linux-x64-desktop` (or `linux-arm64-desktop`); a build for macOS would be `macos-arm64`, and one without a window for servers `linux-x64-headless`.  Releases are tagged with the bare version (`3.0.0-a1`, no `v`) and titled `PingTracer <version>`.
 
+### The Windows installer
+
+`installer/PingTracer.iss` is compiled by `build_win_release.cmd` if Inno Setup 6.3 or newer is installed (`winget install JRSoftware.InnoSetup`), to `Releases/<version>/PingTracer-<version>-windows-x64-setup.exe`.  It installs in Program Files and has one page, which shows the installed version and the new one.
+
+What an update needs is in `update.rs`, run by the installer: `--prepare-update` closes the windows and stops the service, `--finish-update` updates the service and starts it if it ran, and `--reopen-windows` opens the windows again.  Each window writes its position, size, view and layout to `%ProgramData%\PingTracer\update` as it closes, for the one opened in its place.  These commands affect every PingTracer window that uses the usual data folder, so try them in Windows Sandbox, not beside a PingTracer you use.
+
 ### Working on the user interface
 
 The window: `cargo run -- --data <a scratch folder> --port 8061 -h sim:demo -s` in `app/` builds and opens it with a simulated host (or `build_win_debug.cmd`).  `cargo test` runs the tests.
@@ -97,6 +105,8 @@ In `app/src/`:
 | `startup.rs` | Startup shortcuts (the Startup folder on Windows, autostart entries on Linux) |
 | `web_server.rs` | The embedded web server: the user interface's files, its WebSocket, and where it listens |
 | `service.rs` | The Windows service: running as one, and installing, controlling and moving it |
+| `data_move.rs`, `legacy.rs` | Moving the data folder of earlier versions of PingTracer 3, and importing from 1.x and 2.x |
+| `update.rs` | What the installer and the uninstaller run: closing and reopening windows and the service, and removing everything |
 | `local_link.rs` | The named pipe (Unix socket elsewhere) through which a window is the client of the PingTracer that monitors |
 | `net_interfaces.rs` | Network adapters and their addresses, for the web interface's network access |
 | `hub.rs` | Runs configurations and serves the user interface: channels, session feeds, every client action |

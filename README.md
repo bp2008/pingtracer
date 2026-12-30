@@ -8,11 +8,18 @@ Ping Tracer watches your internet connection and shows you where problems come f
 
 ## Download and run
 
-Download the latest version from the [Releases page](https://github.com/bp2008/pingtracer/releases).  Each zip file there holds a single program file for one system, such as `windows-x64-portable` for 64-bit Windows; there is nothing to install: extract the program to a folder of your own and run it.  Create a configuration with the website or server you want to watch, start it, and leave PingTracer running in the background.
+Download the latest version from the [Releases page](https://github.com/bp2008/pingtracer/releases).  For Windows there is an installer (`windows-x64-setup.exe`), and a portable version that needs no installation.  Each zip file holds a single program file for one system, such as `windows-x64-portable` for 64-bit Windows: extract the program to a folder of your own and run it.  Create a configuration with the website or server you want to watch, start it, and leave PingTracer running in the background.
 
 PingTracer runs on Windows 10 and 11, and on Linux.  If you used PingTracer 2, version 3 brings in your saved hosts the first time it runs.
 
-The portable Windows version, `PingTracer-Portable.exe`, keeps its settings, graph data and logs in a `pt3` folder beside the program, so you can move the two together, and deleting them removes everything (first remove any startup shortcuts and the Windows service, if you added them in PingTracer).  It brings in PingTracer 2's hosts only if you put it in the folder with PingTracer 2's `settings.cfg`.  The word "portable" in the program's name is what makes it portable, so keep it if you rename the file.
+To update an installed PingTracer, run the new installer.  It closes open PingTracer windows and the Windows service, and brings them back when it is done; it can also go back to an older version.  Settings, graph data and logs are in `C:\ProgramData\PingTracer`, shared by everyone who uses the computer.  Uninstalling asks whether to delete them too.
+
+The portable Windows version, `PingTracer-Portable.exe`, keeps its settings, graph data and logs in a `pt3` folder beside the program, so you can move the two together, and deleting them removes everything (first remove any startup shortcuts, if you added them in PingTracer).  It brings in PingTracer 2's hosts only if you put it in the folder with PingTracer 2's `settings.cfg`.  The word "portable" in the program's name is what makes it portable, so keep it if you rename the file.
+
+### Silent installation
+
+- Install or update: `PingTracer-<version>-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`
+- Uninstall: `"C:\Program Files\PingTracer\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`.  This keeps settings, graph data and logs; add `/DELETEDATA` to delete them.
 
 ## Reading the graphs
 
@@ -36,7 +43,7 @@ These are optional, for opening PingTracer a particular way from a shortcut or s
 - `-l x,y,w,h` (or `--location`): the window's position and size on the screen, in pixels.  Width and height are optional.
 - `-s` (or `--start`): start monitoring the configurations shown.
 - `-m` (or `--graphs-only`): show only the graphs: no title bar, menus or toolbars.
-- `--data "folder"`: keep settings and graph data in this folder instead of the usual one (`%APPDATA%\PingTracer\pt3`, or `pt3` beside a portable program).
+- `--data "folder"`: keep settings and graph data in this folder instead of the usual one (`C:\ProgramData\PingTracer` on Windows, or `pt3` beside a portable program).
 - `--port N`: serve the web interface on this port, without saving it.
 - `--service`: run without a window, monitoring in the background until stopped.
 - `--install-service`, `--uninstall-service`, `--start-service`, `--stop-service`, `--migrate-service`: install or control the Windows service, then exit.  These need administrator rights.
