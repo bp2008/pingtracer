@@ -1,5 +1,5 @@
-//! The first run of PingTracer 3 in its `pt3` folder (see [`settings::PT3_FOLDER`]): imports from the data folder of
-//! PingTracer 1.x and 2.x around it.
+//! The first run of PingTracer 3 in its data folder: imports from the data folder of PingTracer 1.x and 2.x (the one around
+//! a `pt3` folder, see [`settings::PT3_FOLDER`], or the person's `%APPDATA%\PingTracer` for the shared folder).
 //!
 //! settings.cfg and hosts.cfg are copied, and the older versions' files are left as they were, so that 1.x and 2.x keep
 //! working beside PingTracer 3.  The copies are then converted as usual (1.x host history to configurations, 2.x ping
@@ -13,10 +13,11 @@ use crate::{logger, settings, storage};
 use std::fs;
 use std::path::Path;
 
-/// Imports from the older versions' folder if `folder` is PingTracer 3's folder inside one and has neither settings nor
+/// Imports from the older versions' folder if `folder` has one (see [`settings::legacy_folder`]) and has neither settings nor
 /// configurations yet.  Call while holding `folder`'s instance lock, before loading the settings.
 pub fn import(folder: &Path) {
 	let Some(legacy) = settings::legacy_folder(folder) else { return };
+	let legacy = legacy.as_path();
 	if folder.join("settings.cfg").exists() || folder.join("hosts.cfg").exists() {
 		return;
 	}
@@ -34,6 +35,11 @@ pub fn import(folder: &Path) {
 	}
 	if !imported.is_empty() && move_data(legacy, folder) {
 		imported.push("data");
+		if settings::is_shared_folder(folder) {
+			if let Err(e) = crate::data_move::reset_permissions(folder) {
+				logger::debug("Unable to set the permissions of the imported files", e);
+			}
+		}
 	}
 	if !imported.is_empty() {
 		logger::info(format!("Imported {} from \"{}\" (PingTracer's earlier data folder).", imported.join(", "), legacy.display()));
@@ -194,7 +200,7 @@ mod tests {
 		fs::write(dir.join("settings.cfg"), "<Settings />").unwrap();
 		fs::create_dir_all(dir.join(settings::PT3_FOLDER)).unwrap();
 		let usual = settings::default_data_folder(&dir.join("PingTracer.exe"));
-		assert!(usual.ends_with(Path::new("PingTracer").join(settings::PT3_FOLDER)) && !usual.starts_with(&dir));
+		assert_eq!(usual, if cfg!(windows) { settings::shared_folder() } else { settings::per_user_folder() });
 		for name in ["PingTracer-Portable.exe", "pingtracer-portable", "PingTracer-Portable (1).exe", "PORTABLE.EXE"] {
 			assert_eq!(settings::default_data_folder(&dir.join(name)), dir.join(settings::PT3_FOLDER), "{name}");
 		}

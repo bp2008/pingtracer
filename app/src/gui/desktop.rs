@@ -212,11 +212,13 @@ impl ServerDialog {
 					if ui.add_enabled(idle, dialog_btn("Uninstall…")).clicked() {
 						command = Some(("uninstall", "Uninstalling…"));
 					}
-				} else if supported && state == "notInstalled" && ui.add_enabled(idle, dialog_btn("Install…")).on_hover_text("Run PingTracer as a Windows service, so it keeps monitoring when nobody is signed in and starts with the computer.").clicked() {
+				} else if supported && state == "notInstalled" && svc["portable"] != true && ui.add_enabled(idle, dialog_btn("Install…")).on_hover_text("Run PingTracer as a Windows service, so it keeps monitoring when nobody is signed in and starts with the computer.").clicked() {
 					command = Some(("install", "Installing…"));
 				}
 			});
-			let help = if supported && state == "notInstalled" {
+			let help = if supported && state == "notInstalled" && svc["portable"] == true {
+				Some("The portable version cannot be a Windows service. To monitor when nobody is signed in, install PingTracer with its installer.".to_string())
+			} else if supported && state == "notInstalled" {
 				Some("Install PingTracer as a Windows service to keep monitoring when no PingTracer window is open and when nobody is signed in, from the moment the computer starts. PingTracer windows then show the service's graphs, just as now.".to_string())
 			} else if ours {
 				let now = if client && model.headless {
@@ -233,7 +235,15 @@ impl ServerDialog {
 			if let Some(h) = help {
 				ui.add(egui::Label::new(RichText::new(h).size(11.0).color(theme::HELP)).wrap());
 			}
-			if ours && svc["exeMatches"] == false && svc["exe"].is_string() {
+			if ours && svc["exeMatches"] == true && svc["oldAccount"] == true {
+				egui::Frame::new().fill(Color32::from_rgb(0x2a, 0x24, 0x10)).inner_margin(8).corner_radius(4).show(ui, |ui| {
+					ui.add(egui::Label::new("An earlier version installed the service with full rights to this computer, which it does not need. Updating it gives it an account of its own, with few rights.").wrap());
+					if ui.add_enabled(self.busy.is_none(), dialog_btn("Update the service…")).clicked() {
+						command = Some(("migrate", "Updating…"));
+					}
+				});
+			}
+			if ours && svc["exeMatches"] == false && svc["exe"].is_string() && svc["portable"] != true {
 				egui::Frame::new().fill(Color32::from_rgb(0x2a, 0x24, 0x10)).inner_margin(8).corner_radius(4).show(ui, |ui| {
 					ui.label("The service runs a different copy of PingTracer:");
 					ui.monospace(svc["exe"].as_str().unwrap_or(""));

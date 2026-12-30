@@ -80,7 +80,7 @@ pub fn run(host: Arc<Host>, saved: Option<WindowParams>) -> Outcome {
 			_ => format!("{name} - {}", host.options.hosts.iter().map(|h| h.name.as_str()).collect::<Vec<_>>().join(", ")),
 		}
 	};
-	let graphs_only = host.options.graphs_only || host.restore.as_ref().is_some_and(|r| r.graphs_only);
+	let graphs_only = (host.options.graphs_only && !host.is_reopened) || host.restore.as_ref().is_some_and(|r| r.graphs_only);
 	let mut viewport = egui::ViewportBuilder::default()
 		.with_title(&title)
 		.with_app_id("pingtracer")
@@ -90,8 +90,9 @@ pub fn run(host: Arc<Host>, saved: Option<WindowParams>) -> Outcome {
 		.with_icon(icon());
 	let mut placed = false;
 	// Where the first frames put the window, and whether they maximize it (see App::place_window).
-	let mut opening = Opening { place: host.options.location, maximize: false };
-	if host.options.location.is_none() {
+	let location = host.options.location.filter(|_| !host.is_reopened);
+	let mut opening = Opening { place: location, maximize: false };
+	if location.is_none() {
 		let maximized = host.restore.as_ref().is_some_and(|r| r.maximized);
 		let monitors = crate::window_frame::monitors();
 		if let Some(p) = saved {
@@ -233,7 +234,7 @@ impl App {
 			view: View::Overview,
 			history: ViewHistory::default(),
 			root: saved_layout.unwrap_or_else(|| Node::pane(None)),
-			persist_layout: true,
+			persist_layout: host.options.hosts.is_empty(),
 			layout_is_new,
 			panes: HashMap::new(),
 			single: (Pane { id: layout::new_id(), guid: None, file: None }, PaneState::default()),
@@ -245,7 +246,7 @@ impl App {
 			server: None,
 			startup: None,
 			hwnd: 0,
-			pending_options: !host.options.hosts.is_empty(),
+			pending_options: !host.options.hosts.is_empty() && !host.is_reopened,
 			wanted: Vec::new(),
 			last_state: None,
 			state_check: Instant::now(),

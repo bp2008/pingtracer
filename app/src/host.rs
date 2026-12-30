@@ -177,6 +177,9 @@ pub struct Host {
 	/// What the window showed when the PingTracer that monitored last closed, for the window to show again (only in a
 	/// window opened without arguments that say what to show).
 	pub restore: Option<WindowState>,
+	/// This window replaces one that was closed for an update: `restore`, and the position it was given, count for more than
+	/// the arguments that window was once opened with.
+	pub is_reopened: bool,
 	/// What the window shows now, saved when it closes.
 	pub page_state: Mutex<Option<PageState>>,
 	/// The window's visible bounds right now (physical pixels), for shortcuts that open a window in the same place.
@@ -184,7 +187,7 @@ pub struct Host {
 }
 
 impl Host {
-	pub fn new(files: Arc<WebFiles>, port: Option<u16>, backend: Backend, options: WindowOptions, data_args: Vec<String>, restore: Option<WindowState>) -> Arc<Host> {
+	pub fn new(files: Arc<WebFiles>, port: Option<u16>, backend: Backend, options: WindowOptions, data_args: Vec<String>, restore: Option<WindowState>, is_reopened: bool) -> Arc<Host> {
 		Arc::new(Host {
 			files,
 			port,
@@ -198,6 +201,7 @@ impl Host {
 			options,
 			data_args,
 			restore,
+			is_reopened,
 			page_state: Mutex::new(None),
 			visible_rect: Mutex::new(None),
 		})
@@ -363,6 +367,8 @@ impl Host {
 			"startupSupported": cfg!(any(windows, target_os = "linux")),
 			"service": {
 				"supported": service::is_supported(),
+				"portable": settings::is_portable(Path::new(&this_exe)),
+				"oldAccount": info.old_account,
 				"state": info.state.json_name(),
 				// Installed for this window's data folder.
 				"ours": ours,
@@ -415,6 +421,11 @@ impl Host {
 		let mut args = self.data_args.clone();
 		args.extend(options.to_args());
 		(window_args::join(&args), this_exe(), exe_folder())
+	}
+
+	/// What the window shows now, if it has said so yet.
+	pub fn shown_state(&self) -> Option<WindowState> {
+		lock(&self.page_state).as_ref().map(|p| p.state.clone())
 	}
 
 	/// Called when the window has closed: saves where it was and what it showed (for the next window opened without

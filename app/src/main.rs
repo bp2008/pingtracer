@@ -11,6 +11,7 @@
 //! - `--service`: without a window, as the Windows service (see service.rs), or in a terminal until Ctrl+C.  No window
 //!   is ever created in this mode.  It waits for the lock, then monitors until it is stopped.
 //! - One of [`service::COMMANDS`]: installs or controls the service, and exits.  The window runs these elevated.
+//!   Or one of [`update::COMMANDS`], for the installer.
 //!
 //! An executable with "portable" in its name keeps its data in a folder beside itself (see settings::is_portable).
 //!
@@ -26,6 +27,7 @@
 mod client;
 mod clock;
 mod configs;
+mod data_move;
 mod dns;
 mod event_log;
 mod frames;
@@ -47,6 +49,7 @@ mod service;
 mod settings;
 mod startup;
 mod storage;
+mod update;
 mod web_server;
 mod window_args;
 mod window_frame;
@@ -66,6 +69,10 @@ struct Args {
 	data_folder: Option<String>,
 	service: bool,
 	command: Option<String>,
+	/// One of [`update::COMMANDS`], and the arguments after it.
+	update: Option<(String, Vec<String>)>,
+	/// The file that describes the window this one replaces after an update (see update.rs).
+	reopened: Option<String>,
 	port: Option<u16>,
 	user_sid: Option<String>,
 	/// What the window shows, where and how (see window_args.rs).
@@ -75,7 +82,7 @@ struct Args {
 }
 
 fn parse_args() -> Args {
-	let mut args = Args { data_folder: None, service: false, command: None, port: None, user_sid: None, window: WindowOptions::default(), window_errors: Vec::new() };
+	let mut args = Args { data_folder: None, service: false, command: None, update: None, reopened: None, port: None, user_sid: None, window: WindowOptions::default(), window_errors: Vec::new() };
 	let mut window = WindowArgsParser::default();
 	let mut it = std::env::args().skip(1);
 	while let Some(a) = it.next() {
@@ -85,6 +92,10 @@ fn parse_args() -> Args {
 			args.data_folder = it.next();
 		} else if let Some(v) = name.strip_prefix("data=") {
 			args.data_folder = Some(a[a.len() - v.len()..].to_string());
+		} else if update::COMMANDS.contains(&lower.as_str()) {
+			args.update = Some((lower, it.by_ref().collect()));
+		} else if name == update::REOPENED {
+			args.reopened = it.next();
 		} else if window.take(name, &mut it) {
 		} else if name == "service" || lower == "svc" {
 			args.service = true;
@@ -195,10 +206,28 @@ async fn wait_for_stop_signal() {
 
 fn main() {
 	let args = parse_args();
-	let folder = settings::init_data_folder(args.data_folder.as_deref());
-	let created = std::fs::create_dir_all(folder);
+	// Before the data folder is chosen, which may move it.
+	if let Some((command, rest)) = &args.update {
+		std::process::exit(update::run_command(command, rest));
+	}
+	let exe = host::this_exe();
+	let portable = settings::is_portable(Path::new(&exe));
+	let mut messages = Vec::new();
+	let folder = if cfg!(windows) && args.data_folder.is_none() && !portable {
+		// The shared folder, moving the data there from where earlier versions kept it.
+		let old = settings::per_user_folder();
+		let (folder, m) = data_move::choose(&old, &settings::shared_folder(), || service::query().is_for(&old));
+		messages = m;
+		settings::init_data_folder(Some(&folder.to_string_lossy()))
+	} else {
+		settings::init_data_folder(args.data_folder.as_deref())
+	};
+	let created = if settings::is_shared_folder(folder) { data_move::create_shared(folder) } else { std::fs::create_dir_all(folder) };
 	logger::init(&folder.join("Logs"));
 	logger::log_panics();
+	for m in messages {
+		logger::info(m);
+	}
 
 	if let Some(command) = &args.command {
 		std::process::exit(service::run_command(command, folder, args.user_sid.as_deref()));
@@ -212,9 +241,8 @@ fn main() {
 		return;
 	}
 
-	let exe = host::this_exe();
 	// The portable version may have been put where only administrators can write, such as Program Files.
-	if args.data_folder.is_none() && settings::is_portable(Path::new(&exe)) {
+	if args.data_folder.is_none() && portable {
 		if let Err(e) = created.and_then(|_| can_write(folder)) {
 			show_error(&format!(
 				"This portable version of PingTracer keeps its data beside the program, but cannot write there.  Move the program to a \
@@ -250,19 +278,29 @@ fn main() {
 	};
 
 	// Shortcuts must say which data folder to use, unless it is the one this executable uses by default.
-	let data_args = match std::env::current_exe() {
-		Ok(p) if service::same_path(&settings::default_data_folder(&p).to_string_lossy(), &folder.to_string_lossy()) => Vec::new(),
-		_ => vec!["--data".to_string(), service::native_folder_path(folder)],
+	// (The per-user folder only stays in use until it can be moved.)
+	let is_folder = |f: &Path| service::same_path(&f.to_string_lossy(), &folder.to_string_lossy());
+	let data_args = if is_folder(&settings::default_data_folder(Path::new(&exe))) || (!portable && is_folder(&settings::per_user_folder())) {
+		Vec::new()
+	} else {
+		vec!["--data".to_string(), service::native_folder_path(folder)]
 	};
 	// Read only: a client does not write the settings file (the PingTracer that monitors does).
 	let saved = Settings::load();
 	let options: WindowOptions = args.window.clone();
 	// A window whose arguments say what to show, or how, shows that instead of what the last one showed.
+	let reopened = args.reopened.as_deref().and_then(update::reopened);
+	let is_reopened = reopened.as_ref().is_some_and(|r| r.state.is_some());
 	let restore = if options.hosts.is_empty() && options.location.is_none() && !options.graphs_only { saved.app_window_state.clone() } else { None };
-	let host = Host::new(files, args.port, backend, options, data_args, restore);
+	let (restore, position) = match reopened {
+		Some(r) if is_reopened => (r.state, r.params.or(saved.app_window)),
+		_ => (restore, saved.app_window),
+	};
+	let host = Host::new(files, args.port, backend, options, data_args, restore, is_reopened);
 	host.supervise();
 
-	let outcome = gui::run(Arc::clone(&host), saved.app_window);
+	let outcome = gui::run(Arc::clone(&host), position);
+	update::window_closed(host.shown_state(), outcome.params, outcome.maximized);
 	// A client placed by its arguments does not save its position (that is for the window opened without them).  The
 	// PingTracer that monitors always does.
 	let save_position = host.options.location.is_none();

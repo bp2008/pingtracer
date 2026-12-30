@@ -2,9 +2,15 @@
 //! whether or not anyone is signed in.  A Windows service on Windows; elsewhere (not yet installable) the same mode runs
 //! with `--service` in a terminal or under systemd.
 //!
-//! The service runs this executable with `--service --data "<data folder>"`, so it uses the data folder of the person who
-//! installed it (their settings, configurations and graph data), the same command line the .NET build's service uses.  A
-//! window started for that data folder then connects to the service (see local_link.rs) instead of monitoring by itself.
+//! The service runs this executable with `--service --data "<data folder>"`, the same command line the .NET build's service
+//! uses.  A window started for that data folder then connects to the service (see local_link.rs) instead of monitoring by
+//! itself.
+//!
+//! It runs as its own virtual account, [`ACCOUNT`]: Windows manages it (it has no password), and it may do little more
+//! than an ordinary user, so a flaw in PingTracer, or someone who changes its files or settings, does not get control of
+//! the computer.  (Up to 3.0.0-dev6 it ran as LocalSystem, which may do anything.)  Installing gives the account what it
+//! needs: access to the data folder and the executable, and membership of the Performance Log Users group, to see which
+//! remote hosts a program communicates with (see process_net/).
 //!
 //! Installing, uninstalling and moving the service to another executable need administrator rights: the window runs a
 //! copy of PingTracer elevated (a UAC prompt) with one of the [`COMMANDS`].  The person who installs it may start and stop
@@ -16,12 +22,15 @@
 use crate::logger;
 
 pub const SERVICE_NAME: &str = "PingTracer";
+/// The account the service runs as: the virtual account that Windows has for every service.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const ACCOUNT: &str = r"NT SERVICE\PingTracer";
 
 pub const INSTALL: &str = "--install-service";
 pub const UNINSTALL: &str = "--uninstall-service";
 pub const START: &str = "--start-service";
 pub const STOP: &str = "--stop-service";
-/// Points the service at this executable (keeping its data folder), and restarts it.
+/// Points the service at this executable, updates its account and data folder to this version's, and restarts it.
 pub const MIGRATE: &str = "--migrate-service";
 /// Command line arguments that perform a service operation and exit.
 pub const COMMANDS: [&str; 5] = [INSTALL, UNINSTALL, START, STOP, MIGRATE];
@@ -57,11 +66,13 @@ pub struct ServiceInfo {
 	pub data_folder: Option<String>,
 	/// True if this process may start and stop it without administrator rights.
 	pub can_control: bool,
+	/// True if it runs as another account than [`ACCOUNT`], as earlier versions installed it.
+	pub old_account: bool,
 }
 
 impl ServiceInfo {
 	fn not_installed() -> ServiceInfo {
-		ServiceInfo { state: State::NotInstalled, exe: None, data_folder: None, can_control: false }
+		ServiceInfo { state: State::NotInstalled, exe: None, data_folder: None, can_control: false, old_account: false }
 	}
 
 	/// True if the service is installed for this data folder (so the data folder belongs to it).
@@ -98,6 +109,13 @@ pub fn native_folder_path(folder: &std::path::Path) -> String {
 		}
 	}
 	s
+}
+
+/// True if `folder` is where versions up to 3.0.0-dev6 kept a person's data: `...\AppData\Roaming\PingTracer\pt3`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_per_user_folder(folder: &str) -> bool {
+	let f = folder.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+	f.ends_with(r"\appdata\roaming\pingtracer\pt3") || same_path(folder, &crate::settings::per_user_folder().to_string_lossy())
 }
 
 /// Quotes a command line argument for the Windows C runtime's parsing rules.
@@ -142,6 +160,12 @@ fn parse_command_line(cmd: &str) -> (Option<String>, Option<String>) {
 		if let Some(q) = rest.strip_prefix('"') { q.split('"').next() } else { rest.split_whitespace().next() }.map(str::to_string)
 	});
 	(exe.filter(|e| !e.is_empty()), data.filter(|d| !d.is_empty()))
+}
+
+/// The value of `--data` on a command line of PingTracer's.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn data_folder_of(command_line: &str) -> Option<String> {
+	parse_command_line(command_line).1
 }
 
 pub use platform::*;
@@ -248,7 +272,8 @@ mod platform {
 		}
 	}
 
-	fn binary_path(service: &Handle) -> io::Result<String> {
+	/// The service's command line and account.
+	fn config(service: &Handle) -> io::Result<(String, String)> {
 		let mut needed = 0u32;
 		// SAFETY: asks for the size first.
 		unsafe { QueryServiceConfigW(service.0, std::ptr::null_mut(), 0, &mut needed) };
@@ -259,7 +284,8 @@ mod platform {
 			return Err(io::Error::last_os_error());
 		}
 		// SAFETY: the function filled in the structure at the start of the buffer.
-		Ok(unsafe { from_wide((*(buf.as_ptr() as *const QUERY_SERVICE_CONFIGW)).lpBinaryPathName) })
+		let c = unsafe { &*(buf.as_ptr() as *const QUERY_SERVICE_CONFIGW) };
+		Ok(unsafe { (from_wide(c.lpBinaryPathName), from_wide(c.lpServiceStartName)) })
 	}
 
 	/// The state of the service, the executable it runs and the data folder it was installed with.  Cheap enough to call
@@ -271,9 +297,10 @@ mod platform {
 				return Ok(ServiceInfo::not_installed());
 			};
 			let state = state_from(status_of(&service)?.dwCurrentState);
-			let (exe, data_folder) = parse_command_line(&binary_path(&service)?);
+			let (command_line, account) = config(&service)?;
+			let (exe, data_folder) = parse_command_line(&command_line);
 			let can_control = open_service(&manager, SERVICE_START | SERVICE_STOP).ok().flatten().is_some();
-			Ok(ServiceInfo { state, exe, data_folder, can_control })
+			Ok(ServiceInfo { state, exe, data_folder, can_control, old_account: !account.eq_ignore_ascii_case(ACCOUNT) })
 		})();
 		result.unwrap_or_else(|e| {
 			logger::debug("Unable to get the state of the background service", e);
@@ -297,6 +324,7 @@ mod platform {
 
 	/// Stops the service and waits until it has stopped.
 	fn stop(manager: &Handle) -> io::Result<()> {
+		// (Its process ends a moment after the service has stopped.)
 		let Some(service) = open_service(manager, SERVICE_STOP | SERVICE_QUERY_STATUS)? else { return Ok(()) };
 		let st = status_of(&service)?;
 		if st.dwCurrentState == SERVICE_STOPPED {
@@ -357,7 +385,7 @@ mod platform {
 				UNINSTALL => uninstall(),
 				START => start(&open_manager(SC_MANAGER_CONNECT)?),
 				STOP => stop(&open_manager(SC_MANAGER_CONNECT)?),
-				MIGRATE => migrate(user_sid),
+				MIGRATE => update(user_sid, true, false),
 				_ => Err(io::Error::other(format!("Unknown command {command}"))),
 			}
 		})();
@@ -384,6 +412,9 @@ mod platform {
 	}
 
 	fn install(data_folder: &std::path::Path, user_sid: Option<&str>) -> io::Result<()> {
+		if crate::settings::is_portable(std::path::Path::new(&this_exe()?)) {
+			return Err(io::Error::other("The portable version of PingTracer cannot be a service, as the service would stop working when its folder is moved.  Install PingTracer with its installer instead."));
+		}
 		let manager = open_manager(SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT)?;
 		if open_service(&manager, SERVICE_QUERY_STATUS)?.is_some() {
 			return Err(io::Error::other("The PingTracer service is already installed."));
@@ -391,7 +422,8 @@ mod platform {
 		let folder = native_folder_path(data_folder);
 		let bin = wide(&command_line(&this_exe()?, &folder));
 		let name = wide(SERVICE_NAME);
-		// SAFETY: zero-terminated strings; null account = LocalSystem.
+		let account = wide(ACCOUNT);
+		// SAFETY: zero-terminated strings.
 		let h = unsafe {
 			CreateServiceW(
 				manager.0,
@@ -405,7 +437,7 @@ mod platform {
 				std::ptr::null(),
 				std::ptr::null_mut(),
 				std::ptr::null(),
-				std::ptr::null(),
+				account.as_ptr(),
 				std::ptr::null(),
 			)
 		};
@@ -414,6 +446,7 @@ mod platform {
 		}
 		let service = Handle(h);
 		configure(&service, user_sid)?;
+		prepare_account(&folder)?;
 		logger::info(format!("Installed the PingTracer service for the data folder {folder}."));
 		start(&manager)
 	}
@@ -503,23 +536,79 @@ mod platform {
 		let Some(service) = open_service(&manager, DELETE_ACCESS | SERVICE_STOP | SERVICE_QUERY_STATUS)? else { return Ok(()) };
 		stop(&manager)?;
 		// SAFETY: a valid handle with DELETE access.
+		// While the service exists, its account can be looked up.
+		let sid = account_sid();
+		if let Ok(sid) = &sid {
+			if let Err(e) = change_group(sid, false) {
+				logger::debug("Unable to remove the service's account from the Performance Log Users group", e);
+			}
+		}
 		if unsafe { DeleteService(service.0) } == 0 {
 			return Err(io::Error::last_os_error());
+		}
+		if let Ok(sid) = sid.and_then(|s| sid_text(&s)) {
+			delete_profile(&sid);
 		}
 		logger::info("Uninstalled the PingTracer service.");
 		Ok(())
 	}
 
-	/// Makes the service run this executable, keeping its data folder.
-	fn migrate(user_sid: Option<&str>) -> io::Result<()> {
+	/// Uninstalls the service if it runs `exe`, for the uninstaller.  (Another copy's service is left alone.)
+	pub fn uninstall_if_runs(exe: &str) -> io::Result<()> {
+		if query().exe.is_some_and(|e| same_path(&e, exe)) { uninstall() } else { Ok(()) }
+	}
+
+	/// Stops the service, if it runs.  True if it did.
+	pub fn stop_if_running() -> io::Result<bool> {
+		if !matches!(query().state, State::Running | State::Starting) {
+			return Ok(false);
+		}
+		stop(&open_manager(SC_MANAGER_CONNECT)?).map(|_| true)
+	}
+
+	pub fn start_installed() -> io::Result<()> {
+		start(&open_manager(SC_MANAGER_CONNECT)?)
+	}
+
+	/// Makes the service run this executable, with the account and the data folder of this version, and starts it if
+	/// `start_it`.  With `move_data`, a data folder at the place earlier versions used is moved, unless it is in use.  (Not
+	/// while a window uses it: the window could not follow.)
+	pub fn update(user_sid: Option<&str>, start_it: bool, move_data: bool) -> io::Result<()> {
 		let manager = open_manager(SC_MANAGER_CONNECT)?;
 		let service = open_service(&manager, SERVICE_ALL_ACCESS)?.ok_or_else(not_installed)?;
-		let (old_exe, data_folder) = parse_command_line(&binary_path(&service)?);
-		let data_folder = data_folder.ok_or_else(|| io::Error::other("The service's command line has no data folder (--data)."))?;
+		let (old_exe, data_folder) = parse_command_line(&config(&service)?.0);
+		let mut data_folder = data_folder.ok_or_else(|| io::Error::other("The service's command line has no data folder (--data)."))?;
 		stop(&manager)?;
 		let exe = this_exe()?;
-		let bin = wide(&command_line(&exe, &data_folder));
-		// SAFETY: SERVICE_NO_CHANGE and nulls keep everything but the command line.
+		// Before the data moves: if Windows refuses, the service is still as it was, with its data where it expects it.
+		change_program(&service, &command_line(&exe, &data_folder))?;
+		let mut messages = Vec::new();
+		if move_data && is_per_user_folder(&data_folder) {
+			let (folder, m) = crate::data_move::choose(std::path::Path::new(&data_folder), &crate::settings::shared_folder(), || false);
+			messages = m;
+			data_folder = native_folder_path(&folder);
+			change_program(&service, &command_line(&exe, &data_folder))?;
+		}
+		// The installer's commands do not log before the folder is known.
+		if logger::directory().is_none() {
+			logger::init(&std::path::Path::new(&data_folder).join("Logs"));
+		}
+		for m in messages {
+			logger::info(m);
+		}
+		// A service installed by an older version (or the .NET build) gets this version's settings.
+		configure(&service, user_sid)?;
+		prepare_account(&data_folder)?;
+		logger::info(format!("The PingTracer service now runs {exe} (before: {}) as {ACCOUNT}, for the data folder {data_folder}.", old_exe.unwrap_or_default()));
+		if start_it { start(&manager) } else { Ok(()) }
+	}
+
+	/// Changes the service's command line, and its account to [`ACCOUNT`].
+	fn change_program(service: &Handle, command_line: &str) -> io::Result<()> {
+		let bin = wide(command_line);
+		let account = wide(ACCOUNT);
+		// SAFETY: zero-terminated strings; SERVICE_NO_CHANGE and nulls keep everything else.  (The account has no password,
+		// which Windows only accepts as a null, not as an empty string.)
 		let ok = unsafe {
 			ChangeServiceConfigW(
 				service.0,
@@ -530,19 +619,109 @@ mod platform {
 				std::ptr::null(),
 				std::ptr::null_mut(),
 				std::ptr::null(),
-				std::ptr::null(),
+				account.as_ptr(),
 				std::ptr::null(),
 				std::ptr::null(),
 			)
 		};
-		if ok == 0 {
-			return Err(io::Error::last_os_error());
-		}
-		// A service installed by an older version (or the .NET build) gets this version's settings.
-		configure(&service, user_sid)?;
-		logger::info(format!("Moved the PingTracer service from {} to {exe}.", old_exe.unwrap_or_default()));
-		start(&manager)
+		if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 	}
+
+	// ----- The service's account -----
+
+	/// Lets the service's account use the data folder and run this executable, and puts it in the Performance Log Users
+	/// group.  The service must exist: its account does only then.
+	fn prepare_account(data_folder: &str) -> io::Result<()> {
+		let sid = account_sid()?;
+		let text = sid_text(&sid)?;
+		// Anyone may put a link in place of the shared folder, and so choose whose permissions change here.
+		if std::fs::symlink_metadata(data_folder)?.file_type().is_symlink() {
+			return Err(io::Error::other(format!("{data_folder} is a link to another folder, which the service cannot use.  To keep the graph data elsewhere, use the data directory setting.")));
+		}
+		// "Modify", inherited by everything in the folder.  Its parent folders need no access: Windows does not check them.
+		crate::data_move::icacls(&[data_folder, "/grant", &format!("*{text}:(OI)(CI)M"), "/Q"])?;
+		// A data directory that the settings put elsewhere.
+		let settings = crate::xml::load_file(&std::path::Path::new(data_folder).join("settings.cfg")).ok().flatten();
+		if let Some(d) = settings.and_then(|s| s.get_string("dataDirectory")).filter(|d| std::path::Path::new(d).is_dir()) {
+			if let Err(e) = crate::data_move::icacls(&[&d, "/grant", &format!("*{text}:(OI)(CI)M"), "/Q"]) {
+				logger::debug(&format!("Unable to let the service's account use {d}"), e);
+			}
+		}
+		crate::data_move::icacls(&[&this_exe()?, "/grant", &format!("*{text}:RX"), "/Q"])?;
+		if let Err(e) = change_group(&sid, true) {
+			// Not fatal: monitoring a program then finds only its TCP connections, and says so.
+			logger::debug("Unable to add the service's account to the Performance Log Users group", e);
+		}
+		Ok(())
+	}
+
+	/// The security identifier of [`ACCOUNT`].
+	fn account_sid() -> io::Result<Vec<u8>> {
+		use windows_sys::Win32::Security::LookupAccountNameW;
+		let name = wide(ACCOUNT);
+		let mut sid = vec![0u8; 68]; // SECURITY_MAX_SID_SIZE
+		let mut domain = [0u16; 256];
+		let (mut sid_len, mut domain_len, mut kind) = (sid.len() as u32, domain.len() as u32, 0);
+		// SAFETY: a zero-terminated name, and buffers of the given sizes.
+		let ok = unsafe { LookupAccountNameW(std::ptr::null(), name.as_ptr(), sid.as_mut_ptr() as _, &mut sid_len, domain.as_mut_ptr(), &mut domain_len, &mut kind) };
+		if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(sid) }
+	}
+
+	/// A security identifier as text: "S-1-5-80-...".
+	fn sid_text(sid: &[u8]) -> io::Result<String> {
+		let mut text: *mut u16 = std::ptr::null_mut();
+		// SAFETY: a valid SID; the function allocates the string, freed after it is copied.
+		unsafe {
+			if ConvertSidToStringSidW(sid.as_ptr() as _, &mut text) == 0 {
+				return Err(io::Error::last_os_error());
+			}
+			let s = from_wide(text);
+			LocalFree(text as *mut _);
+			Ok(s)
+		}
+	}
+
+	/// Adds the account to the Performance Log Users group, or removes it.
+	fn change_group(sid: &[u8], add: bool) -> io::Result<()> {
+		use windows_sys::Win32::NetworkManagement::NetManagement::{LOCALGROUP_MEMBERS_INFO_0, NetLocalGroupAddMembers, NetLocalGroupDelMembers};
+		use windows_sys::Win32::Security::{CreateWellKnownSid, LookupAccountSidW, WinBuiltinPerfLoggingUsersSid};
+		const ERROR_MEMBER_NOT_IN_ALIAS: u32 = 1377;
+		const ERROR_MEMBER_IN_ALIAS: u32 = 1378;
+		// The group's name depends on the language of Windows.
+		let mut group_sid = [0u8; 68];
+		let (mut name, mut domain) = ([0u16; 257], [0u16; 257]);
+		let (mut len, mut name_len, mut domain_len, mut kind) = (group_sid.len() as u32, name.len() as u32, domain.len() as u32, 0);
+		// SAFETY: buffers of the given sizes; a valid SID in a structure that lives until the call returns.
+		let r = unsafe {
+			if CreateWellKnownSid(WinBuiltinPerfLoggingUsersSid, std::ptr::null_mut(), group_sid.as_mut_ptr() as _, &mut len) == 0
+				|| LookupAccountSidW(std::ptr::null(), group_sid.as_mut_ptr() as _, name.as_mut_ptr(), &mut name_len, domain.as_mut_ptr(), &mut domain_len, &mut kind) == 0
+			{
+				return Err(io::Error::last_os_error());
+			}
+			let member = LOCALGROUP_MEMBERS_INFO_0 { lgrmi0_sid: sid.as_ptr() as _ };
+			let p = &member as *const _ as *const u8;
+			if add { NetLocalGroupAddMembers(std::ptr::null(), name.as_ptr(), 0, p, 1) } else { NetLocalGroupDelMembers(std::ptr::null(), name.as_ptr(), 0, p, 1) }
+		};
+		if matches!(r, 0 | ERROR_MEMBER_IN_ALIAS | ERROR_MEMBER_NOT_IN_ALIAS) { Ok(()) } else { Err(io::Error::from_raw_os_error(r as i32)) }
+	}
+
+	/// Deletes the user profile (`C:\Windows\ServiceProfiles\PingTracer`, under 1 MB) that Windows makes for the service's
+	/// account, if it can.  Once the service has run, Windows keeps the profile open until the computer restarts, and it
+	/// stays.
+	fn delete_profile(sid: &str) {
+		use windows_sys::Win32::UI::Shell::DeleteProfileW;
+		const ERROR_FILE_NOT_FOUND: i32 = 2;
+		const ERROR_SHARING_VIOLATION: i32 = 32;
+		let sid = wide(sid);
+		// SAFETY: a zero-terminated string; null: the profile's own path, on this computer.
+		if unsafe { DeleteProfileW(sid.as_ptr(), std::ptr::null(), std::ptr::null()) } == 0 {
+			let e = io::Error::last_os_error();
+			if !matches!(e.raw_os_error(), Some(ERROR_FILE_NOT_FOUND | ERROR_SHARING_VIOLATION)) {
+				logger::debug("Unable to delete the profile of the service's account", e);
+			}
+		}
+	}
+
 
 	// ----- Elevation (in the window) -----
 
@@ -714,6 +893,15 @@ mod tests {
 		assert_eq!(exe.as_deref(), Some(r"C:\My Tools\PingTracer.exe"));
 		assert_eq!(data.as_deref(), Some(r"D:\pt"));
 		assert_eq!(parse_command_line(r"C:\x\PingTracer.exe --service").1, None);
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn knows_the_folders_of_earlier_versions() {
+		assert!(is_per_user_folder(r"C:\Users\Me\AppData\Roaming\PingTracer\pt3"));
+		assert!(!is_per_user_folder(r"C:\Users\Me\AppData\Roaming\PingTracer"));
+		assert!(!is_per_user_folder(r"D:\Portable\PingTracer\pt3"));
+		assert!(!is_per_user_folder(r"C:\ProgramData\PingTracer"));
 	}
 
 	#[test]

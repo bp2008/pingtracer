@@ -272,13 +272,26 @@ pub fn init_data_folder(override_folder: Option<&str>) -> &'static Path {
 pub const PT3_FOLDER: &str = "pt3";
 
 /// The data folder the executable `exe` uses without `--data`.  Portable mode (see [`is_portable`]): the `pt3` folder beside
-/// the executable, however it is started.  Otherwise the usual one: %APPDATA%/PingTracer/pt3 on Windows (in the platform's
-/// configuration directory elsewhere).
+/// the executable, however it is started.  Otherwise on Windows the one the whole computer shares, and elsewhere the
+/// person's own.
 pub fn default_data_folder(exe: &Path) -> PathBuf {
 	match exe.parent() {
 		Some(dir) if is_portable(exe) => dir.join(PT3_FOLDER),
-		_ => app_data_dir().join("PingTracer").join(PT3_FOLDER),
+		_ if cfg!(windows) => shared_folder(),
+		_ => per_user_folder(),
 	}
+}
+
+/// The data folder everyone on the computer shares, with the service: `%ProgramData%\PingTracer` (Windows only).
+pub fn shared_folder() -> PathBuf {
+	let root = std::env::var_os("ProgramData").filter(|p| !p.is_empty()).map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
+	root.join("PingTracer")
+}
+
+/// The data folder in the person's own application data: `%APPDATA%\PingTracer\pt3` on Windows, where it was up to
+/// 3.0.0-dev6 (see data_move.rs), and in the platform's configuration directory elsewhere.
+pub fn per_user_folder() -> PathBuf {
+	app_data_dir().join("PingTracer").join(PT3_FOLDER)
 }
 
 /// An executable with "portable" in its file name, such as `PingTracer-Portable.exe`, is a portable one: it keeps its data
@@ -291,9 +304,20 @@ fn is_pt3_folder(folder: &Path) -> bool {
 	folder.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(PT3_FOLDER))
 }
 
-/// The folder of PingTracer 1.x and 2.x that `data_folder` is PingTracer 3's folder in, if it is one (named `pt3`).
-pub fn legacy_folder(data_folder: &Path) -> Option<&Path> {
-	if is_pt3_folder(data_folder) { data_folder.parent() } else { None }
+/// The folder of PingTracer 1.x and 2.x to import from: the one that `data_folder` is PingTracer 3's folder in, if it is one
+/// (named `pt3`), and for the shared folder, the person's own.
+pub fn legacy_folder(data_folder: &Path) -> Option<PathBuf> {
+	if is_pt3_folder(data_folder) {
+		data_folder.parent().map(Path::to_path_buf)
+	} else if is_shared_folder(data_folder) {
+		per_user_folder().parent().map(Path::to_path_buf)
+	} else {
+		None
+	}
+}
+
+pub fn is_shared_folder(data_folder: &Path) -> bool {
+	cfg!(windows) && crate::service::same_path(&data_folder.to_string_lossy(), &shared_folder().to_string_lossy())
 }
 
 /// The data folder (see [`init_data_folder`]).

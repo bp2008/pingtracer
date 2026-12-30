@@ -19,6 +19,9 @@ mod flows;
 #[cfg(windows)]
 mod tables;
 
+#[cfg(windows)]
+pub use tables::processes;
+
 use serde_json::json;
 #[cfg(windows)]
 use serde_json::Value;
