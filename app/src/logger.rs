@@ -8,8 +8,8 @@ use crate::clock::local;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 const PREFIX: &str = "PingTracer";
 /// After trimming the current file, it holds about this fraction of the size limit.
@@ -22,6 +22,8 @@ struct LogState {
 }
 
 static STATE: Mutex<LogState> = Mutex::new(LogState { directory: None, file: None });
+/// Where a panic is logged: known without the lock, which the thread that panicked may hold.
+static PANIC_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 static SIZE_LIMIT_BYTES: AtomicI64 = AtomicI64::new(100_000_000);
 
 /// Makes the log write to monthly files in `directory` (created when the first line is written).
@@ -29,6 +31,56 @@ pub fn init(directory: &Path) {
 	let mut st = STATE.lock().unwrap();
 	st.directory = Some(directory.to_path_buf());
 	st.file = None;
+	let _ = PANIC_DIRECTORY.set(directory.to_path_buf());
+}
+
+/// Makes a panic (a bug that ends the process) write what happened, where, and the stack to the log.  Without this, a release
+/// build leaves no trace: it has no console, and nothing runs after the panic.
+pub fn log_panics() {
+	let previous = std::panic::take_hook();
+	std::panic::set_hook(Box::new(move |panic| {
+		let thread = std::thread::current();
+		log_panic(&format!(
+			"PingTracer {} crashed: thread '{}' {panic}\nStack:\n{}{}",
+			env!("CARGO_PKG_VERSION"),
+			thread.name().unwrap_or("unnamed"),
+			std::backtrace::Backtrace::force_capture(),
+			stack_offsets(),
+		));
+		previous(panic);
+	}));
+}
+
+/// Appends to the current month's file through a handle of its own, never waiting for the log's lock.
+fn log_panic(message: &str) {
+	let Some(dir) = PANIC_DIRECTORY.get() else { return };
+	let now = local::from_unix_ms(crate::clock::wall_clock_unix_ms());
+	let _ = fs::create_dir_all(dir);
+	if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(dir.join(file_name(now.year, now.month))) {
+		let text = format!("{}\t{}\n", timestamp(), message.trim_end()).replace("\r\n", "\n").replace('\n', "\r\n");
+		let _ = f.write_all(text.as_bytes());
+		let _ = f.sync_all();
+	}
+}
+
+/// The stack as offsets into the executable, which the .pdb file of the same build turns into names.  The backtrace itself
+/// has names only on the computer that built the program, as the .pdb file is not published.
+#[cfg(windows)]
+fn stack_offsets() -> String {
+	use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+	use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+	let mut frames = [std::ptr::null_mut(); 62];
+	// SAFETY: a null name means this executable; `frames` has room for the number of frames asked for.
+	let (base, n) = unsafe {
+		(GetModuleHandleW(std::ptr::null()) as usize, RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()))
+	};
+	let offsets: Vec<String> = frames[..n as usize].iter().map(|&f| format!("{:x}", (f as usize).wrapping_sub(base))).collect();
+	format!("Offsets in the executable: {}", offsets.join(" "))
+}
+
+#[cfg(not(windows))]
+fn stack_offsets() -> String {
+	String::new()
 }
 
 /// The directory of the log files, if [`init`] was called.

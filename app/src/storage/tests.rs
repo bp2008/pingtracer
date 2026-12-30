@@ -603,6 +603,41 @@ fn full_resolution_retention() {
 	assert!(files_in(&dir.0).iter().any(|n| n.starts_with("1m-")));
 }
 
+/// Full-resolution files come and go (a new day begins, retention deletes an old one) while the store remembers where the
+/// summaries' frames are.  The summaries must still be found: once, with one more file deleted than added, a graph zoomed
+/// out to 1-hour columns looked for the last file past the end of the list, which ended the background service.
+#[test]
+fn summaries_are_found_after_full_resolution_files_come_and_go() {
+	let dir = TempDir::new("files-moved");
+	let start = start_time();
+	let (_sim, store, w, now) = run_sim(&dir.0, start, 74, 5 * MIN, 5000);
+	w.close_at(true, now);
+	store.rollup(now).unwrap();
+	let tiers = [Tier::M1, Tier::M15, Tier::H1];
+	// Every frame of every summary, which also makes the store remember where they are.
+	let before = tiers.map(|t| store.frame_contents(t));
+	assert!(before.iter().all(|f| !f.is_empty() && f.iter().all(|x| x.2.is_some())));
+	let check = |what: &str| {
+		for (tier, want) in tiers.into_iter().zip(&before) {
+			assert_eq!(&store.frame_contents(tier), want, "{what}");
+		}
+	};
+	let days = store.raw_files();
+	assert!(days.len() >= 4);
+
+	// A new day begins.
+	let next_day = days.last().unwrap().2;
+	store.append_raw(next_day, next_day + 1000, &RawBatch::default()).unwrap();
+	assert_eq!(store.raw_files().len(), days.len() + 1);
+	check("after a file was added");
+
+	// Two days are deleted, one at a time.
+	for (i, d) in days.iter().take(2).enumerate() {
+		assert_eq!(store.delete_old(d.2, now).0.len(), 1);
+		check(&format!("after {} files were deleted", i + 1));
+	}
+}
+
 // ----- Damage -----
 
 /// Copies a directory's files.

@@ -537,6 +537,8 @@ Other tests:
 
 - `years_of_summaries`: three years of artificial data through the rollup and retention.
 - `full_resolution_retention`: deleting by monitoring time.
+- `summaries_are_found_after_full_resolution_files_come_and_go`: a new day's file, or a deleted one, does not lose track of
+  the summary files after it.
 - `stop_and_start_reuse_files`: runs share files.
 - `removed_hosts_are_let_go` and `saving_turned_off_while_running`.
 - `load_opens_sessions_from_the_catalog` and `day_files_open_on_their_own`.

@@ -188,6 +188,7 @@ fn main() {
 	let folder = settings::init_data_folder(args.data_folder.as_deref());
 	let _ = std::fs::create_dir_all(folder);
 	logger::init(&folder.join("Logs"));
+	logger::log_panics();
 
 	if let Some(command) = &args.command {
 		std::process::exit(service::run_command(command, folder, args.user_sid.as_deref()));

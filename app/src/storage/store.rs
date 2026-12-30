@@ -469,13 +469,22 @@ struct Inner {
 	/// only when they would learn something from it.
 	tier_descs: [HashMap<HostId, (HostDesc, i64)>; 4],
 	events: Vec<StoredEvent>,
-	/// Resolved frames per tier, ordered by start (see "Coverage" above): (file index, frame).
+	/// Resolved frames per tier, ordered by start (see "Coverage" above): (index in `files`, frame).  Adding or removing a
+	/// file of any tier moves the files after it: see [`Inner::files_moved`].
 	resolved: [Option<Arc<Vec<(usize, FrameInfo)>>>; 4],
 	coverage: [Option<Arc<Intervals>>; 4],
 	/// Files open for appending.
 	appenders: HashMap<PathBuf, AppendFile>,
 	/// Problems found (damage, unreadable files), already logged.
 	problems: Vec<String>,
+}
+
+impl Inner {
+	/// Call after adding or removing a file: every tier's resolved frames refer to files by index, and those of the other
+	/// tiers have changed too (a new day's full-resolution file comes before every summary file).
+	fn files_moved(&mut self) {
+		self.resolved = Default::default();
+	}
 }
 
 /// Where a host's records are in a decoded frame.
@@ -1083,9 +1092,12 @@ impl ConfigStore {
 					f.frames = Some(data);
 					f.size = size;
 				}
-				None => inner.files.push(FileEntry { path: path.clone(), tier, period_t: t, frames: Some(data), size }),
+				None => {
+					inner.files.push(FileEntry { path: path.clone(), tier, period_t: t, frames: Some(data), size });
+					inner.files.sort_by_key(|f| (f.tier, f.period_t));
+					inner.files_moved();
+				}
 			}
-			inner.files.sort_by_key(|f| (f.tier, f.period_t));
 			inner.appenders.insert(path.clone(), opened.file);
 			lock(&CACHE).forget(&path);
 			inner.resolved[tier as usize] = None;
@@ -1324,7 +1336,7 @@ impl ConfigStore {
 				Ok(()) => {
 					deleted.push(file_name(&path));
 					inner.files.retain(|f| f.path != path);
-					inner.resolved[tier as usize] = None;
+					inner.files_moved();
 					inner.coverage[tier as usize] = None;
 					if tier == Tier::M1 {
 						// Its route events go with it.

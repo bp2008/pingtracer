@@ -54,6 +54,10 @@ set STEP=Building PingTracer.exe
 echo.
 echo === Building PingTracer.exe for %TARGET% ===
 rustup target list --installed | find "%TARGET%" >nul || rustup target add %TARGET% || goto :fail
+rem Function names and line numbers go to app\target\%TARGET%\release\PingTracer.pdb, not into the program (which stays
+rem the same size).  While that file is there, a crash of this build logs its stack with names (see logger.rs).
+set CARGO_PROFILE_RELEASE_STRIP=none
+set CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
 pushd app
 cargo build --release --target %TARGET% || (popd & goto :fail)
 popd
