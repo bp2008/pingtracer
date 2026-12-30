@@ -1,0 +1,4 @@
+# The program must run on a Windows without the Visual C++ runtime (a new installation has no VCRUNTIME140.dll), so the
+# runtime is linked into it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
