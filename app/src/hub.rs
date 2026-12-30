@@ -1356,9 +1356,8 @@ impl Hub {
 		});
 		self.broadcast(self.settings_json());
 		if new_log_limit != old_log_limit {
-			logger::set_size_limit_mb(new_log_limit);
 			// Culls now if the limit is exceeded.
-			crate::rt::spawn_blocking(logger::cull);
+			crate::log_budget::set_limit_mb(new_log_limit);
 		}
 		// Runs in progress take the new ping timeout, maximum hops and saving setting now.  In the background: starting or
 		// stopping saving writes files.
@@ -1494,7 +1493,7 @@ impl Hub {
 			"dataRetentionSeconds": s.global_data_retention_seconds,
 			"dataDirectory": full_path(&s.data_root()),
 			"logSizeLimitMB": s.log_size_limit_mb,
-			"logDirectory": logger::directory().map(|d| full_path(&d)),
+			"logDirectory": logger::directory().map(full_path),
 		})
 		.to_string()
 	}

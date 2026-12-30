@@ -14,7 +14,7 @@ use crate::hub::Hub;
 use crate::settings::{self, Settings, WindowState};
 use crate::web_server::{WebFiles, WebServer};
 use crate::window_args::{self, WindowOptions};
-use crate::{legacy, local_link, logger, process_net, service, startup, storage};
+use crate::{legacy, local_link, log_budget, logger, process_net, service, startup, storage};
 use serde_json::json;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -58,10 +58,9 @@ impl Monitor {
 		let mut loaded = Settings::load();
 		// One-time migration from the legacy per-host settings to configurations.
 		crate::configs::migrate_from_settings(&mut loaded);
-		logger::set_size_limit_mb(loaded.log_size_limit_mb);
+		log_budget::set_limit_mb(loaded.log_size_limit_mb);
 		// Only the process holding the lock culls the logs: windows that are clients of the service log to the same folder.
-		static CULLING: std::sync::Once = std::sync::Once::new();
-		CULLING.call_once(logger::start_culling_thread);
+		log_budget::start();
 		// Configurations' data directories move into data/by-guid (3.0.0-a5 kept them in data itself).
 		let known: Vec<String> = crate::configs::load_all().into_iter().map(|c| c.guid).collect();
 		let old_data_folders = storage::config_data::move_into_by_guid(&loaded.data_root(), &known, &|m| logger::info(m));
@@ -86,6 +85,7 @@ impl Monitor {
 		self.hub.disconnect_all();
 		// The trace session used to monitor processes outlives this process unless it is stopped.
 		process_net::shutdown();
+		log_budget::stop();
 		logger::info(format!("Monitoring stopped and all data saved in {} ms.", started.elapsed().as_millis()));
 	}
 }

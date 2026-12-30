@@ -6,6 +6,10 @@ the configuration (if the configuration's "Write an event log file" option is on
 only outages, episodes of packet loss or high latency, route changes, and one line of statistics per host per hour.
 A day without trouble is 24 lines per host, and every problem stands out.
 
+The event logs and PingTracer's own log files (in the Logs folder) together stay under the "Log size limit" in
+PingTracer's settings.  When they exceed it, the largest logs lose their oldest lines, and a comment below the file's
+header says so; the small ones keep everything.  To keep lines for good, copy them to another folder.
+
 Lines
 -----
 Lines starting with # are comments.  Every other line is:

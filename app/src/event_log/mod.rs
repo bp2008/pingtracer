@@ -1,6 +1,7 @@
 //! The event log: the significant network events of a running configuration (outages, packet loss and latency episodes,
 //! route changes, hourly statistics), written to a text file per configuration in the data folder's `Event Logs` folder,
-//! and shown in the application's own log.  README.txt (written to that folder too) describes the format.
+//! and shown in the application's own log.  README.txt (written to that folder too) describes the format.  The files share
+//! the log size limit with the application's log (see log_budget.rs).
 //!
 //! Session listeners only queue results.  A timer calls [`EventLog::tick`] every second, which analyzes the results whose
 //! outcome is certain (sent longer ago than the ping timeout) in the order they were sent, and writes the lines.
@@ -9,25 +10,35 @@ mod analyzer;
 
 use crate::clock::{self, local};
 use crate::configs::PingConfiguration;
+use crate::log_budget::{self, LogFile};
 use crate::storage::records::RouteEventKind;
 use crate::storage::session::{MonitoringSession, SessionEvent, SessionListener, SessionMode, SessionState};
 use analyzer::{HostAnalyzer, Item, Line};
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The folder, in the data folder, that holds the event logs.
 pub const FOLDER_NAME: &str = "Event Logs";
 const README: &str = include_str!("README.txt");
-/// A file larger than this is renamed "<name> (older).txt" (replacing an older one) and a new one begun.
-const MAX_FILE_BYTES: u64 = 20_000_000;
+/// How the first line of every event log begins; the configuration's name and "(id <guid>)" follow.
+const TITLE: &str = "# PingTracer event log of the configuration ";
+/// How the comment begins that follows the header of a file whose oldest lines were deleted.
+const TRIMMED: &str = "# Older lines were deleted";
+/// A longer header than this is not one of ours.
+const MAX_HEADER_BYTES: u64 = 65536;
 /// Results are analyzed this long after their ping's timeout.
 const SETTLE_MS: i64 = 1500;
 /// The events also shown in the application's log.
 const SHOWN_KINDS: [&str; 7] = ["OUTAGE", "OUTAGE_END", "LOSS", "LOSS_END", "LATENCY", "LATENCY_END", "ROUTE"];
 const EOL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
+
+/// The end of the names that earlier versions gave to full files.
+const OLDER: &str = " (older)";
+
+/// Held while writing to an event log or replacing one.
+static WRITING: Mutex<()> = Mutex::new(());
 
 pub struct EventLog {
 	inner: Mutex<Inner>,
@@ -35,7 +46,7 @@ pub struct EventLog {
 }
 
 struct Inner {
-	file: Option<LogFile>,
+	file: Option<Output>,
 	hosts: Vec<HostEntry>,
 	/// Lines from outside the analyzers, held until the analyzers have caught up with their time.
 	notes: Vec<Line>,
@@ -53,8 +64,8 @@ struct HostEntry {
 impl EventLog {
 	/// `write_file`: write the configuration's file (otherwise events only go to `ui_log`).
 	pub fn new(config: &PingConfiguration, write_file: bool, ui_log: Arc<dyn Fn(String) + Send + Sync>) -> EventLog {
-		let file = write_file.then(|| LogFile {
-			dir: crate::settings::data_folder().join(FOLDER_NAME),
+		let file = write_file.then(|| Output {
+			dir: directory(),
 			guid: config.guid.clone(),
 			name: config.display_name.clone(),
 			path: None,
@@ -172,6 +183,80 @@ impl EventLog {
 	}
 }
 
+/// The folder of the event logs.
+pub fn directory() -> PathBuf {
+	crate::settings::data_folder().join(FOLDER_NAME)
+}
+
+/// Keeps lines from being written while a file is replaced.
+pub fn lock_files() -> MutexGuard<'static, ()> {
+	WRITING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The event logs in `directory`, each with its files, oldest first.  Files that do not begin with an event log's header
+/// (README.txt, or anything the user keeps there) are left out.
+pub fn find_files(directory: &Path) -> Vec<Vec<LogFile>> {
+	let Ok(entries) = fs::read_dir(directory) else { return Vec::new() };
+	let mut files: Vec<(LogFile, String)> = entries
+		.flatten()
+		.filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("txt")))
+		.filter_map(|e| {
+			let m = e.metadata().ok().filter(|m| m.is_file())?;
+			let id = File::open(e.path()).ok().and_then(|f| read_id(&f))?;
+			Some((LogFile::new(e.path(), m.len()), id))
+		})
+		.collect();
+	// Up to 3.0.0-dev6, a file that reached 20 MB became "<name> (older).txt".
+	let mut older: Vec<(LogFile, String)> = files.extract_if(.., |(f, _)| stem(&f.path).ends_with(OLDER)).collect();
+	let mut logs: Vec<Vec<LogFile>> = Vec::new();
+	for (f, id) in files {
+		let name = stem(&f.path) + OLDER;
+		let i = older.iter().position(|(o, o_id)| *o_id == id && stem(&o.path) == name);
+		logs.push(i.map(|i| older.swap_remove(i).0).into_iter().chain([f]).collect());
+	}
+	logs.extend(older.into_iter().map(|(f, _)| vec![f]));
+	logs
+}
+
+fn stem(path: &Path) -> String {
+	path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The id of the configuration whose event log this is, if it is one.
+fn read_id(file: &File) -> Option<String> {
+	let mut line = Vec::new();
+	BufReader::new(file.take(MAX_HEADER_BYTES)).read_until(b'\n', &mut line).ok()?;
+	let line = String::from_utf8(line).ok()?;
+	let (_, id) = line.trim_end().strip_prefix(TITLE)?.strip_suffix(')')?.rsplit_once("(id ")?;
+	(!id.is_empty()).then(|| id.to_string())
+}
+
+/// The comments at the top of an event log (except the one about deleted lines), and where they end.
+pub fn read_header(file: &mut File) -> io::Result<(Vec<u8>, u64)> {
+	let mut reader = BufReader::new(file.take(MAX_HEADER_BYTES));
+	let (mut header, mut end) = (Vec::new(), 0);
+	loop {
+		let mut line = Vec::new();
+		reader.read_until(b'\n', &mut line)?;
+		if end == 0 && !line.starts_with(TITLE.as_bytes()) {
+			return Err(io::Error::other("it is not an event log"));
+		}
+		if !line.starts_with(b"#") || !line.ends_with(b"\n") {
+			return Ok((header, end));
+		}
+		end += line.len() as u64;
+		if !line.starts_with(TRIMMED.as_bytes()) {
+			header.extend(line);
+		}
+	}
+}
+
+/// The comment that follows the header of a file whose oldest lines were deleted.
+pub fn trim_notice(limit: u64) -> String {
+	let now = analyzer::fmt_datetime(clock::now_unix_ms());
+	format!("{TRIMMED} on {now} to keep all of PingTracer's logs under the log size limit ({} MB).{EOL}", limit / 1_000_000)
+}
+
 /// "-07:00"
 fn fmt_offset(minutes: i32) -> String {
 	let sign = if minutes < 0 { '-' } else { '+' };
@@ -230,7 +315,7 @@ impl SessionListener for Listener {
 }
 
 /// The configuration's file.  Opened for each batch of lines (they are few), so it may be read, moved or deleted freely.
-struct LogFile {
+struct Output {
 	dir: PathBuf,
 	guid: String,
 	name: String,
@@ -240,7 +325,7 @@ struct LogFile {
 	failed: bool,
 }
 
-impl LogFile {
+impl Output {
 	fn append(&mut self, text: &str) -> std::io::Result<()> {
 		fs::create_dir_all(&self.dir)?;
 		if !self.readme_checked {
@@ -251,6 +336,7 @@ impl LogFile {
 				let _ = fs::write(&path, readme);
 			}
 		}
+		let _writing = lock_files();
 		let path = match &self.path {
 			Some(p) => p.clone(),
 			None => {
@@ -259,21 +345,16 @@ impl LogFile {
 				p
 			}
 		};
-		let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-		if size > MAX_FILE_BYTES {
-			let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-			let older = path.with_file_name(format!("{stem} (older).txt"));
-			let _ = fs::remove_file(&older);
-			fs::rename(&path, &older)?;
-		}
-		let is_new = size == 0 || size > MAX_FILE_BYTES;
+		let is_new = fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == 0;
 		let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
 		let mut out = String::new();
 		if is_new {
 			out.push_str(&self.header());
 		}
 		out.push_str(text);
-		f.write_all(out.as_bytes())
+		f.write_all(out.as_bytes())?;
+		log_budget::grew(out.len());
+		Ok(())
 	}
 
 	/// "<configuration name>.txt", unless that file is another configuration's (with the same name): then the name with
@@ -296,7 +377,7 @@ impl LogFile {
 
 	fn header(&self) -> String {
 		[
-			format!("# PingTracer event log of the configuration {} (id {})", quote(&self.name), self.guid),
+			format!("{TITLE}{} (id {})", quote(&self.name), self.guid),
 			"# Significant network events, and one STATS line per host per hour.  README.txt in this folder explains them all.".into(),
 			"# Lines: <date> <time> <host> <EVENT> key=value...  (local time; host - is the whole configuration)".into(),
 			"# OUTAGE: no replies.  LOSS with med= near base=: link loss.  LATENCY with little loss: bufferbloat.".into(),
@@ -322,6 +403,13 @@ fn safe_file_name(name: &str) -> String {
 		s.push('_');
 	}
 	s
+}
+
+/// Writes to an event log in `dir` like a running configuration, for log_budget.rs's tests.
+#[cfg(test)]
+pub fn appender(dir: &Path, name: &str, guid: &str) -> impl FnMut(&str) -> io::Result<()> + use<> {
+	let mut out = Output { dir: dir.to_path_buf(), guid: guid.into(), name: name.into(), path: None, readme_checked: false, failed: false };
+	move |text| out.append(text)
 }
 
 #[cfg(test)]

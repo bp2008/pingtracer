@@ -238,7 +238,7 @@ impl Dialogs {
 		let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(header.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
 		// Narrow windows: shorter labels, and no count.
 		let w = header.width();
-		let log_dir = model.settings.as_ref().map(|s| s.log_directory.clone()).filter(|d| !d.is_empty()).map(std::path::PathBuf::from).or_else(crate::logger::directory);
+		let log_dir = model.settings.as_ref().map(|s| s.log_directory.clone()).filter(|d| !d.is_empty()).map(std::path::PathBuf::from).or_else(|| crate::logger::directory().map(std::path::Path::to_path_buf));
 		if self.log_error.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(6)) {
 			self.log_error = None;
 		}
@@ -387,7 +387,7 @@ impl Dialogs {
 					});
 				},
 			);
-			let log_help = format!("The combined size of all of PingTracer's own log files (a new one each month). When they exceed it, the oldest log files are deleted, and then the oldest lines of the last one. Folder: {}", f.s.log_directory);
+			let log_help = format!("The combined size of PingTracer's own log files (a new one each month) and every configuration's event log. When they exceed it, the largest logs lose their oldest lines, so that small ones keep their whole history. Folders: {} and Event Logs beside it.", f.s.log_directory);
 			theme::field(ui, "Log size limit", Some(&log_help), |ui| {
 				ui.horizontal(|ui| {
 					ui.add(egui::DragValue::new(&mut f.s.log_size_limit_mb).range(1..=1_000_000));

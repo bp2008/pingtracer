@@ -28,7 +28,7 @@ These are long-term archives. The rules near the end ("Changing the format") say
 
 | Tier | Bucket | File | One file per | Kept | Frame written |
 |---|---|---|---|---|---|
-| Full resolution | each ping | `raw-YYYY-MM-DD.ptday` | local day | the configuration's retention setting (default 30 days) | each flush (`dataFlushIntervalSeconds`) |
+| Full resolution | each ping | `raw-YYYY-MM-DD.ptday` | local day | the configuration's retention setting (default 7 days) | each flush (`dataFlushIntervalSeconds`) |
 | 1 minute | 1 min | `1m-YYYY-MM.ptsum` | UTC month | 31 days | every 15 minutes (UTC) |
 | 15 minutes | 15 min | `15m-YYYY.ptsum` | UTC year | 366 days | daily rollup |
 | 1 hour | 1 h | `1h.ptsum` | (one file) | forever | daily rollup |
@@ -74,8 +74,8 @@ configurations with a data directory are linked.
   everything, so it needs no more than one. One file is no riskier than many: every frame is checked on its own, damage
   costs only the frames it touches, appends never rewrite what is there, and a damaged file header is repaired from
   the frames (see "Fault tolerance"). It also keeps the file count bounded and makes opening a little faster.
-- **File count per configuration** in steady state: one day file per day with data within retention (31 at the default
-  of 30 days), 1 or 2 one-minute files, 1 or 2 fifteen-minute files, and the 1-hour file: at most 36 with the default
+- **File count per configuration** in steady state: one day file per day with data within retention (8 at the default
+  of 7 days), 1 or 2 one-minute files, 1 or 2 fifteen-minute files, and the 1-hour file: at most 13 with the default
   retention, however long the configuration has been monitoring.
 
 Measured on the user's data (December 2026), converting from version 4 to version 5 in 3.0.0-a4. Converting to version

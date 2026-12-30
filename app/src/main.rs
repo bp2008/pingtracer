@@ -32,6 +32,7 @@ mod host;
 mod hub;
 mod legacy;
 mod local_link;
+mod log_budget;
 mod logger;
 mod net_interfaces;
 mod ping;
