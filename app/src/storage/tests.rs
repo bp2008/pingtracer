@@ -20,15 +20,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-const MIN: i64 = 60_000;
-const HOUR: i64 = 3_600_000;
+pub(super) const MIN: i64 = 60_000;
+pub(super) const HOUR: i64 = 3_600_000;
 
 // ----- Helpers -----
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(pub(super) PathBuf);
 
 impl TempDir {
-	fn new(name: &str) -> TempDir {
+	pub(super) fn new(name: &str) -> TempDir {
 		use std::sync::atomic::AtomicU32;
 		static N: AtomicU32 = AtomicU32::new(0);
 		let d = std::env::temp_dir().join(format!("pt-store-test-{name}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
@@ -44,26 +44,26 @@ impl Drop for TempDir {
 	}
 }
 
-fn files_in(dir: &Path) -> Vec<String> {
+pub(super) fn files_in(dir: &Path) -> Vec<String> {
 	let mut v: Vec<String> = std::fs::read_dir(dir).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
 	v.sort();
 	v
 }
 
-fn no_log() -> super::writer::LogFn {
+pub(super) fn no_log() -> super::writer::LogFn {
 	Arc::new(|_m: String| {})
 }
 
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
-	fn next(&mut self) -> u64 {
+	pub(super) fn next(&mut self) -> u64 {
 		self.0 ^= self.0 << 13;
 		self.0 ^= self.0 >> 7;
 		self.0 ^= self.0 << 17;
 		self.0
 	}
-	fn below(&mut self, n: u64) -> u64 {
+	pub(super) fn below(&mut self, n: u64) -> u64 {
 		self.next() % n
 	}
 }
@@ -79,29 +79,29 @@ fn hop_address(ttl: u8, seq: u64, t: i64, change_at: i64) -> IpAddr {
 }
 
 /// A saved session and its never-saved twin, fed the same pings.
-struct Sim {
-	live: Arc<MonitoringSession>,
-	twin: Arc<MonitoringSession>,
+pub(super) struct Sim {
+	pub(super) live: Arc<MonitoringSession>,
+	pub(super) twin: Arc<MonitoringSession>,
 	rng: Rng,
 	/// Time of the next ping (Unix ms).
-	next: i64,
+	pub(super) next: i64,
 	interval: i64,
 	hops: u8,
 	seq: u64,
 	change_at: i64,
 	/// Pings fed so far.
-	fed: u64,
+	pub(super) fed: u64,
 	/// A host pinged directly as versions 4 and 5 saved it: the live session gets its pings in TTL 0 (the twin in row 1,
 	/// where they are once converted).
 	old_direct: bool,
 }
 
 impl Sim {
-	fn new(key: &str, start: i64, interval: i64, hops: u8, seed: u64) -> Sim {
+	pub(super) fn new(key: &str, start: i64, interval: i64, hops: u8, seed: u64) -> Sim {
 		Sim::in_slot(key, 1, start, interval, hops, seed)
 	}
 
-	fn in_slot(key: &str, slot: u32, start: i64, interval: i64, hops: u8, seed: u64) -> Sim {
+	pub(super) fn in_slot(key: &str, slot: u32, start: i64, interval: i64, hops: u8, seed: u64) -> Sim {
 		Sim::make(key, slot, SessionMode::TraceRoute, start, interval, hops, seed)
 	}
 
@@ -114,7 +114,7 @@ impl Sim {
 
 	/// Feeds the pings sent before `until`.  Every 50th cycle is skipped entirely (as if paused), so that some columns are
 	/// empty.
-	fn feed_until(&mut self, until: i64) {
+	pub(super) fn feed_until(&mut self, until: i64) {
 		let mut per_ttl: BTreeMap<u8, Vec<(i64, u16, Option<IpAddr>)>> = BTreeMap::new();
 		while self.next < until {
 			let t = self.next;
@@ -147,7 +147,7 @@ impl Sim {
 }
 
 /// A column's statistics in a comparable form: (n, lost, min, max, sum, address if only one replied, more than one).
-type Col = (u32, u32, u16, u16, u64, Option<IpAddr>, bool);
+pub(super) type Col = (u32, u32, u16, u16, u64, Option<IpAddr>, bool);
 
 fn normalize(st: &super::session::SessionState, results: &[(u8, super::hop_series::ColumnStats, usize)]) -> BTreeMap<(u8, usize), Col> {
 	let mut m = BTreeMap::new();
@@ -169,13 +169,13 @@ fn normalize(st: &super::session::SessionState, results: &[(u8, super::hop_serie
 	m
 }
 
-fn query_live(s: &MonitoringSession, start_col: i64, ms: i64, n: usize) -> BTreeMap<(u8, usize), Col> {
+pub(super) fn query_live(s: &MonitoringSession, start_col: i64, ms: i64, n: usize) -> BTreeMap<(u8, usize), Col> {
 	let mut out = None;
 	s.query_all(start_col, ms, n, |st, r| out = Some(normalize(st, r)));
 	out.unwrap()
 }
 
-fn query_twin(s: &MonitoringSession, start_col: i64, ms: i64, n: usize) -> BTreeMap<(u8, usize), Col> {
+pub(super) fn query_twin(s: &MonitoringSession, start_col: i64, ms: i64, n: usize) -> BTreeMap<(u8, usize), Col> {
 	let mut st = s.lock();
 	let r = s.query(&mut st, start_col, ms, n);
 	normalize(&st, &r)
@@ -185,7 +185,7 @@ const WIDTHS: [i64; 9] = [1000, 7000, 10_000, MIN, 5 * MIN, 15 * MIN, HOUR, 4 * 
 
 /// Compares the saved session with its twin over [t0, t1) in columns of every width, in chunks of an odd size (like the
 /// window's queries, not aligned to anything).
-fn compare(sim: &Sim, t0: i64, t1: i64, widths: &[i64], what: &str) {
+pub(super) fn compare(sim: &Sim, t0: i64, t1: i64, widths: &[i64], what: &str) {
 	for &ms in widths {
 		let (c0, c1) = (t0.div_euclid(ms), (t1 + ms - 1).div_euclid(ms));
 		let mut c = c0;
@@ -204,7 +204,7 @@ fn compare(sim: &Sim, t0: i64, t1: i64, widths: &[i64], what: &str) {
 }
 
 /// Total pings in the saved session over [t0, t1) (columns of a minute).
-fn count_live(s: &MonitoringSession, t0: i64, t1: i64, ms: i64) -> u64 {
+pub(super) fn count_live(s: &MonitoringSession, t0: i64, t1: i64, ms: i64) -> u64 {
 	let (c0, c1) = (t0.div_euclid(ms), (t1 + ms - 1).div_euclid(ms));
 	let mut total = 0;
 	let mut c = c0;
@@ -222,7 +222,7 @@ fn open_store(dir: &Path) -> Arc<ConfigStore> {
 
 /// A Saturday evening (UTC) before the change to daylight saving time in North America and Europe, so that a run of a
 /// day or two crosses local midnights, UTC midnights and, in those time zones, a 23-hour day.
-fn start_time() -> i64 {
+pub(super) fn start_time() -> i64 {
 	utc_ms(2026, 3, 7) + 20 * HOUR + 13 * MIN + 17_250
 }
 
@@ -355,7 +355,7 @@ fn saved_data_answers_like_memory() {
 	assert_eq!(store.rollup(now + 2 * HOUR).unwrap(), 0, "rolling up twice writes nothing");
 	compare(&sim, start - HOUR, now + HOUR, &WIDTHS, "rolled up");
 	// Closing writes the rest, and then everything comes from disk.
-	w.close_at(true, now + 10);
+	w.close_at(now + 10);
 	assert_eq!(sim.live.lock().disk_floor_unix, i64::MAX);
 	compare(&sim, start - HOUR, now + HOUR, &WIDTHS, "closed");
 	// The same from a store opened afresh (as another PingTracer would see it).
@@ -393,7 +393,7 @@ fn stop_and_start_reuse_files() {
 			sim.feed_until(now);
 			w.flush_at(now);
 		}
-		w.close_at(true, now);
+		w.close_at(now);
 		runs.push((run_start, now));
 		// A pause: nothing is sent.
 		now += 11 * MIN + run * 1000;
@@ -442,7 +442,7 @@ fn write_failures_are_retried() {
 	}
 	assert!(failures > 50);
 	store.fail_appends.store(0, Ordering::SeqCst);
-	w.close_at(true, now);
+	w.close_at(now);
 	compare(&sim, start, now, &WIDTHS, "recovered");
 }
 
@@ -591,7 +591,7 @@ fn full_resolution_retention() {
 	let dir = TempDir::new("raw-retention");
 	let start = start_time();
 	let (_sim, store, w, now) = run_sim(&dir.0, start, 50, 5 * MIN, 5000);
-	w.close_at(true, now);
+	w.close_at(now);
 	let days = store.raw_files();
 	assert!(days.len() >= 3);
 	// A cutoff in the middle of the second day deletes the first day only.
@@ -611,7 +611,7 @@ fn summaries_are_found_after_full_resolution_files_come_and_go() {
 	let dir = TempDir::new("files-moved");
 	let start = start_time();
 	let (_sim, store, w, now) = run_sim(&dir.0, start, 74, 5 * MIN, 5000);
-	w.close_at(true, now);
+	w.close_at(now);
 	store.rollup(now).unwrap();
 	let tiers = [Tier::M1, Tier::M15, Tier::H1];
 	// Every frame of every summary, which also makes the store remember where they are.
@@ -675,7 +675,7 @@ fn damage_only_removes_frames() {
 	let dir = TempDir::new("damage-src");
 	let start = start_time();
 	let (_sim, store, w, now) = run_sim(&dir.0, start, 28, 2 * MIN, 2000);
-	w.close_at(true, now);
+	w.close_at(now);
 	store.rollup(now + 3 * HOUR).unwrap();
 	drop(store);
 	let reference = open_store(&dir.0);
@@ -727,7 +727,7 @@ fn damage_only_removes_frames() {
 		let _ = damaged.rollup(now + 3 * HOUR);
 		let _ = damaged.delete_old(i64::MIN, now);
 		let w2 = RunWriter::new_at(Arc::clone(&damaged), 0, no_log(), now + HOUR);
-		w2.close_at(true, now + HOUR + MIN);
+		w2.close_at(now + HOUR + MIN);
 	}
 }
 
@@ -738,7 +738,7 @@ fn truncated_summary_files() {
 	let dir = TempDir::new("trunc-src");
 	let start = start_time();
 	let (_sim, store, w, now) = run_sim(&dir.0, start, 2, 3 * MIN, 3000);
-	w.close_at(true, now);
+	w.close_at(now);
 	drop(store);
 	let name = files_in(&dir.0).into_iter().find(|n| n.starts_with("1m-")).unwrap();
 	let bytes = std::fs::read(dir.0.join(&name)).unwrap();
@@ -794,21 +794,7 @@ fn removed_hosts_are_let_go() {
 	assert!(a.live.lock().disk_floor_unix < now);
 	compare(&b, start, removed_at + HOUR, &[1000, MIN, HOUR], "removed host");
 	compare(&a, start, now, &[1000, MIN, HOUR], "remaining host");
-	w.close_at(true, now);
-}
-
-/// Turning saving off while running: what can no longer change is saved, the rest stays in memory (as the floor says).
-#[test]
-fn saving_turned_off_while_running() {
-	let dir = TempDir::new("off");
-	let start = start_time();
-	let (mut sim, _store, w, mut now) = run_sim(&dir.0, start, 1, MIN, 1000);
-	w.close_at(false, now);
-	for _ in 0..30 {
-		now += MIN;
-		sim.feed_until(now);
-	}
-	compare(&sim, start, now, &[1000, MIN, 15 * MIN, HOUR], "saving off");
+	w.close_at(now);
 }
 
 /// Pings with times before what is already saved (the clock was set back) are dropped rather than written over saved
@@ -822,7 +808,7 @@ fn clock_set_back() {
 	// A ping recorded "in the past", at a hop that had none (a hop's own times never go back).
 	sim.live.load_records(9, &[PingSample::new(raw_to - 10_000 - sim.live.start_unix_ms, 5, ADDR_NONE)]);
 	w.flush_at(now + MIN);
-	w.close_at(true, now + 2 * MIN);
+	w.close_at(now + 2 * MIN);
 	assert_eq!(w.dropped(), 1);
 	let fresh = open_store(&dir.0);
 	assert_eq!(fresh.coverage(Tier::Raw).len(), 1, "no frame overlaps another");
@@ -834,7 +820,7 @@ fn another_instance_makes_it_stale() {
 	let dir = TempDir::new("stale");
 	let start = start_time();
 	let (_sim, store, w, now) = run_sim(&dir.0, start, 1, MIN, 1000);
-	w.close_at(true, now);
+	w.close_at(now);
 	let other = open_store(&dir.0);
 	assert!(!other.is_stale());
 	assert!(!store.is_stale(), "its own writes do not count");
@@ -857,7 +843,7 @@ fn load_opens_sessions_from_the_catalog() {
 	let (sim, _store, w, now) = run_sim(&dir, start, 2, MIN, 1000);
 	sim.live.set_destination_ttl(&mut sim.live.lock(), 6, true);
 	w.flush_at(now + 10 * MIN);
-	w.close_at(true, now + 10 * MIN);
+	w.close_at(now + 10 * MIN);
 	let set = ConfigDataSet::load(&root.0, "test-guid", "Test", &Hints::default(), &|m| panic!("{m}")).unwrap();
 	let sessions = set.sessions();
 	assert_eq!(sessions.len(), 1, "only slots with saved data");
@@ -878,7 +864,7 @@ fn day_files_open_on_their_own() {
 	let dir = TempDir::new("dayfile");
 	let start = start_time();
 	let (sim, store, w, now) = run_sim(&dir.0, start, 26, 2 * MIN, 1000);
-	w.close_at(true, now);
+	w.close_at(now);
 	let mut total = 0u64;
 	for (path, day_start, _) in store.raw_files() {
 		let info = super::day_file::describe(&path).unwrap();
@@ -1167,7 +1153,7 @@ fn a_changed_host_continues_the_slot() {
 		sim.feed_until(now);
 		w.flush_at(now);
 	}
-	w.close_at(true, now);
+	w.close_at(now);
 	compare(&sim, start, now, &WIDTHS, "after a change of host");
 	// Before the change, the first host's; after, the second's.
 	let fresh = open_store(&dir);
@@ -1226,7 +1212,7 @@ fn intervals_are_recorded() {
 	s.set_running(true);
 	assert_eq!(intervals(&s), vec![(2000, true), (500, true), (250, true)]);
 	s.load_records(1, &[PingSample::new(5, 12, ADDR_NONE)]);
-	w.close_at(true, crate::clock::now_unix_ms() + 1000);
+	w.close_at(crate::clock::now_unix_ms() + 1000);
 	let set = ConfigDataSet::load(&root.0, "test-guid", "Test", &Hints::default(), &|m| panic!("{m}")).unwrap();
 	let loaded = &set.sessions()[0];
 	assert_eq!(intervals(loaded), vec![(2000, true), (500, true), (250, true)], "read back");
@@ -1354,7 +1340,7 @@ fn converts_version_5() {
 		w.flush_at(now);
 	}
 	store.rollup(end + 2 * DAY_MS).unwrap();
-	w.close_at(true, now);
+	w.close_at(now);
 	drop(store);
 	downgrade_to_v5(&dir);
 	assert!(files_in(&dir).iter().all(|n| n.ends_with(".ptrc") || n.ends_with(".pts")), "{:?}", files_in(&dir));
@@ -1453,7 +1439,7 @@ fn old_data_directories_move_into_by_guid() {
 	assert_eq!(move_into_by_guid(&root.0, &[], &|m| panic!("{m}")), vec![g1]);
 	assert_eq!(move_old_dir(&root.0, g1), OldDir::Duplicate);
 	// Opening the configuration's data uses by-guid, and leaves the old folder alone.
-	let set = ConfigDataSet::new(&root.0, g1, "One").unwrap();
+	let set = ConfigDataSet::new(&root.0, g1, "One", true).unwrap();
 	assert_eq!(set.directory, config_dir(&root.0, g1));
 	assert!(old_config_dir(&root.0, g1).join("raw-2026-12-02.ptday").is_file());
 	// Deleting it leaves the newer data.
@@ -1464,7 +1450,7 @@ fn old_data_directories_move_into_by_guid() {
 	// An old folder of a configuration with nothing in by-guid (made by the older version) moves when its data is opened.
 	let g4 = "44444444-4444-4444-8444-444444444444";
 	std::fs::create_dir(old_config_dir(&root.0, g4)).unwrap();
-	let set = ConfigDataSet::new(&root.0, g4, "Four").unwrap();
+	let set = ConfigDataSet::new(&root.0, g4, "Four", true).unwrap();
 	assert!(set.directory.is_dir() && !old_config_dir(&root.0, g4).exists());
 
 	// Deleting a configuration deletes both.

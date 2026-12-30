@@ -508,7 +508,7 @@ impl Hub {
 		crate::rt::spawn_blocking(move || {
 			let rt = rt2;
 			let started = std::time::Instant::now();
-			let empty = || ConfigDataSet::new(&root, &guid, &display_name).expect("configuration ids are validated");
+			let empty = || ConfigDataSet::new(&root, &guid, &display_name, save).expect("configuration ids are validated");
 			let d = if save {
 				match ConfigDataSet::load(&root, &guid, &display_name, &hints, &|m| hub.on_log(m)) {
 					Ok(d) => d,
@@ -564,7 +564,8 @@ impl Hub {
 		self.begin_load(rt, cfg)
 	}
 
-	/// Frees a configuration's saved data some time after nothing uses it any more.
+	/// Frees a configuration's saved data some time after nothing uses it any more.  Data that is only in memory (while saving
+	/// is off) is kept: there would be no loading it again.
 	fn maybe_schedule_unload(self: &Arc<Self>, rt: &Arc<ConfigRuntime>) {
 		let mut r = lock(&rt.inner);
 		if !self.is_unused(&r, rt) || r.unload_timer.is_some() {
@@ -590,7 +591,7 @@ impl Hub {
 
 	/// Whether a configuration's data is loaded but not needed.  Call with the runtime locked.
 	fn is_unused(&self, r: &RtState, rt: &ConfigRuntime) -> bool {
-		if r.is_busy() || r.data_load.is_none() || r.loading {
+		if r.is_busy() || r.data_load.is_none() || r.loading || r.data.as_ref().is_some_and(|d| d.has_memory()) {
 			return false;
 		}
 		lock(&self.hub).channels.get(&rt.channel_key).is_none_or(|c| c.subscribers.is_empty())
@@ -940,6 +941,10 @@ impl Hub {
 				}
 			}
 			"listHistory" => client.enqueue_json(self.history_json()),
+			"getStorageUsage" => {
+				let (hub, client) = (Arc::clone(self), Arc::clone(client));
+				crate::rt::spawn_blocking(move || client.enqueue_json(hub.storage_usage_json()));
+			}
 			// Only the application's own windows offer it.
 			"deleteOldDataFolders" if client.local => self.handle_delete_old_data_folders(),
 			// The processes that use the network, for the configuration editor's process picker.
@@ -1056,7 +1061,7 @@ impl Hub {
 		};
 		// Taking the lock makes the data directory, if this is the first run.
 		self.update_name_links();
-		if lock(&self.settings).save_session_data && d.is_stale() {
+		if lock(&self.settings).save_session_data && !d.has_memory() && d.is_stale() {
 			self.on_log(format!("Reloading the saved data for {}: another PingTracer instance has run it since it was loaded.", cfg.display_name));
 			let Some(reloaded) = await_data(self.begin_load(rt, &cfg)).await else { return };
 			d = reloaded;
@@ -1265,13 +1270,18 @@ impl Hub {
 			if before != self.data_identity(&cfg) {
 				let reload = {
 					let r = lock(&rt.inner);
-					!r.is_busy() && r.data_load.is_some()
+					!r.is_busy() && r.data_load.is_some() && self.can_reload(&r)
 				};
 				if reload {
 					self.begin_load(&rt, &cfg);
 				}
 			}
 		}
+	}
+
+	/// Whether loading a configuration's data again would bring back all of it.  Not if some of it is only in memory.
+	fn can_reload(&self, r: &RtState) -> bool {
+		lock(&self.settings).save_session_data && r.data.as_ref().is_none_or(|d| !d.has_memory())
 	}
 
 	fn data_identity(&self, cfg: &PingConfiguration) -> String {
@@ -1337,9 +1347,9 @@ impl Hub {
 	}
 
 	fn handle_save_settings(self: &Arc<Self>, t: &Value) {
-		let (mut old_retention, mut new_retention, mut old_log_limit, mut new_log_limit, mut saving_turned_on) = (0, 0, 0, 0, false);
+		let (mut old_retention, mut new_retention, mut old_log_limit, mut new_log_limit, mut was_saving, mut saving) = (0, 0, 0, 0, false, false);
 		self.update_settings(|s| {
-			let was_saving = s.save_session_data;
+			was_saving = s.save_session_data;
 			old_log_limit = s.log_size_limit_mb;
 			s.log_size_limit_mb = int_or_none(t, "logSizeLimitMB").unwrap_or(s.log_size_limit_mb).clamp(1, MAX_LOG_SIZE_LIMIT_MB);
 			new_log_limit = s.log_size_limit_mb;
@@ -1347,7 +1357,10 @@ impl Hub {
 			s.max_hops_default = int_or_none(t, "maxHops").unwrap_or(s.max_hops_default).clamp(1, 255);
 			s.ping_payload_size_bytes = int_or_none(t, "payloadBytes").unwrap_or(s.ping_payload_size_bytes).clamp(0, 65500);
 			s.save_session_data = t.get("saveSessionData").and_then(Value::as_bool).unwrap_or(s.save_session_data);
-			saving_turned_on = s.save_session_data && !was_saving;
+			saving = s.save_session_data;
+			s.memory_retention_seconds =
+				long_or_none(t, "memoryRetentionSeconds").unwrap_or(s.memory_retention_seconds).clamp(MIN_RETENTION_SECONDS, MAX_RETENTION_SECONDS);
+			s.event_logging = t.get("eventLogging").and_then(Value::as_bool).unwrap_or(s.event_logging);
 			old_retention = s.global_data_retention_seconds;
 			s.global_data_retention_seconds =
 				long_or_none(t, "dataRetentionSeconds").unwrap_or(s.global_data_retention_seconds).clamp(MIN_RETENTION_SECONDS, MAX_RETENTION_SECONDS);
@@ -1359,32 +1372,68 @@ impl Hub {
 			// Culls now if the limit is exceeded.
 			crate::log_budget::set_limit_mb(new_log_limit);
 		}
-		// Runs in progress take the new ping timeout, maximum hops and saving setting now.  In the background: starting or
-		// stopping saving writes files.
+		// Runs in progress take the new ping timeout, maximum hops, saving and event logging settings now.  In the background:
+		// starting or stopping saving writes files.
 		let runtimes: Vec<_> = lock(&self.runtimes).values().cloned().collect();
 		for rt in &runtimes {
 			let run = lock(&rt.inner).run.clone();
 			if let Some(run) = run.filter(|r| r.is_running()) {
 				crate::rt::spawn_blocking(move || run.apply_settings());
+			} else if saving != was_saving {
+				self.apply_saving(rt);
 			}
 		}
-		// Saved data that is loaded but not running was loaded with the old settings: reload it for the configurations whose
-		// data they change (with saving off, nothing was loaded from disk; the retention matters to those using the global one).
-		if (new_retention != old_retention || saving_turned_on) && !runtimes.is_empty() {
+		// Saved data that is loaded but not running was loaded with the old retention: reload it for the configurations that
+		// use the global one.
+		if new_retention != old_retention && saving && was_saving && !runtimes.is_empty() {
 			for cfg in configs::load_all() {
 				let Some(rt) = self.find_runtime(&cfg.guid) else { continue };
-				if !saving_turned_on && cfg.data_retention_override_seconds > 0 {
+				if cfg.data_retention_override_seconds > 0 {
 					continue;
 				}
 				let reload = {
 					let r = lock(&rt.inner);
-					!r.is_busy() && r.data_load.is_some()
+					!r.is_busy() && r.data_load.is_some() && self.can_reload(&r)
 				};
 				if reload {
 					self.begin_load(&rt, &cfg);
 				}
 			}
 		}
+	}
+
+	/// Applies the saving setting, just changed, to the loaded data of a configuration that is not running.  When saving was
+	/// turned on, what was in memory is saved, and then everything saved is loaded.  (A run that starts meanwhile applies the
+	/// setting itself.)
+	fn apply_saving(self: &Arc<Self>, rt: &Arc<ConfigRuntime>) {
+		let (hub, rt) = (Arc::clone(self), Arc::clone(rt));
+		crate::rt::spawn_blocking(move || {
+			let data = lock(&rt.inner).data.clone();
+			let on = lock(&hub.settings).save_session_data;
+			if let Some(d) = &data {
+				if let Err(e) = d.set_saving(on, false) {
+					let name = load_config(&rt.guid).map(|c| c.display_name).unwrap_or_default();
+					hub.on_log(format!("{name}: Unable to save the graph data that was kept in memory (it stays in memory until PingTracer closes, and saving it is tried again when the configuration starts): {e}"));
+				}
+			}
+			let reload = on && {
+				let r = lock(&rt.inner);
+				!r.is_busy() && r.data_load.is_some() && hub.can_reload(&r)
+			};
+			if let Some(cfg) = load_config(&rt.guid).filter(|_| reload) {
+				hub.begin_load(&rt, &cfg);
+			} else {
+				hub.maybe_schedule_unload(&rt);
+			}
+		});
+	}
+
+	/// How much storage and memory the session data takes.  Reads the data directories, so call it on a blocking thread.
+	fn storage_usage_json(&self) -> String {
+		let (bytes, files) = config_data::storage_usage(&self.data_root());
+		let data: Vec<_> = lock(&self.runtimes).values().cloned().filter_map(|rt| lock(&rt.inner).data.clone()).collect();
+		let memory: u64 = data.iter().map(|d| d.memory_usage()).sum();
+		json!({ "type": "storageUsage", "sessionBytes": bytes, "sessionFiles": files, "memoryBytes": memory }).to_string()
 	}
 
 	fn history_json(&self) -> String {
@@ -1491,6 +1540,9 @@ impl Hub {
 			"payloadBytes": s.ping_payload_size_bytes,
 			"saveSessionData": s.save_session_data,
 			"dataRetentionSeconds": s.global_data_retention_seconds,
+			"memoryRetentionSeconds": s.memory_retention_seconds,
+			"eventLogging": s.event_logging,
+			"dataFolder": crate::service::native_folder_path(crate::settings::data_folder()),
 			"dataDirectory": full_path(&s.data_root()),
 			"logSizeLimitMB": s.log_size_limit_mb,
 			"logDirectory": logger::directory().map(full_path),

@@ -3,6 +3,8 @@
 //! configuration's data directory (`data/{configuration guid}/`) by a [`ConfigStore`] (format version 6; see
 //! `docs/storage.md`); sessions hold only what is not saved yet, and read the rest from disk when the graphs ask for it.
 //!
+//! While saving is off, the store keeps in memory what it would write (see [`super::store`]); everything else works the same.
+//!
 //! **Retention** applies to the full-resolution data and is measured in monitoring time, not calendar time: the newest
 //! `retention` worth of time during which the configuration was running is kept, however long ago that was.  Whole day
 //! files are deleted once all of their data is older than the cutoff, only while the configuration runs (from Start on),
@@ -18,6 +20,7 @@ use crate::clock;
 use std::fs::{File, OpenOptions};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Name of the lock file held while a configuration runs.
@@ -28,7 +31,7 @@ pub const MIN_GAP_MS: i64 = 5000;
 struct Inner {
 	sessions: Vec<Arc<MonitoringSession>>,
 	current_run_start: Option<i64>,
-	/// Saves the run in progress, while saving is on.
+	/// Takes the data of the run in progress to the store.
 	writer: Option<Arc<RunWriter>>,
 }
 
@@ -37,8 +40,12 @@ pub struct ConfigDataSet {
 	/// The configuration's data directory.
 	pub directory: PathBuf,
 	config_name: String,
-	/// Opened by loading, or when saving starts.
+	/// Opened by loading, or when a run starts.
 	store: OnceLock<Arc<ConfigStore>>,
+	/// Whether data is saved to disk, or only kept in memory.
+	saving: AtomicBool,
+	/// Writing what was in memory failed, and that was logged.
+	unsaved_logged: AtomicBool,
 	inner: Mutex<Inner>,
 }
 
@@ -106,6 +113,33 @@ pub fn old_config_dir(data_root: &Path, config_guid: &str) -> PathBuf {
 	data_root.join(config_guid)
 }
 
+/// How much storage the saved session data takes: (bytes, files), of every configuration, including those deleted from the
+/// list and the folders an older version left (see [`move_into_by_guid`]).
+pub fn storage_usage(data_root: &Path) -> (u64, usize) {
+	// Not links: the "by-name" folder has a second path to everything.
+	let folders = |dir: &Path| -> Vec<PathBuf> {
+		let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+		entries.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect()
+	};
+	let mut dirs = folders(&data_root.join(BY_GUID_FOLDER));
+	dirs.extend(folders(data_root).into_iter().filter(|d| d.file_name().is_some_and(|n| looks_like_guid(&n.to_string_lossy()))));
+	let mut total = (0, 0);
+	while let Some(d) = dirs.pop() {
+		dirs.extend(folders(&d));
+		for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+			if e.file_name() == LOCK_FILE_NAME {
+				continue;
+			}
+			// Asked of the file itself: Windows updates the size in a directory listing only when a file is closed.
+			if let Ok(m) = std::fs::symlink_metadata(e.path()).map_err(|_| ()).and_then(|m| if m.is_file() { Ok(m) } else { Err(()) }) {
+				total.0 += m.len();
+				total.1 += 1;
+			}
+		}
+	}
+	total
+}
+
 /// Moves a configuration's data directory from where 3.0.0-a5 and earlier kept it into `by-guid`, if it is there.
 pub fn move_old_dir(data_root: &Path, config_guid: &str) -> OldDir {
 	let from = old_config_dir(data_root, config_guid);
@@ -142,8 +176,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl ConfigDataSet {
-	/// An empty data set (nothing read from disk).
-	pub fn new(data_root: &Path, config_guid: &str, config_name: &str) -> Result<ConfigDataSet, String> {
+	/// An empty data set (nothing read from disk).  `saving`: whether what is added to it is saved to disk.
+	pub fn new(data_root: &Path, config_guid: &str, config_name: &str, saving: bool) -> Result<ConfigDataSet, String> {
 		if !is_valid_guid(config_guid) {
 			return Err("Invalid configuration id.".into());
 		}
@@ -156,13 +190,61 @@ impl ConfigDataSet {
 			directory: config_dir(data_root, config_guid),
 			config_name: config_name.to_string(),
 			store: OnceLock::new(),
+			saving: AtomicBool::new(saving),
+			unsaved_logged: AtomicBool::new(false),
 			inner: Mutex::new(Inner { sessions: Vec::new(), current_run_start: None, writer: None }),
 		})
 	}
 
-	/// The saved data (opened, and the directory indexed, when first needed).
+	/// The saved data (opened, and the directory indexed, when first needed), or while saving is off, what is kept in memory.
 	pub fn store(&self) -> Arc<ConfigStore> {
-		Arc::clone(self.store.get_or_init(|| Arc::new(ConfigStore::open(&self.directory, &self.config_guid, &self.config_name))))
+		Arc::clone(self.store.get_or_init(|| {
+			let open = if self.saving.load(Ordering::SeqCst) { ConfigStore::open } else { ConfigStore::in_memory };
+			Arc::new(open(&self.directory, &self.config_guid, &self.config_name))
+		}))
+	}
+
+	/// Whether any of the data is only in memory, and would be lost by unloading it.
+	pub fn has_memory(&self) -> bool {
+		self.store.get().is_some_and(|s| s.has_memory())
+	}
+
+	/// How much memory the data takes (bytes, about).
+	pub fn memory_usage(&self) -> u64 {
+		let sessions: u64 = self.sessions().iter().map(|s| s.lock().hops().map(|h| h.count.max(0) as u64 * 8).sum::<u64>()).sum();
+		sessions + self.store.get().map_or(0, |s| s.memory_usage())
+	}
+
+	/// Turns saving to disk on or off, whether or not the configuration is running.  Turning it on saves what was kept in
+	/// memory; what cannot be written stays in memory, and [`ConfigDataSet::apply_retention`] tries again.  `have_run_lock`:
+	/// the caller holds the run lock (else it is taken while writing).  Returns whether this changed anything.  Blocks.
+	pub fn set_saving(&self, on: bool, have_run_lock: bool) -> std::io::Result<bool> {
+		self.set_saving_at(on, have_run_lock, clock::now_unix_ms())
+	}
+
+	pub fn set_saving_at(&self, on: bool, have_run_lock: bool, now: i64) -> std::io::Result<bool> {
+		let changed = self.saving.swap(on, Ordering::SeqCst) != on;
+		let store = self.store();
+		let _lock = if on && !have_run_lock && store.has_memory() {
+			match self.try_acquire_run_lock()? {
+				Some(l) => Some(l),
+				None => return Err(std::io::Error::other("another PingTracer instance is running it")),
+			}
+		} else {
+			None
+		};
+		let result = store.set_saving(on, now);
+		if lock(&self.inner).writer.is_none() {
+			store.close_files(true, now);
+		}
+		if changed && on {
+			let runs = self.runs(now);
+			let inner = lock(&self.inner);
+			for s in &inner.sessions {
+				push_history(&inner, &runs, s);
+			}
+		}
+		result.map(|_| changed)
 	}
 
 	/// The sessions, by slot.
@@ -187,7 +269,7 @@ impl ConfigDataSet {
 	/// is converted first (`hints` says what the configuration is now, for assigning slots to older data), unless the
 	/// configuration is running in another PingTracer instance.  Nothing is deleted (but converted files).
 	pub fn load(data_root: &Path, config_guid: &str, config_name: &str, hints: &Hints, log: &dyn Fn(String)) -> Result<ConfigDataSet, String> {
-		let set = ConfigDataSet::new(data_root, config_guid, config_name)?;
+		let set = ConfigDataSet::new(data_root, config_guid, config_name, true)?;
 		let now = clock::now_unix_ms();
 		let v4 = set.directory.is_dir() && !migrate::v4_segments(&set.directory, config_guid).is_empty();
 		let v5 = set.directory.is_dir() && !convert::v5_files(&set.directory).is_empty();
@@ -334,7 +416,7 @@ impl ConfigDataSet {
 
 	// ----- Saving -----
 
-	/// The writer saving the run, made if needed (with the run lock held).
+	/// The writer taking the run's data to the store, made if needed (with the run lock held).
 	pub fn writer(&self, flush_interval_seconds: i32, log: LogFn) -> Arc<RunWriter> {
 		let mut inner = lock(&self.inner);
 		if let Some(w) = &inner.writer {
@@ -359,31 +441,42 @@ impl ConfigDataSet {
 		lock(&self.inner).writer.clone()
 	}
 
-	/// Stops the writer, if any.  `final_flush`: the monitors have stopped (see [`RunWriter::close`]).  Blocks.
-	pub fn close_writer(&self, final_flush: bool) {
+	/// Stops the writer, if any, once the monitors have stopped.  Blocks.
+	pub fn close_writer(&self) {
 		let w = lock(&self.inner).writer.take();
 		if let Some(w) = w {
-			w.close(final_flush);
+			w.close();
 		}
 	}
 
-	/// Applies the retention: while saving, rolls up summaries and deletes files past their keeping time (if
-	/// `delete_files`); otherwise discards data older than the retention from memory.  Returns the number of files deleted.
-	pub fn apply_retention(&self, retention_ms: i64, now_unix_ms: i64, delete_files: bool, log: &dyn Fn(String)) -> usize {
+	/// Applies the retention: rolls up summaries, and deletes what is past its keeping time (while saving is off, only from
+	/// memory).  Returns the number of files deleted.  Call with the run lock held.
+	pub fn apply_retention(&self, retention_ms: i64, now_unix_ms: i64, log: &dyn Fn(String)) -> usize {
 		let runs = self.runs(now_unix_ms);
 		// Recomputed every time (not only advanced), so that raising the retention while running stops deleting files.
 		let cutoff = compute_cutoff(&runs, retention_ms);
-		let mut deleted = 0;
-		if delete_files {
-			let store = self.store();
-			if let Err(e) = store.rollup(now_unix_ms) {
-				log(format!("Unable to summarize saved data: {e}"));
+		let store = self.store();
+		if store.has_unsaved() {
+			match store.write_memory(now_unix_ms) {
+				Ok(()) => {
+					if self.unsaved_logged.swap(false, Ordering::SeqCst) {
+						log("Saved the graph data that was kept in memory.".into());
+					}
+				}
+				Err(e) => {
+					if !self.unsaved_logged.swap(true, Ordering::SeqCst) {
+						log(format!("Unable to save the graph data that was kept in memory (it stays in memory, and saving it is tried again every minute): {e}"));
+					}
+				}
 			}
-			let (files, problems) = store.delete_old(cutoff, now_unix_ms);
-			deleted = files.len();
-			for p in problems.into_iter().chain(store.take_problems()) {
-				log(p);
-			}
+		}
+		if let Err(e) = store.rollup(now_unix_ms) {
+			log(format!("Unable to summarize graph data: {e}"));
+		}
+		let (files, problems) = store.delete_old(cutoff, now_unix_ms);
+		let deleted = files.len();
+		for p in problems.into_iter().chain(store.take_problems()) {
+			log(p);
 		}
 		let list = self.sessions();
 		for s in &list {

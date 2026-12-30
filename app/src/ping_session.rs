@@ -161,7 +161,7 @@ impl PingSession {
 		// Each host of a process is traced on its own, so its route can be traced however many there are.
 		let trace_route = config.do_trace_route && (hosts.len() == 1 || config.is_process());
 		let shared = Arc::new(RunShared { sent: AtomicI64::new(0), lost: AtomicI64::new(0) });
-		let event_log = EventLog::new(&config, config.event_log_file, Arc::clone(&events.log));
+		let event_log = EventLog::new(&config, Arc::clone(&events.log));
 		let interval_ms = config.ping_interval_ms;
 		Arc::new(PingSession {
 			config,
@@ -220,6 +220,31 @@ impl PingSession {
 		})
 	}
 
+	/// What the event log's START line says of the run.
+	fn event_log_start_fields(&self) -> String {
+		format!(
+			"mode={} interval={} timeout={}ms {}",
+			if self.trace_route { "traceroute" } else { "ping" },
+			fmt_interval(self.state.lock().unwrap().interval_ms),
+			self.timeout_ms(),
+			if self.config.is_process() {
+				format!("process={}", event_log::quote(self.config.process_name.trim()))
+			} else {
+				format!("hosts={}", event_log::quote(&host_list(&self.config).join(",")))
+			}
+		)
+	}
+
+	/// Starts or stops writing the event log file, as the settings and the configuration say.
+	fn apply_event_logging(&self) {
+		// Read with the lock held, so that of two changes at once the last one counts.
+		let _w = self.writer_lock.lock().unwrap();
+		let on = self.config.event_log_file && self.settings.lock().unwrap().event_logging;
+		let sessions: Vec<_> = self.state.lock().unwrap().monitors.iter().map(|m| Arc::clone(&m.session)).collect();
+		let hosts: Vec<_> = sessions.iter().map(|s| s.lock()).map(|st| (st.host_key.clone(), st.target)).collect();
+		self.event_log.set_writing(on, &self.event_log_start_fields(), &hosts);
+	}
+
 	fn save_to_disk(&self) -> bool {
 		self.settings.lock().unwrap().save_session_data
 	}
@@ -261,15 +286,11 @@ impl PingSession {
 		}
 		let now = clock::now_unix_ms();
 		self.data.begin_run(now);
+		self.apply_saving(true);
 		// Starting is when old data is discarded (never merely loading it): see ConfigDataSet.
 		self.prune_saved_data(now);
-		self.event_log.start(&format!(
-			"mode={} interval={} timeout={}ms hosts={}",
-			if self.trace_route { "traceroute" } else { "ping" },
-			fmt_interval(self.state.lock().unwrap().interval_ms),
-			self.timeout_ms(),
-			event_log::quote(&hosts.join(","))
-		));
+		self.apply_event_logging();
+		self.event_log.start(&self.event_log_start_fields());
 
 		let mut unresolved = Vec::new();
 		for (i, (host, _, _)) in slot_hosts(&self.config).into_iter().enumerate() {
@@ -470,9 +491,8 @@ impl PingSession {
 			return true;
 		}
 		{
-			// Under writer_lock, so that turning saving on or off (apply_settings) cannot miss this session.
 			let _w = self.writer_lock.lock().unwrap();
-			let writer = if self.save_to_disk() { Some(self.run_writer()) } else { None };
+			let writer = self.run_writer();
 			let mut st = self.state.lock().unwrap();
 			if self.stop_requested.load(Ordering::Relaxed) && quiet_failure {
 				return true;
@@ -481,9 +501,7 @@ impl PingSession {
 			st.monitors.push(Arc::clone(&monitor));
 			st.host_sessions.push((host.to_string(), Arc::clone(&session)));
 			drop(st);
-			if let Some(w) = writer {
-				w.add_session(&session);
-			}
+			writer.add_session(&session);
 		}
 		// After the writer follows the slot (so the change is saved), before the event log does (so it logs the new host).
 		let changed = !is_new && !same_host && session.set_occupant(&host_key, mode, &display_name, ip, !self.config.is_process());
@@ -533,14 +551,10 @@ impl PingSession {
 		}
 		let now = clock::now_unix_ms();
 		self.data.begin_run(now);
+		self.apply_saving(true);
 		self.prune_saved_data(now);
-		self.event_log.start(&format!(
-			"mode={} interval={} timeout={}ms process={}",
-			if self.trace_route { "traceroute" } else { "ping" },
-			fmt_interval(self.state.lock().unwrap().interval_ms),
-			self.timeout_ms(),
-			event_log::quote(&name)
-		));
+		self.apply_event_logging();
+		self.event_log.start(&self.event_log_start_fields());
 		let lease = process_net::acquire();
 		let note = process_net::tracing_status().err();
 		{
@@ -786,7 +800,7 @@ impl PingSession {
 		self.event_log.finish();
 		// Closing files blocks, so it runs on a thread meant for that.
 		let data = Arc::clone(&self.data);
-		let _ = tokio::task::spawn_blocking(move || data.close_writer(true)).await;
+		let _ = tokio::task::spawn_blocking(move || data.close_writer()).await;
 		let ended = self.state.lock().unwrap().sessions.clone();
 		let end = ended.iter().map(|s| s.to_unix_ms(s.lock().last_record_time_ms)).max().unwrap_or(0);
 		let now = clock::now_unix_ms();
@@ -826,9 +840,11 @@ impl PingSession {
 	}
 
 	/// Applies changed settings to the run in progress: the ping timeout and maximum hops (for pings sent from now on), and
-	/// saving to disk, which starts or stops for every host.  (The payload size is read for every ping, and the retention
+	/// whether graph data is saved to disk and the event log written.  (The payload size is read for every ping, and the retention
 	/// every time data is pruned.)  Blocks (it may create files), so call it on a blocking thread.
 	pub fn apply_settings(&self) {
+		// Even if the run is stopping: the data stays loaded.
+		self.apply_saving(false);
 		let (timeout_ms, max_hops) = {
 			let s = self.settings.lock().unwrap();
 			(s.ping_timeout_ms.clamp(200, 30000), s.max_hops_default)
@@ -846,34 +862,24 @@ impl PingSession {
 			m.set_timeout_ms(timeout_ms);
 			m.set_max_hops(max_hops);
 		}
-		self.update_writers();
+		self.apply_event_logging();
 	}
 
-	/// Starts saving the sessions that are not being saved, or stops saving all of them, as the settings say.
-	fn update_writers(&self) {
+	/// Starts or stops saving graph data to disk, as the settings say (what was kept in memory is saved then).  The writer
+	/// goes on as before; only where its data goes changes.
+	fn apply_saving(&self, starting: bool) {
 		let _w = self.writer_lock.lock().unwrap();
-		let sessions = {
-			let st = self.state.lock().unwrap();
-			if self.stop_requested.load(Ordering::Relaxed) {
-				return;
-			}
-			st.sessions.clone()
-		};
-		let saving = self.data.current_writer().is_some();
-		if !self.save_to_disk() {
-			if saving {
-				// The monitors keep running, so only the records that can no longer change are written.
-				self.data.close_writer(false);
-				self.log("Stopped saving graph data to disk.");
-			}
-			return;
-		}
-		let w = self.run_writer();
-		for s in &sessions {
-			w.add_session(s);
-		}
-		if !saving && !sessions.is_empty() {
-			self.log("Saving graph data to disk from now on.");
+		// Held throughout, so that the run (if it is stopping) does not release it meanwhile.
+		let run_lock = self.run_lock.lock().unwrap();
+		let on = self.save_to_disk();
+		match self.data.set_saving(on, run_lock.is_some()) {
+			Ok(changed) if changed && !starting => self.log(if on {
+				"Saving graph data to disk from now on, with what was kept in memory."
+			} else {
+				"Stopped saving graph data to disk.  It is kept in memory from now on."
+			}),
+			Ok(_) => {}
+			Err(e) => self.log(format!("Unable to save the graph data that was kept in memory (it stays in memory, and saving it is tried again while running): {e}")),
 		}
 	}
 
@@ -881,10 +887,10 @@ impl PingSession {
 		self.run_lock.lock().unwrap().take();
 	}
 
-	/// Discards data older than the retention (and the files that hold only such data, if saving to disk).
+	/// Discards data older than the retention (and the files that hold only such data, if saving to disk), and summarizes.
 	fn prune_saved_data(&self, now: i64) {
 		let log = Arc::clone(&self.events.log);
-		let deleted = self.data.apply_retention(self.retention_ms(), now, self.save_to_disk(), &move |m| log(m));
+		let deleted = self.data.apply_retention(self.retention_ms(), now, &move |m| log(m));
 		if deleted > 0 {
 			self.log(format!("Deleted {deleted} saved data file{} older than the configuration keeps.", if deleted == 1 { "" } else { "s" }));
 		}
@@ -947,5 +953,87 @@ impl SessionListener for RunListener {
 			}
 			_ => {}
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::settings::Settings;
+	use crate::storage::config_data;
+	use crate::storage::convert::Hints;
+
+	/// A real run (on the simulated network), with saving turned on and off while it goes on.
+	#[test]
+	fn saving_is_switched_during_a_run() {
+		let _alone = crate::send_phase::ONE_TEST_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+		let root = std::env::temp_dir().join(format!("pt-run-switch-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&root);
+		let config = PingConfiguration {
+			guid: "test-guid".into(),
+			display_name: "Test".into(),
+			hosts: vec!["sim:demo".into()],
+			ping_interval_ms: 100,
+			do_trace_route: false,
+			..Default::default()
+		};
+		// (Event logging stays off: it would write to the real data folder.)
+		let mut st = Settings::default();
+		st.data_flush_interval_seconds = 1;
+		st.ping_timeout_ms = 200;
+		let settings: SharedSettings = Arc::new(Mutex::new(st));
+		assert!(!settings.lock().unwrap().save_session_data && !settings.lock().unwrap().event_logging);
+		let data = Arc::new(config_data::ConfigDataSet::new(&root, &config.guid, "Test", false).unwrap());
+		let logged = Arc::new(Mutex::new(Vec::<String>::new()));
+		let l2 = Arc::clone(&logged);
+		let lock = data.try_acquire_run_lock().unwrap().unwrap();
+		let run = PingSession::new(config, Arc::clone(&settings), Arc::clone(&data), lock, PingSessionEvents {
+			session_created: Box::new(|_| {}),
+			log: Arc::new(move |m| l2.lock().unwrap().push(m)),
+			status_changed: Box::new(|_| {}),
+			stopped: Box::new(|| {}),
+			process_flows: Box::new(|_| {}),
+		});
+		let files = || config_data::storage_usage(&root).1;
+		let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+			let started = std::time::Instant::now();
+			while !done() {
+				assert!(started.elapsed() < Duration::from_secs(20), "{what}: {:?}", logged.lock().unwrap());
+				std::thread::sleep(Duration::from_millis(50));
+			}
+		};
+		assert!(run.start());
+		wait_for("kept in memory", &|| data.has_memory());
+		assert_eq!(files(), 0);
+		settings.lock().unwrap().save_session_data = true;
+		run.apply_settings();
+		assert!(!data.has_memory());
+		let saved = files();
+		assert!(saved > 0);
+		settings.lock().unwrap().save_session_data = false;
+		run.apply_settings();
+		let size = config_data::storage_usage(&root).0;
+		wait_for("kept in memory again", &|| data.has_memory());
+		assert_eq!(config_data::storage_usage(&root).0, size, "nothing more is written");
+		crate::rt::block_on(run.stop());
+		assert!(data.has_memory());
+		assert_eq!(config_data::storage_usage(&root).0, size);
+		// Turned on after the run: every ping that got a result is saved.
+		assert!(data.set_saving(true, false).unwrap());
+		let sent = run.sent_count();
+		let count = |d: &config_data::ConfigDataSet| {
+			let (s, mut n) = (d.slot(1).unwrap(), 0);
+			let now = clock::now_unix_ms();
+			s.query_all(now / 60_000 - 3, 60_000, 5, |_, r| n = r.iter().map(|c| c.1.n.iter().map(|n| *n as i64).sum::<i64>()).sum());
+			n
+		};
+		let n = count(&data);
+		assert!(n > 5 && n <= sent && n >= sent - 10, "{n} of {sent}");
+		let loaded = config_data::ConfigDataSet::load(&root, "test-guid", "Test", &Hints::default(), &|m| panic!("{m}")).unwrap();
+		assert_eq!(count(&loaded), n);
+		let logged = logged.lock().unwrap().clone();
+		assert_eq!(logged.iter().filter(|m| m.contains("Saving graph data to disk from now on")).count(), 1, "{logged:?}");
+		assert_eq!(logged.iter().filter(|m| m.contains("Stopped saving graph data")).count(), 1, "{logged:?}");
+		let _ = std::fs::remove_dir_all(&root);
 	}
 }

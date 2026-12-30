@@ -2,7 +2,8 @@ PingTracer event logs
 =====================
 
 While a ping configuration runs, PingTracer writes its significant network events to a file in this folder named after
-the configuration (if the configuration's "Write an event log file" option is on).  It does not record every ping:
+the configuration, if event logging is enabled in PingTracer's settings (it is off at first) and the configuration's
+"Write an event log file" option is on.  It does not record every ping:
 only outages, episodes of packet loss or high latency, route changes, and one line of statistics per host per hour.
 A day without trouble is 24 lines per host, and every problem stands out.
 
@@ -39,9 +40,10 @@ Latency values are round trip times in milliseconds:
 
 Events
 ------
-START        Monitoring started: mode=ping or mode=traceroute, interval= between pings, timeout=, hosts= (or
-             process= for a configuration that monitors a program), utc_offset=, version=.
-STOP         Monitoring stopped.  Nothing is known about the time until the next START.
+START        Monitoring started, or event logging was enabled while monitoring.  mode=ping or mode=traceroute,
+             interval= between pings, timeout=, hosts= (or process= for a configuration that monitors a program),
+             utc_offset=, version=.
+STOP         Monitoring stopped, or event logging was disabled.  Nothing is known about the time until the next START.
 INTERVAL     The ping rate changed (interval=).  (Version 3.0.0-a4 and earlier could also log PAUSE: the rate was set
              to 0, and RESUME: pinging again.)
 PROCESS      (program monitoring) state=running (instances=), stopped or waiting.

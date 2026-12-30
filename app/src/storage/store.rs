@@ -10,9 +10,13 @@
 //! configuration was monitoring.  Frames of one tier never overlap; should they (a write retried after an error that left
 //! the first attempt behind, or a clock set back), a frame that contains others replaces them and any other overlapping
 //! frame is ignored, so nothing is counted twice.
+//!
+//! **In memory.**  While saving is off, a store writes nothing to the disk: the same frames go into files in memory
+//! ([`MemFile`]), so the graphs have the same summaries, and full resolution costs one or two bytes a ping.  When saving is
+//! turned on, [`ConfigStore::set_saving`] writes them to the disk.
 
 use super::codec::*;
-use super::frame::{self, AppendFile, FileKind, FrameInfo};
+use super::frame::{self, AppendFile, FileKind, FrameInfo, MemFile, Source};
 use super::records::RouteEventKind;
 use super::session::SessionMode;
 use super::stats::{NO_ADDR, Stats};
@@ -281,9 +285,34 @@ struct FileEntry {
 	frames: Option<Vec<FrameInfo>>,
 	/// The size it had when indexed or last appended to (to notice another PingTracer instance writing to it).
 	size: u64,
+	/// A file in memory (its `path` is only a name for it: see [`MEMORY_FOLDER`]).
+	mem: Option<Arc<MemFile>>,
+}
+
+/// Files in memory have paths in this folder of the configuration's data directory, which does not exist.
+const MEMORY_FOLDER: &str = "(memory)";
+
+/// Where to read frames from.
+#[derive(Clone)]
+struct FileRef {
+	path: PathBuf,
+	mem: Option<Arc<MemFile>>,
+}
+
+impl FileRef {
+	fn open(&self) -> io::Result<Source> {
+		match &self.mem {
+			Some(m) => Ok(Source::Memory(Arc::clone(m))),
+			None => File::open(&self.path).map(Source::Disk),
+		}
+	}
 }
 
 impl FileEntry {
+	fn file_ref(&self) -> FileRef {
+		FileRef { path: self.path.clone(), mem: self.mem.clone() }
+	}
+
 	fn period(&self) -> (i64, i64) {
 		self.tier.period(self.period_t)
 	}
@@ -477,6 +506,11 @@ struct Inner {
 	appenders: HashMap<PathBuf, AppendFile>,
 	/// Problems found (damage, unreadable files), already logged.
 	problems: Vec<String>,
+	/// Saving is off: frames go into files in memory, and the files on disk are left as they are.
+	in_memory: bool,
+	/// By tier: hosts were described while saving was off.  Files in memory do not hold catalogs (this store's own serves),
+	/// so the files on disk need one when saving is turned on.
+	catalog_unsaved: [bool; 4],
 }
 
 impl Inner {
@@ -499,6 +533,8 @@ pub struct ConfigStore {
 	inner: Mutex<Inner>,
 	/// Held while frames are decoded ahead of a query (see [`ConfigStore::warm`]).
 	warming: Mutex<()>,
+	/// Held while the files in memory are written to the disk.
+	unloading: Mutex<()>,
 	/// Tests: how many of the next appends fail (as a full disk would make them).
 	#[cfg(test)]
 	pub fail_appends: std::sync::atomic::AtomicU32,
@@ -518,19 +554,121 @@ impl ConfigStore {
 	/// Opens a configuration's directory (which need not exist) and indexes its summary files.  Reads only frame headers,
 	/// the catalogs and the route events.
 	pub fn open(directory: &Path, config_guid: &str, config_name: &str) -> ConfigStore {
-		let store = ConfigStore {
+		let store = ConfigStore::empty(directory, config_guid, config_name);
+		store.refresh();
+		store
+	}
+
+	/// A store that keeps what is written to it in memory, for when saving is off.  Does not read the directory.
+	pub fn in_memory(directory: &Path, config_guid: &str, config_name: &str) -> ConfigStore {
+		let store = ConfigStore::empty(directory, config_guid, config_name);
+		lock(&store.inner).in_memory = true;
+		// (An earlier store in memory used the same names.)
+		lock(&CACHE).forget(directory);
+		store
+	}
+
+	fn empty(directory: &Path, config_guid: &str, config_name: &str) -> ConfigStore {
+		ConfigStore {
 			directory: directory.to_path_buf(),
 			config_guid: config_guid.to_string(),
 			config_name: Mutex::new(config_name.to_string()),
 			inner: Mutex::new(Inner::default()),
 			warming: Mutex::new(()),
+			unloading: Mutex::new(()),
 			#[cfg(test)]
 			fail_appends: std::sync::atomic::AtomicU32::new(0),
 			#[cfg(test)]
 			fail_after: std::sync::atomic::AtomicI64::new(-1),
-		};
-		store.refresh();
-		store
+		}
+	}
+
+	// ----- Saving on and off -----
+
+	/// Turns saving to disk on or off for this store.
+	///
+	/// Off: what is written from now on is kept in memory.  The files on disk stay, and are still read.
+	/// On: indexes the files on disk, and writes what is in memory to them.  What cannot be written stays in memory (and
+	/// readable); [`ConfigStore::write_memory`] tries again.
+	pub fn set_saving(&self, on: bool, now: i64) -> io::Result<()> {
+		if on {
+			if lock(&self.inner).in_memory {
+				self.index(true);
+			}
+			self.write_memory(now)
+		} else {
+			let mut inner = lock(&self.inner);
+			inner.in_memory = true;
+			inner.appenders.clear();
+			Ok(())
+		}
+	}
+
+	/// Whether saving is on, but something is still only in memory (it could not be written).
+	pub fn has_unsaved(&self) -> bool {
+		let inner = lock(&self.inner);
+		!inner.in_memory && (inner.catalog_unsaved.contains(&true) || inner.files.iter().any(|f| f.mem.is_some()))
+	}
+
+	/// Whether any data is only in memory.
+	pub fn has_memory(&self) -> bool {
+		lock(&self.inner).files.iter().any(|f| f.mem.as_ref().is_some_and(|m| !m.is_empty()))
+	}
+
+	/// The size of the data that is only in memory.
+	pub fn memory_usage(&self) -> u64 {
+		lock(&self.inner).files.iter().filter_map(|f| f.mem.as_ref()).map(|m| m.len()).sum()
+	}
+
+	/// Writes the files in memory to the disk, if saving is on.
+	pub fn write_memory(&self, now: i64) -> io::Result<()> {
+		let _one_at_a_time = lock(&self.unloading);
+		loop {
+			let next = {
+				let inner = lock(&self.inner);
+				if inner.in_memory {
+					return Ok(());
+				}
+				inner.files.iter().find(|f| f.mem.is_some()).map(|f| (f.path.clone(), f.tier, f.period_t, Arc::clone(f.mem.as_ref().unwrap())))
+			};
+			let Some((path, tier, t, mem)) = next else { break };
+			let frames = mem.frames();
+			if !frames.is_empty() {
+				// While both hold them, they count once (see "Coverage").
+				self.append_to_disk(&mut lock(&self.inner), tier, t, &frames.iter().map(|f| f.1.as_ref()).collect::<Vec<_>>())?;
+			}
+			let mut inner = lock(&self.inner);
+			if mem.count() == frames.len() {
+				// Not emptied: a query may be reading it.
+				inner.files.retain(|f| f.path != path);
+			} else {
+				// Saving was turned off again meanwhile, and more has been added.
+				for (offset, _) in &frames {
+					mem.remove(*offset);
+				}
+				if let Some(kept) = inner.files.iter_mut().find(|f| f.path == path).and_then(|f| f.frames.as_mut()) {
+					kept.retain(|k| !frames.iter().any(|(offset, _)| *offset == k.offset));
+				}
+			}
+			inner.files_moved();
+			inner.coverage[tier as usize] = None;
+			lock(&CACHE).forget(&path);
+		}
+		for tier in TIERS {
+			let hosts: Vec<(HostDesc, i64)> = {
+				let inner = lock(&self.inner);
+				if inner.in_memory || !inner.catalog_unsaved[tier as usize] {
+					continue;
+				}
+				inner.catalog.iter().map(|e| (e.desc.clone(), e.last_seen)).collect()
+			};
+			self.append_catalog_in(tier, now, &hosts)?;
+			let mut inner = lock(&self.inner);
+			// (If saving was turned off again meanwhile, the catalog went nowhere.)
+			let unsaved = inner.in_memory;
+			inner.catalog_unsaved[tier as usize] = unsaved;
+		}
+		Ok(())
 	}
 
 	pub fn set_config_name(&self, name: &str) {
@@ -540,13 +678,18 @@ impl ConfigStore {
 	/// Indexes the directory again (after another PingTracer instance wrote to it).  Files this store has open for
 	/// appending are kept.
 	pub fn refresh(&self) {
+		self.index(false);
+	}
+
+	/// [`ConfigStore::refresh`], keeping the files in memory.  `saving`: also ends keeping data in memory.
+	fn index(&self, saving: bool) {
 		let mut entries: Vec<FileEntry> = Vec::new();
 		if let Ok(rd) = std::fs::read_dir(&self.directory) {
 			for e in rd.flatten() {
 				let name = e.file_name().to_string_lossy().into_owned();
 				if let Some((tier, t)) = Tier::parse_file_name(&name) {
 					if let Some(m) = e.metadata().ok().filter(|m| m.is_file()) {
-						entries.push(FileEntry { path: e.path(), tier, period_t: t, frames: None, size: m.len() });
+						entries.push(FileEntry { path: e.path(), tier, period_t: t, frames: None, size: m.len(), mem: None });
 					}
 				}
 			}
@@ -591,6 +734,25 @@ impl ConfigStore {
 		events.sort_by_key(|e: &StoredEvent| e.time);
 		events.dedup();
 		let mut inner = lock(&self.inner);
+		if inner.files.iter().any(|f| f.mem.is_some()) || inner.in_memory {
+			entries.extend(inner.files.extract_if(.., |f| f.mem.is_some()));
+			entries.sort_by_key(|f| (f.tier, f.period_t));
+			for c in std::mem::take(&mut inner.catalog) {
+				merge_catalog(&mut catalog, c.desc, c.last_seen, c.written);
+			}
+			events.append(&mut inner.events);
+			events.sort_by_key(|e| e.time);
+			let mut unique: Vec<StoredEvent> = Vec::with_capacity(events.len());
+			for e in events {
+				if !unique.iter().rev().take_while(|u| u.time == e.time).any(|u| *u == e) {
+					unique.push(e);
+				}
+			}
+			events = unique;
+		}
+		if saving {
+			inner.in_memory = false;
+		}
 		inner.files = entries;
 		inner.catalog = catalog;
 		inner.tier_descs = tier_descs;
@@ -629,7 +791,7 @@ impl ConfigStore {
 		if left.is_empty() {
 			return best.into_values().collect();
 		}
-		let frames: Vec<(PathBuf, FrameInfo)> = {
+		let frames: Vec<(FileRef, FrameInfo)> = {
 			let mut inner = lock(&self.inner);
 			let mut out = Vec::new();
 			// Each tier answers only after the coarser ones end.
@@ -641,7 +803,7 @@ impl ConfigStore {
 				let mut tier_end = end;
 				for (fi, f) in resolved(&mut inner, tier).iter() {
 					if f.header.from >= end {
-						out.push((inner.files[*fi].path.clone(), *f));
+						out.push((inner.files[*fi].file_ref(), *f));
 						tier_end = tier_end.max(f.header.to);
 					}
 				}
@@ -650,14 +812,14 @@ impl ConfigStore {
 			out.sort_by_key(|(_, f)| std::cmp::Reverse(f.header.to));
 			out
 		};
-		let mut files: HashMap<PathBuf, Option<File>> = HashMap::new();
+		let mut files: HashMap<PathBuf, Option<Source>> = HashMap::new();
 		for (path, info) in frames {
 			left.retain(|l| info.header.to > l.1);
 			if left.is_empty() {
 				break;
 			}
-			let Some(file) = files.entry(path.clone()).or_insert_with(|| File::open(&path).ok()) else { continue };
-			let Some(d) = self.decode(file_id(&path), file, &info) else { continue };
+			let Some(file) = files.entry(path.path.clone()).or_insert_with(|| path.open().ok()) else { continue };
+			let Some(d) = self.decode(file_id(&path.path), file, &info) else { continue };
 			let (hosts, ends): (&[HostDesc], Vec<(usize, i64)>) = match &d {
 				Decoded::Raw(b) => (&b.hosts, b.series.iter().filter_map(|s| s.pings.last().map(|p| (s.host, p.time))).collect()),
 				Decoded::Summary(b) => (
@@ -759,12 +921,12 @@ impl ConfigStore {
 		}
 	}
 
-	fn decode(&self, fid: u32, file: &File, info: &FrameInfo) -> Option<Decoded> {
+	fn decode(&self, fid: u32, file: &Source, info: &FrameInfo) -> Option<Decoded> {
 		let key = cache_key(fid, info);
 		if let Some(Cached::Frame(d)) = lock(&CACHE).get(&key) {
 			return Some(d);
 		}
-		let payload = frame::read_frame(file, info).ok()?;
+		let payload = file.read_frame(info).ok()?;
 		let d = match info.header.kind {
 			FRAME_RAW => Decoded::Raw(Arc::new(RawBatch::decode(&payload, info.header.from).ok()?)),
 			FRAME_SUMMARY => Decoded::Summary(Arc::new(SummaryBatch::decode(&payload, info.header.from).ok()?)),
@@ -776,7 +938,7 @@ impl ConfigStore {
 
 	/// A summary frame's totals: from the cache, else decoded (without caching the whole frame, which would push out
 	/// the totals of others).
-	fn totals(&self, fid: u32, file: &File, info: &FrameInfo) -> Option<Arc<FrameTotals>> {
+	fn totals(&self, fid: u32, file: &Source, info: &FrameInfo) -> Option<Arc<FrameTotals>> {
 		let mut key = cache_key(fid, info);
 		key.5 = true;
 		if let Some(Cached::Totals(t)) = lock(&CACHE).get(&key) {
@@ -785,7 +947,7 @@ impl ConfigStore {
 		let whole = lock(&CACHE).get(&cache_key(fid, info));
 		let b = match whole {
 			Some(Cached::Frame(Decoded::Summary(b))) => b,
-			_ => Arc::new(SummaryBatch::decode(&frame::read_frame(file, info).ok()?, info.header.from).ok()?),
+			_ => Arc::new(SummaryBatch::decode(&file.read_frame(info).ok()?, info.header.from).ok()?),
 		};
 		let t = Arc::new(FrameTotals::of(&b, info.header.from, info.header.to));
 		lock(&CACHE).put(key, Cached::Totals(Arc::clone(&t)));
@@ -796,19 +958,19 @@ impl ConfigStore {
 	/// their totals where `use_totals` says so, else the whole frame (as many as the cache can hold).  Worth it only for
 	/// many frames (years of daily frames, the first time).  One store warms one set at a time, so that queries of
 	/// several hosts at once (each wanting the same frames) do not decode them each.
-	fn warm(&self, files: &[(PathBuf, Vec<FrameInfo>)], use_totals: &dyn Fn(&FrameInfo) -> bool) {
+	fn warm(&self, files: &[(FileRef, Vec<FrameInfo>)], use_totals: &dyn Fn(&FrameInfo) -> bool) {
 		const MIN_JOBS: usize = 64;
-		let missing = || -> Vec<(u32, &Path, FrameInfo, bool)> {
+		let missing = || -> Vec<(u32, &FileRef, FrameInfo, bool)> {
 			let cache = lock(&CACHE);
 			let mut v = Vec::new();
 			for (path, frames) in files {
-				let fid = file_id(path);
+				let fid = file_id(&path.path);
 				for info in frames {
 					let t = use_totals(info);
 					let mut key = cache_key(fid, info);
 					key.5 = t;
 					if !cache.map.contains_key(&key) {
-						v.push((fid, path.as_path(), *info, t));
+						v.push((fid, path, *info, t));
 					}
 				}
 			}
@@ -833,11 +995,11 @@ impl ConfigStore {
 		std::thread::scope(|sc| {
 			for _ in 0..threads {
 				sc.spawn(|| {
-					let mut open: HashMap<u32, Option<File>> = HashMap::new();
+					let mut open: HashMap<u32, Option<Source>> = HashMap::new();
 					loop {
 						let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 						let Some((fid, path, info, totals)) = jobs.get(i) else { break };
-						let Some(file) = open.entry(*fid).or_insert_with(|| File::open(path).ok()) else { continue };
+						let Some(file) = open.entry(*fid).or_insert_with(|| path.open().ok()) else { continue };
 						if *totals {
 							self.totals(*fid, file, info);
 						} else {
@@ -850,7 +1012,7 @@ impl ConfigStore {
 	}
 
 	/// Frames of a tier that overlap a set of intervals, grouped by file: (path, frames).
-	fn frames_in(&self, tier: Tier, set: &[(i64, i64)]) -> Vec<(PathBuf, Vec<FrameInfo>)> {
+	fn frames_in(&self, tier: Tier, set: &[(i64, i64)]) -> Vec<(FileRef, Vec<FrameInfo>)> {
 		let mut inner = lock(&self.inner);
 		if tier == Tier::Raw {
 			if let (Some(a), Some(b)) = (set.first(), set.last()) {
@@ -865,7 +1027,7 @@ impl ConfigStore {
 				by_file.entry(*fi).or_default().push(*f);
 			}
 		}
-		by_file.into_iter().map(|(i, v)| (inner.files[i].path.clone(), v)).collect()
+		by_file.into_iter().map(|(i, v)| (inner.files[i].file_ref(), v)).collect()
 	}
 
 	/// Reads one slot's statistics, by row, for columns of `ms` starting at column `start_col`, from the data before `before`
@@ -905,8 +1067,8 @@ impl ConfigStore {
 				self.warm(&files, &use_totals);
 			}
 			for (path, frames) in files {
-				let Ok(file) = File::open(&path) else { continue };
-				let fid = file_id(&path);
+				let Ok(file) = path.open() else { continue };
+				let fid = file_id(&path.path);
 				for info in frames {
 					let (from, to) = (info.header.from, info.header.to);
 					if use_totals(&info) {
@@ -982,8 +1144,8 @@ impl ConfigStore {
 	pub fn count_pings(&self, tier: Tier, set: &[(i64, i64)]) -> u64 {
 		let mut n = 0u64;
 		for (path, frames) in self.frames_in(tier, set) {
-			let Ok(file) = File::open(&path) else { continue };
-			let fid = file_id(&path);
+			let Ok(file) = path.open() else { continue };
+			let fid = file_id(&path.path);
 			for info in frames.iter().filter(|f| contains(set, f.header.from, f.header.to) || f.header.from == f.header.to) {
 				let (from, to) = (info.header.from, info.header.to);
 				n += match self.decode(fid, &file, info) {
@@ -1008,8 +1170,8 @@ impl ConfigStore {
 	pub fn read_raw(&self, t0: i64, t1: i64) -> Vec<(FrameInfo, Arc<RawBatch>)> {
 		let mut out = Vec::new();
 		for (path, frames) in self.frames_in(Tier::Raw, &[(t0, t1)]) {
-			let Ok(file) = File::open(&path) else { continue };
-			let fid = file_id(&path);
+			let Ok(file) = path.open() else { continue };
+			let fid = file_id(&path.path);
 			for info in frames {
 				if let Some(Decoded::Raw(b)) = self.decode(fid, &file, &info) {
 					out.push((info, b));
@@ -1023,9 +1185,9 @@ impl ConfigStore {
 	fn read_summaries(&self, tier: Tier, t0: i64, t1: i64) -> Vec<(FrameInfo, Option<Arc<SummaryBatch>>)> {
 		let mut out = Vec::new();
 		for (path, frames) in self.frames_in(tier, &[(t0, t1)]) {
-			let file = File::open(&path).ok();
+			let file = path.open().ok();
 			for info in frames {
-				let d = file.as_ref().and_then(|f| self.decode(file_id(&path), f, &info));
+				let d = file.as_ref().and_then(|f| self.decode(file_id(&path.path), f, &info));
 				out.push((info, match d {
 					Some(Decoded::Summary(b)) => Some(b),
 					_ => None,
@@ -1040,6 +1202,47 @@ impl ConfigStore {
 	/// Appends frames to the file of `tier` whose period contains `t`, making the file if needed.  Every frame must lie
 	/// within that period.
 	fn append(&self, tier: Tier, t: i64, frames: &[Vec<u8>]) -> io::Result<()> {
+		let mut inner = lock(&self.inner);
+		let frames: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
+		if inner.in_memory { self.append_to_memory(&mut inner, tier, t, &frames) } else { self.append_to_disk(&mut inner, tier, t, &frames) }
+	}
+
+	/// [`ConfigStore::append`] to a file in memory.
+	fn append_to_memory(&self, inner: &mut Inner, tier: Tier, t: i64, frames: &[&[u8]]) -> io::Result<()> {
+		if frames.iter().all(|f| frame::parse_header(f).is_some_and(|h| h.kind == FRAME_CATALOG)) {
+			inner.catalog_unsaved[tier as usize] = true;
+			return Ok(());
+		}
+		let name = tier.file_name(t);
+		let path = self.directory.join(MEMORY_FOLDER).join(&name);
+		let i = match inner.files.iter().position(|f| f.path == path) {
+			Some(i) => i,
+			None => {
+				let period_t = Tier::parse_file_name(&name).map_or(t, |x| x.1);
+				inner.files.push(FileEntry { path: path.clone(), tier, period_t, frames: Some(Vec::new()), size: 0, mem: Some(Default::default()) });
+				inner.files.sort_by_key(|f| (f.tier, f.period_t));
+				inner.files_moved();
+				inner.files.iter().position(|f| f.path == path).unwrap()
+			}
+		};
+		let entry = &mut inner.files[i];
+		for f in frames {
+			if frame::parse_header(f).is_some_and(|h| h.kind == FRAME_CATALOG) {
+				inner.catalog_unsaved[tier as usize] = true;
+				continue;
+			}
+			let info = entry.mem.as_ref().unwrap().append(f)?;
+			if matches!(info.header.kind, FRAME_RAW | FRAME_SUMMARY) {
+				entry.frames.get_or_insert_with(Vec::new).push(info);
+			}
+		}
+		inner.resolved[tier as usize] = None;
+		inner.coverage[tier as usize] = None;
+		Ok(())
+	}
+
+	/// [`ConfigStore::append`] to a file on disk.
+	fn append_to_disk(&self, inner: &mut Inner, tier: Tier, t: i64, frames: &[&[u8]]) -> io::Result<()> {
 		#[cfg(test)]
 		#[allow(deprecated)] // fetch_update is try_update in newer Rust.
 		{
@@ -1053,7 +1256,6 @@ impl ConfigStore {
 		}
 		let path = self.directory.join(tier.file_name(t));
 		let (period_start, period_end) = tier.period(t);
-		let mut inner = lock(&self.inner);
 		if !inner.appenders.contains_key(&path) {
 			std::fs::create_dir_all(&self.directory)?;
 			let info = FileInfo {
@@ -1093,7 +1295,7 @@ impl ConfigStore {
 					f.size = size;
 				}
 				None => {
-					inner.files.push(FileEntry { path: path.clone(), tier, period_t: t, frames: Some(data), size });
+					inner.files.push(FileEntry { path: path.clone(), tier, period_t: t, frames: Some(data), size, mem: None });
 					inner.files.sort_by_key(|f| (f.tier, f.period_t));
 					inner.files_moved();
 				}
@@ -1104,7 +1306,7 @@ impl ConfigStore {
 			inner.coverage[tier as usize] = None;
 		}
 		let appender = inner.appenders.get_mut(&path).unwrap();
-		let infos = match appender.append_all(&frames.iter().map(|f| f.as_slice()).collect::<Vec<_>>()) {
+		let infos = match appender.append_all(frames) {
 			Ok(i) => i,
 			Err(e) => {
 				// Opened again (and checked) before the next append.
@@ -1298,6 +1500,7 @@ impl ConfigStore {
 
 	/// Deletes full-resolution day files that end before `raw_cutoff`, and summary files past their tier's keeping time
 	/// (1-minute files only once they are rolled up).  Returns the names of the files deleted, and the problems met.
+	/// While saving is off, only data in memory is deleted; there, full resolution goes frame by frame, not by whole days.
 	pub fn delete_old(&self, raw_cutoff: i64, now: i64) -> (Vec<String>, Vec<String>) {
 		let (mut deleted, mut problems) = (Vec::new(), Vec::new());
 		let m15 = self.coverage(Tier::M15);
@@ -1306,7 +1509,25 @@ impl ConfigStore {
 			let mut inner = lock(&self.inner);
 			let mut v = Vec::new();
 			for i in 0..inner.files.len() {
+				if let Some(mem) = inner.files[i].mem.clone().filter(|_| inner.files[i].tier == Tier::Raw) {
+					let frames = inner.files[i].frames.get_or_insert_with(Vec::new);
+					let before = frames.len();
+					frames.retain(|f| {
+						let keep = f.header.to > raw_cutoff;
+						if !keep {
+							mem.remove(f.offset);
+						}
+						keep
+					});
+					if frames.len() < before {
+						inner.resolved[Tier::Raw as usize] = None;
+						inner.coverage[Tier::Raw as usize] = None;
+					}
+				}
 				let f = &inner.files[i];
+				if inner.in_memory && f.mem.is_none() {
+					continue;
+				}
 				let (_, end) = f.period();
 				let old = match f.tier {
 					Tier::Raw => end <= raw_cutoff,
@@ -1332,9 +1553,12 @@ impl ConfigStore {
 		for (path, tier) in victims {
 			let mut inner = lock(&self.inner);
 			inner.appenders.remove(&path);
-			match std::fs::remove_file(&path) {
+			let in_memory = inner.files.iter().any(|f| f.path == path && f.mem.is_some());
+			match if in_memory { Ok(()) } else { std::fs::remove_file(&path) } {
 				Ok(()) => {
-					deleted.push(file_name(&path));
+					if !in_memory {
+						deleted.push(file_name(&path));
+					}
 					inner.files.retain(|f| f.path != path);
 					inner.files_moved();
 					inner.coverage[tier as usize] = None;
@@ -1352,8 +1576,12 @@ impl ConfigStore {
 	}
 
 	/// True if files were added or changed since they were indexed (another PingTracer instance ran the configuration).
+	/// Never while saving is off: the files are not in use then.
 	pub fn is_stale(&self) -> bool {
 		let inner = lock(&self.inner);
+		if inner.in_memory {
+			return false;
+		}
 		let Ok(rd) = std::fs::read_dir(&self.directory) else { return false };
 		for e in rd.flatten() {
 			let name = e.file_name().to_string_lossy().into_owned();
@@ -1381,9 +1609,9 @@ impl ConfigStore {
 	pub fn frame_contents(&self, tier: Tier) -> Vec<(i64, i64, Option<String>)> {
 		let mut out = Vec::new();
 		for (path, frames) in self.frames_in(tier, &[(i64::MIN, i64::MAX)]) {
-			let file = File::open(&path).ok();
+			let file = path.open().ok();
 			for info in frames {
-				let d = file.as_ref().and_then(|f| self.decode(file_id(&path), f, &info));
+				let d = file.as_ref().and_then(|f| self.decode(file_id(&path.path), f, &info));
 				out.push((info.header.from, info.header.to, d.map(|d| match d {
 					Decoded::Raw(b) => format!("{b:?}"),
 					Decoded::Summary(b) => format!("{b:?}"),
@@ -1393,11 +1621,11 @@ impl ConfigStore {
 		out
 	}
 
-	/// The total size of the files, and how many there are.
+	/// The total size of the files on disk, and how many there are.
 	pub fn disk_usage(&self) -> (u64, usize) {
 		let inner = lock(&self.inner);
-		let size = inner.files.iter().filter_map(|f| std::fs::metadata(&f.path).ok()).map(|m| m.len()).sum();
-		(size, inner.files.len())
+		let on_disk = || inner.files.iter().filter(|f| f.mem.is_none());
+		(on_disk().filter_map(|f| std::fs::metadata(&f.path).ok()).map(|m| m.len()).sum(), on_disk().count())
 	}
 }
 

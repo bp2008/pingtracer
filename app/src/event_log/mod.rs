@@ -16,6 +16,7 @@ use crate::storage::session::{MonitoringSession, SessionEvent, SessionListener, 
 use analyzer::{HostAnalyzer, Item, Line};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -46,7 +47,9 @@ pub struct EventLog {
 }
 
 struct Inner {
-	file: Option<Output>,
+	file: Output,
+	/// While the file is written: lines from this time on go into it.
+	writing_since: Option<i64>,
 	hosts: Vec<HostEntry>,
 	/// Lines from outside the analyzers, held until the analyzers have caught up with their time.
 	notes: Vec<Line>,
@@ -62,17 +65,47 @@ struct HostEntry {
 }
 
 impl EventLog {
-	/// `write_file`: write the configuration's file (otherwise events only go to `ui_log`).
-	pub fn new(config: &PingConfiguration, write_file: bool, ui_log: Arc<dyn Fn(String) + Send + Sync>) -> EventLog {
-		let file = write_file.then(|| Output {
-			dir: directory(),
+	/// Events only go to `ui_log` until [`EventLog::set_writing`] turns on writing the configuration's file.
+	pub fn new(config: &PingConfiguration, ui_log: Arc<dyn Fn(String) + Send + Sync>) -> EventLog {
+		EventLog::new_in(directory(), config, ui_log)
+	}
+
+	fn new_in(dir: PathBuf, config: &PingConfiguration, ui_log: Arc<dyn Fn(String) + Send + Sync>) -> EventLog {
+		let file = Output {
+			dir,
 			guid: config.guid.clone(),
 			name: config.display_name.clone(),
 			path: None,
 			readme_checked: false,
 			failed: false,
-		});
-		EventLog { inner: Mutex::new(Inner { file, hosts: Vec::new(), notes: Vec::new(), utc_offset: None, started: false }), ui_log }
+		};
+		EventLog { inner: Mutex::new(Inner { file, writing_since: None, hosts: Vec::new(), notes: Vec::new(), utc_offset: None, started: false }), ui_log }
+	}
+
+	/// Starts or stops writing the file, at any time.  During a run, the file gets a START line (with `start_fields`: see
+	/// [`EventLog::start`]) and a HOST line for each of `hosts` when writing starts, and a STOP line when it stops, so that
+	/// the file never seems to tell of times it does not.
+	pub fn set_writing(&self, on: bool, start_fields: &str, hosts: &[(String, IpAddr)]) {
+		let now = clock::now_unix_ms();
+		let mut inner = self.inner.lock().unwrap();
+		if on == inner.writing_since.is_some() {
+			return;
+		}
+		if on {
+			inner.writing_since = Some(now);
+			if inner.started {
+				inner.notes.push(start_line(now, start_fields));
+				inner.notes.extend(hosts.iter().map(|(h, ip)| Line { time: now, host: host_column(h), kind: "HOST", fields: format!("ip={ip}") }));
+			}
+			return;
+		}
+		if inner.started {
+			// (The notes stay, for the application's own log.)
+			let mut lines: Vec<Line> = inner.notes.clone();
+			lines.push(Line { time: now, host: "-".into(), kind: "STOP", fields: String::new() });
+			self.write(&mut inner, &mut lines);
+		}
+		inner.writing_since = None;
 	}
 
 	/// Logs a line about the whole configuration (host "-") or one host, now.
@@ -90,7 +123,7 @@ impl EventLog {
 			inner.utc_offset = Some(offset);
 			inner.started = true;
 		}
-		self.note("-", "START", format!("{fields} utc_offset={} version={}", fmt_offset(offset), env!("CARGO_PKG_VERSION")));
+		self.inner.lock().unwrap().notes.push(start_line(now, fields));
 	}
 
 	/// Starts following a session; returns the listener to attach to it.
@@ -160,27 +193,41 @@ impl EventLog {
 		self.output(&mut inner, lines);
 	}
 
+	/// Sorts the lines, and writes those the file is to have.
+	fn write(&self, inner: &mut Inner, lines: &mut [Line]) {
+		lines.sort_by_key(|l| l.time);
+		let Some(since) = inner.writing_since else { return };
+		let text: String = lines.iter().filter(|l| l.time >= since).map(|l| l.to_text() + EOL).collect();
+		if text.is_empty() {
+			return;
+		}
+		let file = &mut inner.file;
+		match file.append(&text) {
+			Ok(()) => file.failed = false,
+			Err(e) => {
+				if !file.failed {
+					(self.ui_log)(format!("Unable to write the event log file: {e}"));
+				}
+				file.failed = true;
+			}
+		}
+	}
+
 	fn output(&self, inner: &mut Inner, mut lines: Vec<Line>) {
 		if lines.is_empty() {
 			return;
 		}
-		lines.sort_by_key(|l| l.time);
-		if let Some(file) = &mut inner.file {
-			let text: String = lines.iter().map(|l| l.to_text() + EOL).collect();
-			match file.append(&text) {
-				Ok(()) => file.failed = false,
-				Err(e) => {
-					if !file.failed {
-						(self.ui_log)(format!("Unable to write the event log file: {e}"));
-					}
-					file.failed = true;
-				}
-			}
-		}
+		self.write(inner, &mut lines);
 		for l in lines.iter().filter(|l| SHOWN_KINDS.contains(&l.kind)) {
 			(self.ui_log)(format!("{} {} {}", l.host, l.kind, l.fields));
 		}
 	}
+}
+
+/// The START line of a run.
+fn start_line(now: i64, fields: &str) -> Line {
+	let offset = fmt_offset(local::utc_offset_minutes(now));
+	Line { time: now, host: "-".into(), kind: "START", fields: format!("{fields} utc_offset={offset} version={}", env!("CARGO_PKG_VERSION")) }
 }
 
 /// The folder of the event logs.
@@ -423,6 +470,55 @@ mod tests {
 		assert_eq!(safe_file_name("  ...  "), "Untitled");
 		assert_eq!(safe_file_name("con"), "con_");
 		assert_eq!(safe_file_name("Game.exe."), "Game.exe");
+	}
+
+	/// Writing can be turned on and off during a run: the file tells when, and holds nothing of the time between.
+	#[test]
+	fn writing_can_be_switched() {
+		let dir = std::env::temp_dir().join(format!("pt-event-switch-{}", std::process::id()));
+		let _ = fs::remove_dir_all(&dir);
+		let shown = Arc::new(Mutex::new(Vec::<String>::new()));
+		let s2 = Arc::clone(&shown);
+		let config = PingConfiguration { display_name: "Switched".into(), ..Default::default() };
+		let log = EventLog::new_in(dir.clone(), &config, Arc::new(move |m| s2.lock().unwrap().push(m)));
+		let hosts = [("a.example".to_string(), IpAddr::from([10, 0, 0, 1]))];
+		let kinds = || -> Vec<String> {
+			let Ok(text) = fs::read_to_string(dir.join("Switched.txt")) else { return Vec::new() };
+			text.lines().filter(|l| !l.starts_with('#') && !l.is_empty()).map(|l| l.split_whitespace().skip(2).take(2).collect::<Vec<_>>().join(" ")).collect()
+		};
+		let pause = || std::thread::sleep(std::time::Duration::from_millis(5));
+		// Off: nothing on disk, not even the folder; events are still shown in the application's log.
+		log.set_writing(false, "x=1", &hosts);
+		log.start("x=1");
+		log.note("a.example", "OUTAGE", "n=1");
+		log.tick(-10_000);
+		assert!(!dir.exists());
+		assert_eq!(shown.lock().unwrap().len(), 1);
+		pause();
+		// On, during the run.
+		log.set_writing(true, "x=2", &hosts);
+		log.set_writing(true, "x=2", &hosts);
+		log.note("a.example", "OUTAGE", "n=2");
+		pause();
+		// Off again, with a line still waiting.
+		log.set_writing(false, "x=2", &hosts);
+		assert_eq!(kinds(), ["- START", "a.example HOST", "a.example OUTAGE", "- STOP"]);
+		pause();
+		log.note("a.example", "OUTAGE", "n=3");
+		log.tick(-10_000);
+		assert_eq!(kinds().len(), 4);
+		assert_eq!(shown.lock().unwrap().len(), 3, "each shown once: {:?}", shown.lock().unwrap());
+		pause();
+		log.set_writing(true, "x=3", &hosts);
+		log.finish();
+		assert_eq!(kinds()[4..], ["- START", "a.example HOST", "- STOP"]);
+		// Written from the start.
+		log.set_writing(false, "", &hosts);
+		log.set_writing(true, "", &hosts);
+		log.start("x=4");
+		log.finish();
+		assert_eq!(kinds()[7..], ["- START", "- STOP"]);
+		let _ = fs::remove_dir_all(&dir);
 	}
 
 	#[test]

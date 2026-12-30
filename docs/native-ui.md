@@ -117,9 +117,10 @@ Working and tested by hand in the window (on Windows; the graphs also on Linux):
   graphs only (G). The pane toolbar drops the status, the counts and then the zoom buttons as a pane narrows.
 - The overview: waterfalls for every running configuration on one time scale (all the single and stepped scales),
   summaries, cell tooltips, a menu per configuration (right-click), reordering, the configurations not running.
-- The configuration editor (hosts or a program, the ping rate slider with live preview, display options), settings,
+- The configuration editor (hosts or a program, the ping rate slider with live preview, display options), settings
+  (first the data folder: its path, saving session data and event logging with a button each, the storage used),
   the event log, help, the web interface and service dialog (address, port, network access, service install and
-  control, data folder), and the startup dialog (command line, adding and changing shortcuts).
+  control), and the startup dialog (command line, adding and changing shortcuts).
 - Command line arguments `-h`, `--panes`, `-l`, `-s` and `--data`; the window's position and size restored.
 - Two windows on one data folder: the second shows the first one's graphs through the local link, and takes over
   monitoring the moment the first closes (the graphs carry on in it).

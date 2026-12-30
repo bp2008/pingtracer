@@ -13,8 +13,9 @@ These are long-term archives. The rules near the end ("Changing the format") say
 - **Long graphs without holding the data in memory.** Version 4 loaded every saved ping within the retention period
   into memory: about 900 MB for three traceroutes kept for 30 days. Now memory holds the last 15 minutes or less of
   each host. Graphs of older times are read from disk, at a resolution that suits the zoom.
-- **Summaries kept indefinitely, with no setting.** Saving data (on by default) always saves summaries. They are cheap
-  enough to keep for decades.
+- **Summaries kept indefinitely, with no setting.** Saving data (off until it is turned on in Settings) always saves
+  summaries. They are cheap enough to keep for decades. While saving is off, the same summaries are kept in memory: see
+  "Without saving".
 - **Few files.** Version 4 made a file per host per run per day: over 1,200 files in a few weeks. Since version 5 there is one
   file per configuration per local day for full-resolution data, plus a few summary files per configuration. Stopping
   and starting, a new hop, or a new host does not add files.
@@ -407,8 +408,24 @@ There is one `RunWriter` for each run of a configuration, holding all of its ses
 - **Stopping.** When monitoring stops, a final flush writes everything up to the end, including a partial 1-minute
   frame. If that succeeds, the sessions' floors move to the end, and the sessions hold no records.
 - **Removed hosts.** A program's host that is let go is written to the end, and its slot freed.
-- **Saving turned off.** Turning saving off while running keeps the data in memory from then on (the floor becomes
-  "memory only"), as before.
+
+### Without saving
+
+While saving is off (the default), nothing is written to the disk, and everything else works the same. The writer runs as
+described above, but the configuration's `ConfigStore` puts the frames in files in memory (`MemFile` in `frame.rs`)
+instead of the data directory. So the graphs have the same summaries, and the full resolution takes one or two bytes a
+ping, as on disk, instead of the 8 bytes of a record.
+
+- **Kept:** full resolution for the time set in Settings (`memoryRetentionSeconds`, 1 day by default, for every
+  configuration), discarded frame by frame rather than by whole days; summaries for as long as on disk. All of it is lost
+  when PingTracer closes.
+- **Not unloaded:** a configuration that is stopped and not viewed keeps its data while any of it is only in memory.
+- **Files on disk** from when saving was on are neither read (unless they were loaded already), added to nor deleted.
+- **Turning saving on** writes everything in memory to the files, whether the configuration is running (the run lock is
+  held) or not (it is taken for this), and then loads what was on disk before. What cannot be written stays in memory, and
+  is tried again every minute while running.
+- **Turning saving off** sends the frames to memory from then on. What was saved stays on disk, and is still shown until
+  the configuration's data is unloaded.
 
 ### Rollup
 
@@ -540,7 +557,10 @@ Other tests:
 - `summaries_are_found_after_full_resolution_files_come_and_go`: a new day's file, or a deleted one, does not lose track of
   the summary files after it.
 - `stop_and_start_reuse_files`: runs share files.
-- `removed_hosts_are_let_go` and `saving_turned_off_while_running`.
+- `removed_hosts_are_let_go`.
+- `memory_tests.rs`: data kept in memory while saving is off, over fifteen months (until every kind of summary has taken
+  over from the one before) and at full rate for four days; switching saving on and off at random, with stops, pauses and
+  a failing disk; and that data saved later is the same, frame by frame, as data saved all along.
 - `load_opens_sessions_from_the_catalog` and `day_files_open_on_their_own`.
 - `last_seen_comes_from_the_data`: catalogs are written once, and the data tells when hosts were last seen.
 - `converts_version_4`, `converts_version_5` and `converts_version_4_hosts_into_slots`: every ping is kept, in the

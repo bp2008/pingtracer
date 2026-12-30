@@ -72,8 +72,13 @@ pub struct Settings {
 	pub max_hops_default: i32,
 	/// `pingTimeoutMs`
 	pub ping_timeout_ms: i32,
-	/// `saveSessionData`: whether graph data is saved to disk.
+	/// `saveSessionData`: whether graph data is saved to disk.  If not, it is kept in memory only.
 	pub save_session_data: bool,
+	/// `memoryRetentionSeconds`: full-resolution graph data to keep, in monitoring time, while it is not saved to disk.
+	/// Applies to every configuration.
+	pub memory_retention_seconds: i64,
+	/// `eventLogging`: whether event logs are written, for the configurations whose own option (`eventLogFile`) allows it.
+	pub event_logging: bool,
 	/// `dataFlushIntervalSeconds`: how often graph data is written to disk.
 	pub data_flush_interval_seconds: i32,
 	/// `dataDirectory`: where data files are written; None means `data` in the data folder.
@@ -110,7 +115,9 @@ impl Default for Settings {
 			log_size_limit_mb: 25,
 			max_hops_default: 30,
 			ping_timeout_ms: 4000,
-			save_session_data: true,
+			save_session_data: false,
+			memory_retention_seconds: 86400,
+			event_logging: false,
 			data_flush_interval_seconds: 60,
 			data_directory: None,
 			host_history: Vec::new(),
@@ -154,6 +161,10 @@ impl Settings {
 			max_hops_default: doc.get_i32("maxHopsDefault", d.max_hops_default),
 			ping_timeout_ms: doc.get_i32("pingTimeoutMs", d.ping_timeout_ms),
 			save_session_data: doc.get_bool("saveSessionData", d.save_session_data),
+			memory_retention_seconds: doc.get_i64("memoryRetentionSeconds", d.memory_retention_seconds),
+			// Up to 3.0.0-dev6 there was no such setting, and event logs were always on.  Those versions always wrote
+			// `saveSessionData`, which 2.x did not have.
+			event_logging: doc.get_bool("eventLogging", doc.child("saveSessionData").is_some()),
 			data_flush_interval_seconds: doc.get_i32("dataFlushIntervalSeconds", d.data_flush_interval_seconds),
 			data_directory: doc.get_string("dataDirectory").filter(|s| !s.trim().is_empty()),
 			host_history: doc.child("hostHistory").map(|h| h.children_named("HostSettings").map(HostSettings::from_element).collect()).unwrap_or_default(),
@@ -186,6 +197,8 @@ impl Settings {
 		doc.set("maxHopsDefault", self.max_hops_default);
 		doc.set("pingTimeoutMs", self.ping_timeout_ms);
 		doc.set("saveSessionData", self.save_session_data);
+		doc.set("memoryRetentionSeconds", self.memory_retention_seconds);
+		doc.set("eventLogging", self.event_logging);
 		doc.set("dataFlushIntervalSeconds", self.data_flush_interval_seconds);
 		doc.set_opt_string("dataDirectory", &self.data_directory);
 		let mut history = Element::new("hostHistory");
@@ -241,8 +254,12 @@ impl Settings {
 		}
 	}
 
-	/// The graph data retention that applies to a configuration, in seconds of monitoring time: its own, or the global one.
+	/// The graph data retention that applies to a configuration, in seconds of monitoring time: its own, or the global one;
+	/// or the one for data in memory, while saving is off.
 	pub fn retention_seconds_for(&self, override_seconds: i64) -> i64 {
+		if !self.save_session_data {
+			return self.memory_retention_seconds;
+		}
 		if override_seconds > 0 { override_seconds } else { self.global_data_retention_seconds }
 	}
 }
@@ -352,4 +369,49 @@ fn app_data_dir() -> PathBuf {
 		}
 	}
 	std::env::current_dir().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn from_xml(children: &[(&str, &str)]) -> Settings {
+		let mut e = Element::new("Settings");
+		e.children = children.iter().map(|(n, t)| Element::with_text(*n, t.to_string())).collect();
+		Settings::from_element(e)
+	}
+
+	/// New installations write neither session data nor event logs.
+	#[test]
+	fn nothing_is_logged_by_default() {
+		for s in [Settings::default(), from_xml(&[])] {
+			assert!(!s.save_session_data);
+			assert!(!s.event_logging);
+			assert_eq!(s.memory_retention_seconds, 86400);
+		}
+		// Settings of 2.x, which had neither.
+		let s = from_xml(&[("pingPayloadSizeBytes", "32"), ("logTextOutputToFile", "true")]);
+		assert!(!s.save_session_data && !s.event_logging);
+	}
+
+	/// Settings saved by an earlier 3.0.0 go on as they were: event logs were always on then.
+	#[test]
+	fn earlier_installations_keep_logging() {
+		let s = from_xml(&[("saveSessionData", "true")]);
+		assert!(s.save_session_data && s.event_logging);
+		let s = from_xml(&[("saveSessionData", "false")]);
+		assert!(!s.save_session_data && s.event_logging);
+		// Once there is a setting, it counts.
+		let s = from_xml(&[("saveSessionData", "true"), ("eventLogging", "false")]);
+		assert!(s.save_session_data && !s.event_logging);
+	}
+
+	/// While saving is off, the memory setting applies to every configuration.
+	#[test]
+	fn retention_depends_on_saving() {
+		let mut s = Settings { save_session_data: true, ..Default::default() };
+		assert_eq!((s.retention_seconds_for(0), s.retention_seconds_for(3600)), (7 * 86400, 3600));
+		s.save_session_data = false;
+		assert_eq!((s.retention_seconds_for(0), s.retention_seconds_for(30 * 86400)), (86400, 86400));
+	}
 }

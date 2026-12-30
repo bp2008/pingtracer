@@ -130,8 +130,15 @@ pub struct ServerSettings {
 	pub ping_timeout_ms: i64,
 	pub max_hops: i64,
 	pub payload_bytes: i64,
+	/// Graph data is saved to disk (otherwise it is only kept in memory).  Changed at once: see [`Model::set_setting`].
 	pub save_session_data: bool,
 	pub data_retention_seconds: i64,
+	/// The same, while saving is off.
+	pub memory_retention_seconds: i64,
+	/// Event logs are written, for the configurations that do not turn it off.  Changed at once, too.
+	pub event_logging: bool,
+	/// Everything PingTracer keeps is in here (graph data too, unless `data_directory` is elsewhere).
+	pub data_folder: String,
 	pub data_directory: String,
 	pub log_size_limit_mb: i64,
 	pub log_directory: String,
@@ -141,17 +148,30 @@ impl ServerSettings {
 	fn from_json(v: &Value) -> ServerSettings {
 		let i = |k: &str| v.get(k).and_then(Value::as_i64).unwrap_or(0);
 		let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+		let b = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
 		ServerSettings {
 			ping_timeout_ms: i("pingTimeoutMs"),
 			max_hops: i("maxHops"),
 			payload_bytes: i("payloadBytes"),
-			save_session_data: v.get("saveSessionData").and_then(Value::as_bool).unwrap_or(true),
+			save_session_data: b("saveSessionData"),
 			data_retention_seconds: i("dataRetentionSeconds"),
+			memory_retention_seconds: i("memoryRetentionSeconds"),
+			event_logging: b("eventLogging"),
+			data_folder: s("dataFolder"),
 			data_directory: s("dataDirectory"),
 			log_size_limit_mb: i("logSizeLimitMB"),
 			log_directory: s("logDirectory"),
 		}
 	}
+}
+
+/// What the session data takes (`storageUsage` messages), in bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct StorageUsage {
+	pub session_bytes: f64,
+	pub session_files: u64,
+	/// The data in memory.
+	pub memory_bytes: f64,
 }
 
 /// An error notice, shown for a few seconds.
@@ -183,6 +203,7 @@ pub struct Model {
 	pub settings: Option<ServerSettings>,
 	/// `history`: { directory, files: [{ name, path, size, modified, ... }] }
 	pub history: Option<Value>,
+	pub storage_usage: Option<StorageUsage>,
 	/// channel -> why it could not be opened.
 	pub channel_errors: HashMap<String, String>,
 	pub process_monitoring: bool,
@@ -271,6 +292,10 @@ impl Model {
 				self.statuses.insert(s("guid"), st);
 			}
 			"settings" => self.settings = Some(ServerSettings::from_json(v)),
+			"storageUsage" => {
+				let n = |k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+				self.storage_usage = Some(StorageUsage { session_bytes: n("sessionBytes"), session_files: n("sessionFiles") as u64, memory_bytes: n("memoryBytes") });
+			}
 			"history" => self.history = Some(v.clone()),
 			"oldDataFolders" => self.old_data_folders = v.get("folders").and_then(Value::as_array).cloned().unwrap_or_default(),
 			"channelError" => {
@@ -385,13 +410,19 @@ impl Model {
 		conn.send(json!({ "action": "setPingInterval", "guid": guid, "intervalMs": interval_ms }));
 	}
 
+	/// Changes one setting now (one of the names in [`Model::save_settings`], `saveSessionData` or `eventLogging`).
+	pub fn set_setting(&self, conn: &Connection, name: &str, value: Value) -> bool {
+		conn.send(json!({ "action": "saveSettings", "settings": { name: value } }))
+	}
+
+	/// Saves the settings of the settings dialog's form: not those that have a button of their own.
 	pub fn save_settings(&self, conn: &Connection, s: &ServerSettings) {
 		conn.send(json!({ "action": "saveSettings", "settings": {
 			"pingTimeoutMs": s.ping_timeout_ms,
 			"maxHops": s.max_hops,
 			"payloadBytes": s.payload_bytes,
-			"saveSessionData": s.save_session_data,
 			"dataRetentionSeconds": s.data_retention_seconds,
+			"memoryRetentionSeconds": s.memory_retention_seconds,
 			"logSizeLimitMB": s.log_size_limit_mb,
 		} }));
 	}

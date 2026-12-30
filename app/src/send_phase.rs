@@ -31,6 +31,10 @@ const FAR_ENOUGH: Duration = Duration::from_millis(50);
 /// The send phases of the hosts being pinged in this process.
 pub static SEND_PHASES: PhaseRegistry = PhaseRegistry::new();
 
+/// Held by the tests that use [`SEND_PHASES`]: one of them checks how many monitors are in it.
+#[cfg(test)]
+pub static ONE_TEST_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Entry {
 	id: u64,
 	/// A time this host's cycle is (or was) due; its cycles are due every `interval` from here.

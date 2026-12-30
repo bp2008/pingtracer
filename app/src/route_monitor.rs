@@ -478,10 +478,11 @@ mod tests {
 
 	/// Two hosts started together (as two configurations of IP addresses are) send their cycles apart, keep their rate, and
 	/// stay apart after one changes its interval; changes of interval do not hold cycles back.  Stopping releases their phases.
-	/// Real time, on the program's runtime, so that Windows' 15.6 ms timer ticks are part of the test.  (The only test that
-	/// uses the process-wide registry, which it checks is empty at the end.)
+	/// Real time, on the program's runtime, so that Windows' 15.6 ms timer ticks are part of the test.  (It counts
+	/// what is in the process-wide registry, so no other test may use that meanwhile.)
 	#[test]
 	fn hosts_started_together_send_apart() {
+		let _alone = crate::send_phase::ONE_TEST_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
 		let pinger = Arc::new(Recorder::default());
 		let (a, ta) = monitor(&pinger, 1);
 		let (b, tb) = monitor(&pinger, 2);

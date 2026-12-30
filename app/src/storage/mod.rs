@@ -20,6 +20,8 @@ pub mod store;
 #[cfg(test)]
 mod artificial;
 #[cfg(test)]
+mod memory_tests;
+#[cfg(test)]
 mod study;
 #[cfg(test)]
 mod tests;

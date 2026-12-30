@@ -86,7 +86,7 @@ impl Monitor {
 		// The trace session used to monitor processes outlives this process unless it is stopped.
 		process_net::shutdown();
 		log_budget::stop();
-		logger::info(format!("Monitoring stopped and all data saved in {} ms.", started.elapsed().as_millis()));
+		logger::info(format!("Monitoring stopped in {} ms.", started.elapsed().as_millis()));
 	}
 }
 
@@ -362,7 +362,6 @@ impl Host {
 		json!({
 			// "standalone": this window monitors.  "client": another PingTracer (a window, or the service) does.
 			"mode": if self.is_client() { "client" } else { "standalone" },
-			"dataFolder": service::native_folder_path(folder),
 			"exe": this_exe,
 			"startupSupported": cfg!(any(windows, target_os = "linux")),
 			"service": {
@@ -474,12 +473,6 @@ impl Host {
 		}
 	}
 
-	/// Opens the data folder in the file manager.
-	pub fn open_data_folder(&self) -> Result<(), String> {
-		let folder = self.folder();
-		let _ = std::fs::create_dir_all(folder);
-		shell_open(&folder.to_string_lossy())
-	}
 }
 
 pub fn this_exe() -> String {

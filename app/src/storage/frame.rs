@@ -21,9 +21,11 @@
 //! searches the following bytes for the next sync marker, so damage costs the frames it touches and nothing more.  A crash
 //! while appending can leave an incomplete frame at the end, which the next writer cuts off before appending.
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 pub const MAGIC: &[u8; 4] = b"PTRC";
 pub const FORMAT_VERSION: u16 = 6;
@@ -270,6 +272,73 @@ pub fn read_frame(file: &File, info: &FrameInfo) -> io::Result<Vec<u8>> {
 		return Err(io::ErrorKind::UnexpectedEof.into());
 	}
 	decode_payload(&info.header, &b)
+}
+
+// ----- Files in memory -----
+
+/// A data file kept in memory instead of on disk, while saving is off (see `store.rs`): its frames, as they would be in a
+/// file, by offset.  Frames can be removed from it one by one.
+#[derive(Default)]
+pub struct MemFile {
+	inner: Mutex<(BTreeMap<u64, Arc<[u8]>>, u64)>,
+}
+
+impl MemFile {
+	fn lock(&self) -> std::sync::MutexGuard<'_, (BTreeMap<u64, Arc<[u8]>>, u64)> {
+		self.inner.lock().unwrap_or_else(|e| e.into_inner())
+	}
+
+	/// Adds a frame (from [`encode_frame`]).
+	pub fn append(&self, frame: &[u8]) -> io::Result<FrameInfo> {
+		let header = parse_header(frame).ok_or_else(|| invalid("Not a frame."))?;
+		let mut m = self.lock();
+		let offset = m.1;
+		m.0.insert(offset, frame.into());
+		m.1 += frame.len() as u64;
+		Ok(FrameInfo { offset, header })
+	}
+
+	/// Every frame, oldest first: (offset, the frame).
+	pub fn frames(&self) -> Vec<(u64, Arc<[u8]>)> {
+		self.lock().0.iter().map(|(o, f)| (*o, Arc::clone(f))).collect()
+	}
+
+	pub fn remove(&self, offset: u64) {
+		self.lock().0.remove(&offset);
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.lock().0.is_empty()
+	}
+
+	/// How many frames it holds.
+	pub fn count(&self) -> usize {
+		self.lock().0.len()
+	}
+
+	/// The size of the frames held.
+	pub fn len(&self) -> u64 {
+		self.lock().0.values().map(|f| f.len() as u64).sum()
+	}
+}
+
+/// A data file opened for reading, wherever it is.
+pub enum Source {
+	Disk(File),
+	Memory(Arc<MemFile>),
+}
+
+impl Source {
+	/// Reads and checks one frame's payload.
+	pub fn read_frame(&self, info: &FrameInfo) -> io::Result<Vec<u8>> {
+		match self {
+			Source::Disk(f) => read_frame(f, info),
+			Source::Memory(m) => {
+				let f = m.lock().0.get(&info.offset).cloned().ok_or(io::ErrorKind::NotFound)?;
+				decode_payload(&info.header, &f[FRAME_HEADER_LEN..])
+			}
+		}
+	}
 }
 
 // ----- Scanning -----

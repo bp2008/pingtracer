@@ -12,7 +12,7 @@ Download the latest version from the [Releases page](https://github.com/bp2008/p
 
 PingTracer runs on Windows 10 and 11, and on Linux.  If you used PingTracer 2, version 3 brings in your saved hosts the first time it runs.
 
-To update an installed PingTracer, run the new installer.  It closes open PingTracer windows and the Windows service, and brings them back when it is done; it can also go back to an older version.  Settings, graph data and logs are in `C:\ProgramData\PingTracer`, shared by everyone who uses the computer.  Uninstalling asks whether to delete them too.
+To update an installed PingTracer, run the new installer.  It closes open PingTracer windows and the Windows service, and brings them back when it is done; it can also go back to an older version.  Settings, graph data and logs are in `C:\ProgramData\PingTracer`, shared by everyone who uses the computer.  (Graph data and event logs are not saved until you turn them on in Settings; until then, graphs are kept in memory and lost when PingTracer closes.)  Uninstalling asks whether to delete them too.
 
 The portable Windows version, `PingTracer-Portable.exe`, keeps its settings, graph data and logs in a `pt3` folder beside the program, so you can move the two together, and deleting them removes everything (first remove any startup shortcuts, if you added them in PingTracer).  It brings in PingTracer 2's hosts only if you put it in the folder with PingTracer 2's `settings.cfg`.  The word "portable" in the program's name is what makes it portable, so keep it if you rename the file.
 

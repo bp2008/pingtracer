@@ -3,7 +3,7 @@
 
 use super::conn::Connection;
 use super::format::{self, MAX_INTERVAL_MS, MIN_INTERVAL_MS, SLIDER_MAX, SLIDER_MIN};
-use super::model::{Config, Model, ServerSettings};
+use super::model::{Config, Model, ServerSettings, StorageUsage};
 use super::prefs::Prefs;
 use super::theme::{self, Btn, Tone};
 use eframe::egui::{self, Color32, RichText, Sense, pos2, vec2};
@@ -67,7 +67,74 @@ struct SettingsForm {
 	/// As opened, to ask before closing with changes unsaved.
 	initial: (ServerSettings, bool),
 	confirm_discard: bool,
+	/// Asking whether to turn this on or off.
+	confirm_switch: Option<Switch>,
+	/// When the storage used was last asked for.
+	usage_asked: Option<Instant>,
 	error: String,
+}
+
+/// The settings that have a button of their own in the settings dialog, and take effect once the question is answered.
+#[derive(Clone, Copy, PartialEq)]
+enum Switch {
+	Saving,
+	EventLogging,
+}
+
+impl Switch {
+	/// The question to ask, and its button.
+	fn question(self, s: &ServerSettings, usage: Option<StorageUsage>) -> (String, &'static str) {
+		let logs = std::path::Path::new(&s.data_folder).join(crate::event_log::FOLDER_NAME);
+		match self {
+			Switch::Saving if s.save_session_data => {
+				let saved = match usage {
+					Some(u) if u.session_files > 0 => format!("The data saved until now ({}) stays in the data folder, but is not loaded while saving is off.", format::bytes(u.session_bytes)),
+					_ => "Data saved until now stays in the data folder, but is not loaded while saving is off.".into(),
+				};
+				(format!("Stop saving session data to disk?\n\nGraphs will be kept only in memory from now on, and lost when PingTracer closes.\n\n{saved}"), "Disable saving")
+			}
+			Switch::Saving => (
+				format!(
+					"Save session data to disk?\n\nEvery configuration's graphs will be saved while it is monitoring, including what is in memory now, and will still be there after PingTracer closes.\n\nFolder: {}",
+					s.data_directory
+				),
+				"Enable saving",
+			),
+			Switch::EventLogging if s.event_logging => {
+				(format!("Stop writing event logs?\n\nThe event logs written until now stay in {}.", logs.display()), "Disable event logging")
+			}
+			Switch::EventLogging => (
+				format!(
+					"Write event logs?\n\nEach configuration gets a text file of its outages, packet loss, latency spikes, route changes and hourly statistics, written while it is monitoring.\n\nFolder: {}",
+					logs.display()
+				),
+				"Enable event logging",
+			),
+		}
+	}
+}
+
+/// How often the settings dialog asks for the storage used.
+const USAGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A setting shown as what is the case now, with a button to change it: a colored dot and the state in bold, the button at
+/// the right, and an explanation below.  True when the button is clicked.
+fn switch_row(ui: &mut egui::Ui, on: bool, state: &str, button: &str, help: &str) -> bool {
+	let mut clicked = false;
+	ui.horizontal(|ui| {
+		let (r, _) = ui.allocate_exact_size(vec2(10.0, 26.0), Sense::hover());
+		if on {
+			ui.painter().circle_filled(r.center(), 5.0, theme::OK);
+		} else {
+			ui.painter().circle_stroke(r.center(), 4.25, egui::Stroke::new(1.5, theme::DIM));
+		}
+		ui.label(RichText::new(state).strong().color(if on { theme::OK } else { theme::TEXT }));
+		ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+			clicked = ui.add(dialog_btn(button)).clicked();
+		});
+	});
+	theme::help(ui, help);
+	clicked
 }
 
 /// A new configuration the server saved, for the window to show.
@@ -154,7 +221,7 @@ impl Dialogs {
 	pub fn open_settings(&mut self, model: &Model, prefs: &Prefs) {
 		if let Some(s) = &model.settings {
 			let sync = super::sync_stacked_panes(prefs);
-			self.settings = Some(SettingsForm { s: s.clone(), sync, initial: (s.clone(), sync), confirm_discard: false, error: String::new() });
+			self.settings = Some(SettingsForm { s: s.clone(), sync, initial: (s.clone(), sync), confirm_discard: false, confirm_switch: None, usage_asked: None, error: String::new() });
 		}
 	}
 
@@ -339,9 +406,19 @@ impl Dialogs {
 
 	fn show_settings(&mut self, ctx: &egui::Context, model: &mut Model, conn: &Connection, prefs: &mut Prefs) {
 		let Some(f) = &mut self.settings else { return };
+		// As they are now: the settings with buttons of their own change while the dialog is open.
+		let Some(live) = model.settings.clone() else { return };
+		let usage = model.storage_usage;
+		if f.usage_asked.is_none_or(|t| t.elapsed() >= USAGE_INTERVAL) {
+			f.usage_asked = Some(Instant::now());
+			conn.send(json!({ "action": "getStorageUsage" }));
+		}
+		ctx.request_repaint_after(USAGE_INTERVAL);
 		let mut cancel = false;
 		let mut save = false;
-		let close_request = modal(ctx, "Settings", 480.0, |ui, part| {
+		let mut switch = None;
+		let confirming = f.confirm_switch.is_some();
+		let close_request = modal(ctx, "Settings", 540.0, |ui, part| {
 			if part == Part::Footer {
 				if !f.error.is_empty() {
 					ui.colored_label(theme::ERROR, &f.error);
@@ -356,6 +433,74 @@ impl Dialogs {
 				});
 				return;
 			}
+			theme::section(ui, "Data folder");
+			ui.horizontal(|ui| {
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					if ui.add(dialog_btn("Open data folder")).clicked() {
+						f.error = crate::host::shell_open(&live.data_folder).err().unwrap_or_default();
+					}
+					ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+						ui.add(egui::Label::new(RichText::new(&live.data_folder).monospace()).truncate()).on_hover_text(format!("{}\nSettings, configurations, graph data and logs", live.data_folder));
+					});
+				});
+			});
+			if !std::path::Path::new(&live.data_directory).starts_with(&live.data_folder) {
+				theme::help(ui, &format!("Session data is in another folder: {}", live.data_directory));
+			}
+			ui.add_space(8.0);
+			let (state, button, about) = if live.save_session_data {
+				("Session data is saved to disk", "Disable…", "Every configuration's graphs are saved (compressed) while it is monitoring, so they continue after PingTracer is closed.")
+			} else {
+				("Session data is kept in memory only", "Enable saving…", "No graph data is written to disk, and the graphs are lost when PingTracer closes.")
+			};
+			if switch_row(ui, live.save_session_data, state, button, about) {
+				switch = Some(Switch::Saving);
+			}
+			let used = match usage {
+				None => "Storage used by session data: …".to_string(),
+				Some(u) => {
+					let files = if u.session_files == 1 { "1 file".to_string() } else { format!("{} files", u.session_files) };
+					let disk = if u.session_files == 0 { "none".to_string() } else { format!("{} in {files}", format::bytes(u.session_bytes)) };
+					format!("Storage used by session data: {disk}.  Memory: {}.", format::bytes(u.memory_bytes))
+				}
+			};
+			ui.label(RichText::new(used).color(theme::LABEL));
+			ui.add_space(8.0);
+			let summaries = "Summaries for the zoomed-out graphs are kept apart from this: by the minute for 31 days, by the quarter hour for a year, and by the hour for good.";
+			let (label, keep_help, seconds) = if live.save_session_data {
+				(
+					"Keep full-resolution data for",
+					format!("of monitoring, for every configuration that does not set its own. Time a configuration is not running does not count, so stopping it never loses data; older data is deleted while it runs. {summaries}"),
+					&mut f.s.data_retention_seconds,
+				)
+			} else {
+				(
+					"Keep full-resolution data in memory for",
+					format!("of monitoring, for every configuration. {summaries} All of it is in memory, until PingTracer closes."),
+					&mut f.s.memory_retention_seconds,
+				)
+			};
+			theme::field(ui, label, Some(&keep_help), |ui| {
+				theme::combo(ui, egui::ComboBox::from_id_salt("retention").selected_text(format::retention(*seconds)), |ui| {
+					for v in format::retention_choices(*seconds) {
+						ui.selectable_value(seconds, v, format::retention(v));
+					}
+				});
+			});
+			let (state, button) = if live.event_logging { ("Event logs are written", "Disable…") } else { ("Event logs are not written", "Enable event logging…") };
+			let about = "Plain text files of each configuration's outages, packet loss, latency spikes, route changes and hourly statistics, in the Event Logs folder. A configuration can be left out in its own settings.";
+			if switch_row(ui, live.event_logging, state, button, about) {
+				switch = Some(Switch::EventLogging);
+			}
+			ui.add_space(8.0);
+			let log_help = "The combined size of PingTracer's own log files (a new one each month, in the Logs folder) and every configuration's event log. When they exceed it, the largest logs lose their oldest lines, so that small ones keep their whole history.";
+			theme::field(ui, "Log size limit", Some(log_help), |ui| {
+				ui.horizontal(|ui| {
+					ui.add(egui::DragValue::new(&mut f.s.log_size_limit_mb).range(1..=1_000_000));
+					ui.label("MB");
+				});
+			});
+			theme::section(ui, "Monitoring");
 			theme::field(ui, "Ping timeout", Some("A ping with no reply after this long is counted as lost."), |ui| {
 				ui.horizontal(|ui| {
 					ui.add(egui::DragValue::new(&mut f.s.ping_timeout_ms).range(200..=30000).speed(10));
@@ -371,38 +516,38 @@ impl Dialogs {
 					ui.label("bytes");
 				});
 			});
-			theme::check(ui, &mut f.s.save_session_data, "Save graph data to disk");
-			ui.add_space(-2.0);
-			theme::help(ui, &format!("Each configuration's graphs are saved (compressed) and reloaded when it is selected, so they continue after PingTracer is closed. Turning this on while monitoring saves from that moment on. Folder: {}", f.s.data_directory));
-			ui.add_space(8.0);
-			theme::field(
-				ui,
-				"Keep full-resolution data for",
-				Some("of monitoring, for every configuration that does not set its own. Time a configuration is not running does not count, so stopping it never loses data; older data is deleted while it runs. Summaries for the zoomed-out graphs are kept apart from this: by the minute for 31 days, by the quarter hour for a year, and by the hour for good."),
-				|ui| {
-					theme::combo(ui, egui::ComboBox::from_id_salt("retention").selected_text(format::retention(f.s.data_retention_seconds)), |ui| {
-						for v in format::retention_choices(f.s.data_retention_seconds) {
-							ui.selectable_value(&mut f.s.data_retention_seconds, v, format::retention(v));
-						}
-					});
-				},
-			);
-			let log_help = format!("The combined size of PingTracer's own log files (a new one each month) and every configuration's event log. When they exceed it, the largest logs lose their oldest lines, so that small ones keep their whole history. Folders: {} and Event Logs beside it.", f.s.log_directory);
-			theme::field(ui, "Log size limit", Some(&log_help), |ui| {
-				ui.horizontal(|ui| {
-					ui.add(egui::DragValue::new(&mut f.s.log_size_limit_mb).range(1..=1_000_000));
-					ui.label("MB");
-				});
-			});
+			theme::section(ui, "Graphs");
 			theme::check(ui, &mut f.sync, "Zoom and scroll stacked panes together");
 			ui.add_space(-2.0);
 			theme::help(ui, "Panes one above the other, of the same width, zoom, scroll and select a time as if they were one. A pane split side by side, or showing a saved session, is on its own. For the windows on this computer.");
 			ui.add_space(8.0);
-			ui.label(RichText::new("Changes apply as soon as you save them, also to configurations that are running.").color(Color32::from_rgb(0x7c, 0x7c, 0x8c)));
-			if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+			ui.label(RichText::new("Changes apply as soon as you save them, also to configurations that are running. The Enable and Disable buttons apply at once.").color(Color32::from_rgb(0x7c, 0x7c, 0x8c)));
+			if !confirming && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
 				save = true;
 			}
 		});
+		if let Some(sw) = f.confirm_switch {
+			let (question, yes) = sw.question(&live, usage);
+			let on = match sw {
+				Switch::Saving => live.save_session_data,
+				Switch::EventLogging => live.event_logging,
+			};
+			let answer = confirm_as(ctx, &question, yes, if on { Tone::Stop } else { Tone::Primary });
+			if answer == Some(true) {
+				let name = match sw {
+					Switch::Saving => "saveSessionData",
+					Switch::EventLogging => "eventLogging",
+				};
+				f.error = if model.set_setting(conn, name, (!on).into()) { String::new() } else { "Not connected to PingTracer; the change was not made.".into() };
+				f.usage_asked = None;
+			}
+			if answer.is_some() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+				f.confirm_switch = None;
+			}
+			// The question takes the keyboard and clicks: the dialog stays.
+			return;
+		}
+		f.confirm_switch = switch;
 		let mut close = false;
 		if save {
 			if f.s != f.initial.0 {
@@ -503,7 +648,9 @@ impl Dialogs {
 			};
 			let files = history.get("files").and_then(Value::as_array).cloned().unwrap_or_default();
 			if files.is_empty() {
-				ui.label(RichText::new("No saved sessions yet. Sessions are saved automatically while monitoring (see Settings).").color(theme::DIM));
+				let saving = model.settings.as_ref().is_some_and(|s| s.save_session_data);
+				let why = if saving { "Sessions are saved automatically while monitoring." } else { "Saving session data to disk is off; it can be turned on in Settings." };
+				ui.label(RichText::new(format!("No saved sessions yet. {why}")).color(theme::DIM));
 			} else {
 				egui::ScrollArea::vertical().max_height(f32::INFINITY).show(ui, |ui| {
 					egui::Grid::new("history").num_columns(5).striped(true).spacing(vec2(14.0, 4.0)).show(ui, |ui| {
@@ -656,6 +803,10 @@ impl Dialogs {
 							ui.selectable_value(&mut e.form.data_retention_override_seconds, v, format::retention(v));
 						}
 					});
+					if let Some(s) = model.settings.as_ref().filter(|s| !s.save_session_data) {
+						let note = format!("Session data is only kept in memory now, for {} (see Settings). This applies while it is saved to disk.", format::retention(s.memory_retention_seconds));
+						ui.label(RichText::new(note).size(11.0).color(theme::WARN));
+					}
 				});
 				theme::section(ui, "Graph display");
 				ui.horizontal_wrapped(|ui| {
@@ -694,6 +845,9 @@ impl Dialogs {
 				theme::check(ui, &mut e.form.event_log_file, "Write an event log file");
 				ui.add_space(-2.0);
 				theme::help(ui, "Outages, packet loss, latency spikes, route changes and hourly statistics, in a text file named after this configuration in the Event Logs folder of the data folder. Its README.txt explains the format.");
+				if model.settings.as_ref().is_some_and(|s| !s.event_logging) {
+					ui.label(RichText::new("Event logging is off for all configurations now; it can be turned on in Settings.").size(11.0).color(theme::WARN));
+				}
 			}
 		});
 		// The running configuration previews a changed ping rate at once.
@@ -1054,12 +1208,18 @@ pub(super) fn ask_discard(ctx: &egui::Context, asked: bool, asking: &mut bool, q
 
 /// A question over everything: Some(true) yes, Some(false) no, None not answered yet.
 pub(super) fn confirm(ctx: &egui::Context, question: &str, yes: &str) -> Option<bool> {
+	confirm_as(ctx, question, yes, Tone::Stop)
+}
+
+/// [`confirm`], with the tone of the button that says yes.
+fn confirm_as(ctx: &egui::Context, question: &str, yes: &str, tone: Tone) -> Option<bool> {
 	let mut answer = None;
 	egui::Window::new("Confirm").id(egui::Id::unique("confirm")).order(egui::Order::Tooltip).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+		ui.set_max_width(420.0);
 		ui.label(question);
 		ui.add_space(8.0);
 		ui.horizontal(|ui| {
-			if ui.add(dialog_btn(yes).tone(Tone::Stop)).clicked() {
+			if ui.add(dialog_btn(yes).tone(tone)).clicked() {
 				answer = Some(true);
 			}
 			if ui.add(dialog_btn("Cancel")).clicked() {

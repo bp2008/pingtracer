@@ -259,16 +259,6 @@ impl ServerDialog {
 				let (h, c2) = (Arc::clone(host), c.to_string());
 				self.busy = Some((text.to_string(), Job::spawn(ui.ctx(), move || h.service_command(&c2, parent))));
 			}
-			ui.add_space(8.0);
-			ui.label(RichText::new("Data folder").strong().size(14.0).color(Color32::WHITE));
-			ui.horizontal(|ui| {
-				ui.label(RichText::new(st["dataFolder"].as_str().unwrap_or("")).monospace()).on_hover_text("Settings, configurations, graph data and logs");
-				if ui.add(dialog_btn("Open data folder")).clicked() {
-					if let Err(e) = host.open_data_folder() {
-						self.error = e;
-					}
-				}
-			});
 		});
 		// A port typed but not applied.
 		let typed = self.port_input.trim().parse::<u64>().ok();

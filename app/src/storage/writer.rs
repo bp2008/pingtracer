@@ -1,5 +1,5 @@
-//! Saves a running configuration's data to its [`ConfigStore`] (format version 6; see `docs/storage.md`): one writer per
-//! run, for all of the run's sessions (slots).  A slot's records are saved under the host that was in the slot when each
+//! Saves a running configuration's data to its [`ConfigStore`] (format version 6; see `docs/storage.md`), which keeps it in
+//! memory while saving is off: one writer per run, for all of the run's sessions (slots).  A slot's records are saved under the host that was in the slot when each
 //! was sent.
 //!
 //! Every flush (each `dataFlushIntervalSeconds`) writes a full-resolution frame of everything that can no longer change:
@@ -188,7 +188,7 @@ impl RunWriter {
 	pub fn flush(&self) {
 		let mut st = lock(&self.state);
 		if !st.closed {
-			self.flush_locked(&mut st, false, false, clock::now_unix_ms());
+			self.flush_locked(&mut st, false, clock::now_unix_ms());
 		}
 	}
 
@@ -197,18 +197,17 @@ impl RunWriter {
 	pub fn flush_at(&self, now: i64) {
 		let mut st = lock(&self.state);
 		if !st.closed {
-			self.flush_locked(&mut st, false, false, now);
+			self.flush_locked(&mut st, false, now);
 		}
 	}
 
-	/// Writes everything and closes the files.  `final_flush`: the monitors have stopped, so every completed ping is
-	/// written whatever its age, and the sessions are then read from disk only.  Otherwise (saving was turned off while the
-	/// run goes on) only what can no longer change is written, and the sessions keep the rest in memory.
-	pub fn close(&self, final_flush: bool) {
-		self.close_at(final_flush, clock::now_unix_ms());
+	/// Writes everything and closes the files, once the monitors have stopped: every completed ping is written whatever its
+	/// age, and the sessions are then read from the store only.
+	pub fn close(&self) {
+		self.close_at(clock::now_unix_ms());
 	}
 
-	pub fn close_at(&self, final_flush: bool, now: i64) {
+	pub fn close_at(&self, now: i64) {
 		let mut st = lock(&self.state);
 		if st.closed {
 			return;
@@ -218,13 +217,13 @@ impl RunWriter {
 				e.session.remove_listener(id);
 			}
 		}
-		let ok = self.flush_locked(&mut st, final_flush, true, now);
+		let ok = self.flush_locked(&mut st, true, now);
 		st.closed = true;
-		if ok && final_flush {
+		if ok {
 			for e in &st.entries {
 				e.session.set_disk_floor(i64::MAX);
 			}
-		} else if !ok {
+		} else {
 			(self.log)("Some graph data could not be saved; it is kept in memory until PingTracer closes.".into());
 		}
 		st.entries.clear();
@@ -238,8 +237,8 @@ impl RunWriter {
 		(st.m1_to, st.raw_to)
 	}
 
-	/// Returns true if everything taken from the sessions is written.
-	fn flush_locked(&self, st: &mut State, final_flush: bool, partial_summary: bool, now: i64) -> bool {
+	/// `final_flush`: see [`RunWriter::close`].  Returns true if everything taken from the sessions is written.
+	fn flush_locked(&self, st: &mut State, final_flush: bool, now: i64) -> bool {
 		self.take(st, final_flush, now);
 		if !self.write_pending(st) {
 			return false;
@@ -250,7 +249,7 @@ impl RunWriter {
 			let mark = (w.div_euclid(M1_FRAME_MS) + 1) * M1_FRAME_MS;
 			let b = if mark <= st.raw_to {
 				mark
-			} else if partial_summary && st.raw_to > w {
+			} else if final_flush && st.raw_to > w {
 				st.raw_to
 			} else {
 				break;
