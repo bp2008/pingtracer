@@ -7,7 +7,8 @@
 # the script has no console to ask in) leaves the old file and ends with a warning; building again with no changes is
 # then quick, and tries the copy again.  A copy that is already up to date is left alone, whatever runs it.
 #
-#   build_win_finish.ps1 -Built <intermediate exe> -Out <final exe> -Title <what was built> [-Zip <zip to make>]
+#   build_win_finish.ps1 -Built <intermediate exe> -Out <final exe> -Title <what was built>
+#                        [-Zip <zip to make> -ZipExe <the program's name in it>]
 #   build_win_finish.ps1 -Failed <message>     (only shows the failure banner)
 #
 # Exit code: 0 done, 2 built but not copied (a warning), 1 failed.
@@ -17,6 +18,7 @@ param(
 	[string]$Out,
 	[string]$Title = 'PingTracer',
 	[string]$Zip,
+	[string]$ZipExe = 'PingTracer-Portable.exe',
 	[string]$Failed
 )
 
@@ -120,7 +122,7 @@ if ($Zip)
 	if (Test-Path -LiteralPath $Zip) { Remove-Item -LiteralPath $Zip -Force }
 	Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 	$archive = [IO.Compression.ZipFile]::Open($Zip, [IO.Compression.ZipArchiveMode]::Create)
-	try { [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $Built, (Split-Path $Out -Leaf), [IO.Compression.CompressionLevel]::Optimal) }
+	try { [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $Built, $ZipExe, [IO.Compression.CompressionLevel]::Optimal) }
 	finally { $archive.Dispose() }
 }
 

@@ -20,7 +20,7 @@ Not ported yet: https for the web interface, installing the background service o
 
 PingTracer 3 keeps its data in a `pt3` folder inside the data folder of PingTracer 1.x and 2.x (`%APPDATA%\PingTracer\pt3`), so that the older versions, which save `settings.cfg` and `hosts.cfg` in their own format and take no lock, can still be used beside it.  On the first run, PingTracer 3 copies the older versions' `settings.cfg` and `hosts.cfg` (leaving them as they were) and converts the copies: host history becomes configurations, and ping rates become intervals.  Graph data that development builds of PingTracer 3 saved in the older folder (`data`) is moved.
 
-In portable mode (when the current directory has a `pt3` folder, or holds an older version's `settings.cfg`), the data folder is the current directory's `pt3` folder instead.  `--data "folder"` overrides both.
+The portable version is the same executable with "portable" in its file name, such as `PingTracer-Portable.exe`.  Its data folder is the `pt3` folder beside the executable, however it is started, and it imports from PingTracer 1.x and 2.x if their `settings.cfg` is beside the executable.  Without that word in the name, nothing beside the executable or in the current directory matters.  (Up to 3.0.0-dev6, the current directory decided: a `pt3` folder or an older version's `settings.cfg` there.  To keep using such a folder, put the portable executable next to its `pt3` folder.)  `--data "folder"` overrides both.
 
 ### Web interface and background service
 
@@ -61,7 +61,7 @@ Each platform needs its own executable, built on that platform.  macOS has no bu
 
 The version is in `app/Cargo.toml` (only there), and may have a pre-release part, such as `3.0.0-a1`.  It shows in the window title and the log.
 
-Besides the executable, each release build script zips it as `Releases/<version>/PingTracer-<version>-<platform>.zip`, so that a release's folder collects every platform's zip, ready to upload to the GitHub release.  The platforms are named `windows-x64` and `linux-x64-desktop` (or `linux-arm64-desktop`); a build for macOS would be `macos-arm64`, and one without a window for servers `linux-x64-headless`.  Releases are tagged with the bare version (`3.0.0-a1`, no `v`) and titled `PingTracer <version>`.
+Besides the executable, each release build script zips it as `Releases/<version>/PingTracer-<version>-<platform>.zip`, so that a release's folder collects every platform's zip, ready to upload to the GitHub release.  The Windows zip is the portable version, with the program named `PingTracer-Portable.exe`.  The platforms are named `windows-x64-portable` and `linux-x64-desktop` (or `linux-arm64-desktop`); a build for macOS would be `macos-arm64`, and one without a window for servers `linux-x64-headless`.  Releases are tagged with the bare version (`3.0.0-a1`, no `v`) and titled `PingTracer <version>`.
 
 ### Working on the user interface
 

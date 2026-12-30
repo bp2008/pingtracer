@@ -12,6 +12,8 @@
 //!   is ever created in this mode.  It waits for the lock, then monitors until it is stopped.
 //! - One of [`service::COMMANDS`]: installs or controls the service, and exits.  The window runs these elevated.
 //!
+//! An executable with "portable" in its name keeps its data in a folder beside itself (see settings::is_portable).
+//!
 //! Other arguments: `--data "folder"` uses that data folder instead of the usual one; `--port N` makes the web interface
 //! listen on that port without saving it (so does the environment variable PINGTRACER_WEB_PORT, so that a second copy
 //! with its own data folder can run beside the usual one).  The window's own arguments (which configurations it shows,
@@ -117,6 +119,13 @@ pub fn show_error(message: &str) {
 	eprintln!("{message}");
 }
 
+/// Whether files can be created in `folder`.
+fn can_write(folder: &Path) -> std::io::Result<()> {
+	let probe = folder.join(format!("write-test-{}.tmp", std::process::id()));
+	std::fs::File::create(&probe)?;
+	std::fs::remove_file(&probe)
+}
+
 // ----- Without a window -----
 
 /// Runs without a window: as the Windows service when the service manager started this process, otherwise until Ctrl+C (or
@@ -187,7 +196,7 @@ async fn wait_for_stop_signal() {
 fn main() {
 	let args = parse_args();
 	let folder = settings::init_data_folder(args.data_folder.as_deref());
-	let _ = std::fs::create_dir_all(folder);
+	let created = std::fs::create_dir_all(folder);
 	logger::init(&folder.join("Logs"));
 	logger::log_panics();
 
@@ -204,6 +213,17 @@ fn main() {
 	}
 
 	let exe = host::this_exe();
+	// The portable version may have been put where only administrators can write, such as Program Files.
+	if args.data_folder.is_none() && settings::is_portable(Path::new(&exe)) {
+		if let Err(e) = created.and_then(|_| can_write(folder)) {
+			show_error(&format!(
+				"This portable version of PingTracer keeps its data beside the program, but cannot write there.  Move the program to a \
+				 folder where you can save files.\n\n{}\n{e}",
+				folder.display()
+			));
+			std::process::exit(1);
+		}
+	}
 	if !args.window_errors.is_empty() {
 		show_error(&format!("Some of PingTracer's arguments could not be used:\n\n{}", args.window_errors.join("\n")));
 	}
@@ -229,10 +249,9 @@ fn main() {
 		std::thread::sleep(Duration::from_millis(200));
 	};
 
-	// A window started from this executable's folder without --data would use this data folder only if it is the default
-	// there; otherwise shortcuts must say which.
-	let data_args = match std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
-		Some(dir) if service::same_path(&settings::default_data_folder(&dir).to_string_lossy(), &folder.to_string_lossy()) => Vec::new(),
+	// Shortcuts must say which data folder to use, unless it is the one this executable uses by default.
+	let data_args = match std::env::current_exe() {
+		Ok(p) if service::same_path(&settings::default_data_folder(&p).to_string_lossy(), &folder.to_string_lossy()) => Vec::new(),
 		_ => vec!["--data".to_string(), service::native_folder_path(folder)],
 	};
 	// Read only: a client does not write the settings file (the PingTracer that monitors does).

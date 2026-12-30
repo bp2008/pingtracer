@@ -1,6 +1,7 @@
 @echo off
 rem Builds PingTracer for Windows x64: Releases\windows-x64\PingTracer.exe, one file with the user interface inside,
-rem and the zip to publish, Releases\<version>\PingTracer-<version>-windows-x64.zip.
+rem and the zip to publish, Releases\<version>\PingTracer-<version>-windows-x64-portable.zip.  The program in the zip is the
+rem same file named PingTracer-Portable.exe: "portable" in its name makes it keep its data beside itself.
 rem
 rem Needs Rust (https://rustup.rs, with the Visual Studio C++ build tools it asks for) and Node.js (https://nodejs.org).
 rem The finished program needs only OpenGL 2 or newer, which every Windows 10 and 11 graphics driver has.
@@ -18,7 +19,7 @@ set TARGET=x86_64-pc-windows-msvc
 set OUT=Releases\windows-x64
 rem The platform's part of the zip's name.  Each platform's build script names its zip PingTracer-<version>-<platform>.zip,
 rem so that one release's folder holds every platform's zip, ready to upload.
-set PLATFORM=windows-x64
+set PLATFORM=windows-x64-portable
 set INTER=Releases\intermediate\windows-x64
 set STEP=Reading the version
 
@@ -70,7 +71,7 @@ rem Makes the zip (from the intermediate file), copies the program to %OUT% and 
 rem 2 built but not copied (in use), 1 failed.
 echo.
 echo === Finishing ===
-powershell -NoProfile -ExecutionPolicy Bypass -File build_win_finish.ps1 -Built "%INTER%\PingTracer-intermediate.exe" -Out "%OUT%\PingTracer.exe" -Zip "%ZIP%" -Title "PingTracer %VERSION% for Windows x64"
+powershell -NoProfile -ExecutionPolicy Bypass -File build_win_finish.ps1 -Built "%INTER%\PingTracer-intermediate.exe" -Out "%OUT%\PingTracer.exe" -Zip "%ZIP%" -ZipExe PingTracer-Portable.exe -Title "PingTracer %VERSION% for Windows x64"
 set RESULT=%ERRORLEVEL%
 if defined PAUSE_AT_END pause
 exit /b %RESULT%

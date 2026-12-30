@@ -256,16 +256,13 @@ static DATA_FOLDER: OnceLock<PathBuf> = OnceLock::new();
 /// Sets the data folder.  Call once, at startup.  `override_folder` comes from the `--data` command line argument.
 ///
 /// The data folder holds settings, configurations, logs and graph data: the override if given, else the one
-/// [`default_data_folder`] picks for the current directory.
+/// [`default_data_folder`] picks for this executable.
 pub fn init_data_folder(override_folder: Option<&str>) -> &'static Path {
 	DATA_FOLDER.get_or_init(|| {
 		if let Some(f) = override_folder.filter(|f| !f.trim().is_empty()) {
 			return std::path::absolute(f).unwrap_or_else(|_| PathBuf::from(f));
 		}
-		match std::env::current_dir() {
-			Ok(cwd) => default_data_folder(&cwd),
-			Err(_) => app_data_dir().join("PingTracer").join(PT3_FOLDER),
-		}
+		default_data_folder(&std::env::current_exe().unwrap_or_default())
 	})
 }
 
@@ -274,18 +271,20 @@ pub fn init_data_folder(override_folder: Option<&str>) -> &'static Path {
 /// first run imports from the older versions' folder (see legacy.rs).
 pub const PT3_FOLDER: &str = "pt3";
 
-/// The data folder PingTracer uses without `--data` when started in `working_dir`.  Portable mode: `working_dir` itself if
-/// it is a `pt3` folder with a `settings.cfg`, or its `pt3` folder if it has one or has an older version's `settings.cfg`.
-/// Otherwise the usual one: %APPDATA%/PingTracer/pt3 on Windows (in the platform's configuration directory elsewhere).
-pub fn default_data_folder(working_dir: &Path) -> PathBuf {
-	if is_pt3_folder(working_dir) && working_dir.join("settings.cfg").is_file() {
-		return working_dir.to_path_buf();
+/// The data folder the executable `exe` uses without `--data`.  Portable mode (see [`is_portable`]): the `pt3` folder beside
+/// the executable, however it is started.  Otherwise the usual one: %APPDATA%/PingTracer/pt3 on Windows (in the platform's
+/// configuration directory elsewhere).
+pub fn default_data_folder(exe: &Path) -> PathBuf {
+	match exe.parent() {
+		Some(dir) if is_portable(exe) => dir.join(PT3_FOLDER),
+		_ => app_data_dir().join("PingTracer").join(PT3_FOLDER),
 	}
-	let portable = working_dir.join(PT3_FOLDER);
-	if portable.is_dir() || working_dir.join("settings.cfg").is_file() {
-		return portable;
-	}
-	app_data_dir().join("PingTracer").join(PT3_FOLDER)
+}
+
+/// An executable with "portable" in its file name, such as `PingTracer-Portable.exe`, is a portable one: it keeps its data
+/// beside itself.  The name is all that differs, so renaming the executable changes the mode.
+pub fn is_portable(exe: &Path) -> bool {
+	exe.file_stem().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("portable"))
 }
 
 fn is_pt3_folder(folder: &Path) -> bool {
