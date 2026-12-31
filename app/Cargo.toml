@@ -6,30 +6,48 @@ build = "build.rs"
 authors = ["Brian Pearce"]
 edition = "2024"
 rust-version = "1.92"
+default-run = "PingTracer"
+
+[workspace]
+members = ["web-build"]
 
 # The binary is named PingTracer(.exe), like the .NET build.
 [[bin]]
 name = "PingTracer"
 path = "src/main.rs"
 
-[build-dependencies]
-# Compresses the web interface's files (ui/dist) into the executable.
-brotli = { version = "9", default-features = false, features = ["std"] }
+# The browser interface: the same window (src/gui/), compiled to WebAssembly.  Built by web-build, not by itself: see there.
+[[bin]]
+name = "pingtracer-web"
+path = "src/web/main.rs"
+required-features = ["web"]
+
+[features]
+# Only so that building the program does not also build pingtracer-web, which is for wasm32-unknown-unknown.
+web = []
 
 [dependencies]
 # The window: egui, an immediate-mode user interface library, drawn with OpenGL (glow) through eframe, its application
 # framework (winit windows, glutin contexts).  Chosen over GPUI, Slint and egui's wgpu renderer by measurement (see
 # docs/native-ui.md): small, light on memory, runs anywhere OpenGL 2 does (including Linux machines without a GPU), and
 # compiles to WebAssembly for browsers.  system_fonts: symbols that egui's own fonts lack come from the system's fonts.
-eframe = { version = "0.38", default-features = false, features = ["glow", "accesskit", "clipboard", "default_fonts", "system_fonts", "wayland", "x11"] }
-# The window's native handle, to place it exactly (window_frame.rs).  Already compiled in for eframe.
-raw-window-handle = "0.6"
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The standard library's clocks, which also work in browsers (elsewhere, they are the standard library's).  Already compiled
+# in for egui.
+web-time = "1"
+
+# ----- The program -----
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "system_fonts", "wayland", "x11"] }
+# The window's native handle, to place it exactly (window_frame.rs).  Already compiled in for eframe.
+raw-window-handle = "0.6"
 # The background work: pinging, saving, the web server.  rt-multi-thread: a small pool of worker threads (see rt.rs).  net: the web server, the service's local pipe or socket, and (on Linux) waiting for
 # ping sockets.  signal: stopping gracefully on Ctrl+C, and on SIGTERM and SIGINT on Linux.
 tokio = { version = "1", features = ["sync", "time", "rt", "rt-multi-thread", "macros", "net", "io-util", "signal"] }
-# Brotli for the .ptrc data files (the same format the .NET build writes) and the embedded web interface.
+# Brotli for the .ptrc data files (the same format the .NET build writes).
 brotli = { version = "9", default-features = false, features = ["std"] }
 # Reads and writes settings.cfg and hosts.cfg, which the .NET build writes with XmlSerializer.
 quick-xml = "0.42"
@@ -45,6 +63,9 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 # Listening sockets with the options the standard library does not set: IPv6-only (so that [::] and 0.0.0.0 can both
 # be bound) and no address reuse on Windows.  Already compiled in for tokio.
 socket2 = "0.6"
+# The browser interface's files, for browsers that do not take Brotli (over plain HTTP they do not say so).  Already compiled
+# in for egui's images.
+flate2 = "1"
 
 [target.'cfg(unix)'.dependencies]
 # ICMP sockets (socket options and error queues that the standard library does not cover) and local time.  Already
@@ -85,6 +106,35 @@ windows-sys = { version = "0.61", features = [
 # COM interfaces, for the shortcuts in the Startup folder (IShellLinkW).
 windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_Storage_FileSystem"] }
 
+# ----- The browser interface -----
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+log = "0.4"
+# Lets the window's connection, which other threads use in the program, hold a browser's WebSocket (there is one thread).
+send_wrapper = "0.6"
+web-sys = { version = "0.3", features = [
+	"BinaryType",
+	"CssStyleDeclaration",
+	"Document",
+	"Element",
+	"Event",
+	"History",
+	"HtmlCanvasElement",
+	"HtmlDocument",
+	"HtmlElement",
+	"HtmlTextAreaElement",
+	"Location",
+	"MediaQueryList",
+	"MessageEvent",
+	"Storage",
+	"WebSocket",
+	"Window",
+	"console",
+] }
+
 [profile.release]
 # Fast and fairly small: whole-program optimization in one unit, speed-oriented code, no unwinding tables, symbols
 # stripped.  Measured 2026-12-02 against "s" (4.69 MB): this is 5.85 MB and uses about 22% less CPU opening .ptrc files
@@ -96,3 +146,22 @@ lto = true
 opt-level = 2
 panic = "abort"
 strip = true
+
+[profile.web]
+# The browser interface: see web-build, which removes the symbols itself (wasm-bindgen reads a section that goes with them).
+inherits = "release"
+strip = false
+
+[profile.web-quick]
+# For testing (web-build --quick): compiled several times faster, somewhat bigger and slower.
+inherits = "web"
+lto = false
+codegen-units = 16
+opt-level = 1
+incremental = true
+
+[profile.tool]
+# web-build itself: compiled once, and it should not take long.
+inherits = "dev"
+debug = false
+opt-level = 1

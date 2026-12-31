@@ -1,11 +1,12 @@
 //! The control plane: configurations, their run status, settings, the event log and the rest of what the server tells
-//! every view (a port of the browser interface's stores/ping.js).  Ping data itself is in data.rs.
+//! every view (a port of the Vue interface's stores/ping.js).  Ping data itself is in data.rs.
 
 use super::conn::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 /// A configuration as the server sends it (see configs.rs `to_json`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -427,6 +428,7 @@ impl Model {
 		} }));
 	}
 
+	#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 	pub fn set_web_server(&mut self, conn: &Connection, change: Value) {
 		let mut msg = change;
 		msg["action"] = json!("setWebServer");

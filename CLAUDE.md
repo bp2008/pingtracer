@@ -8,8 +8,8 @@
 
 ## Layout
 
-- `app/`: the program. `app/src/gui/` is the native window.
-- `ui/`: the Vue web interface for browsers, embedded in the executable.
+- `app/`: the program. `app/src/gui/` is the window, and also the browser interface: `app/src/web/` compiles it to WebAssembly.
+- `app/web-build/`: builds the browser interface into `app/web-dist/`, which `app/build.rs` embeds in the executable. The build scripts run it; by hand, in `app/`: `cargo run -p web-build --profile tool -- --quick` (without `-- --quick` for a release).
 - `build_win_release.cmd`: builds `Releases\windows-x64\PingTracer.exe` and zips it as `Releases\<version>\PingTracer-<version>-windows-x64-portable.zip`, named `PingTracer-Portable.exe` inside (the version is in `app/Cargo.toml`). An executable with "portable" in its name keeps its data in a `pt3` folder beside itself.
 - `installer/PingTracer.iss`: the Windows installer, compiled by `build_win_release.cmd` when Inno Setup 6 is installed. Never run the exe's `--prepare-update`, `--finish-update` or `--remove-installation` on the user's machine (they close the user's windows and change the service): use Windows Sandbox.
 - `build_win_debug.cmd`: builds an unoptimized `Releases\windows-x64-debug\PingTracer.exe` in seconds, for testing.

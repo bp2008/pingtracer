@@ -4,17 +4,25 @@
 //!
 //! - conn.rs: the connection to the hub (in this process, or another PingTracer's), and the clock offset.
 //! - model.rs: configurations, statuses, settings, the log: what the hub's JSON messages say.
-//! - data.rs: the ping data cache (the browser interface's DataStore.js).
+//! - data.rs: the ping data cache (in memory, by zoom level).
 //! - graph/: a configuration's graph.  pane.rs: a graph with its toolbar.  layout.rs: the tree of panes.
 //! - flows.rs: the hosts of a monitored program, below its graph.
 //! - overview.rs, waterfall.rs: every configuration at a glance, as waterfalls.
-//! - dialogs.rs: the configuration editor, settings, log, history, help.  desktop.rs: the web interface and service,
-//!   and startup shortcuts.
+//! - dialogs.rs: the configuration editor, settings, log, history, help.
+//! - window.rs: the window itself (where it is, what only it can do), with the dialogs of desktop.rs: the web interface and
+//!   service, and startup shortcuts.
 //! - prefs.rs: what the window remembers (zoom, overview scale, layout).  theme.rs: colors and fonts.
 //! - format.rs: numbers, times and spans in words.
+//!
+//! The browser interface is this same code compiled to WebAssembly (see ../web/main.rs), where window_web.rs takes the place
+//! of window.rs: a browser has an address, a title and a history instead of a window to place, and no desktop.rs.
+//!
+//! Until 3.0.0-a6, browsers got a separate interface written with Vue, which this one was ported from.  Comments that name
+//! its files (.vue, .js) or CSS classes mean that version's, in the folder ui/ of the git tag 3.0.0-a6.
 
 pub mod conn;
 pub mod data;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod desktop;
 pub mod dialogs;
 pub mod flows;
@@ -27,9 +35,11 @@ pub mod pane;
 pub mod prefs;
 pub mod theme;
 pub mod waterfall;
+#[cfg_attr(target_arch = "wasm32", path = "window_web.rs")]
+pub mod window;
 
-use crate::host::{Host, PageState, lock};
-use crate::settings::{WindowParams, WindowState};
+use crate::host::Host;
+use crate::shared::WindowState;
 use conn::{Connection, Event};
 use data::DataStore;
 use eframe::egui::{self, Align, Color32, Layout, Pos2, Rect, RichText, Sense, pos2, vec2};
@@ -41,116 +51,12 @@ use theme::{Btn, Icon, Tone};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
+use window::Window;
 
-/// How the window was when it closed, for the next one.
-#[derive(Default, Clone, Copy)]
-pub struct Outcome {
-	/// Where it was while it was last in its normal state: see [`PLACED_IN_PHYSICAL_PIXELS`].
-	pub params: Option<WindowParams>,
-	pub maximized: bool,
-}
-
-/// True where the window's saved position is its visible bounds in physical pixels (the same as `-l`), placed exactly
-/// on its first frames (window_frame.rs); false where it is the outer position and inner size in logical pixels, given
-/// to egui when the window is created.
-///
-/// Not logical pixels on Windows: winit converts a new window's logical position to physical pixels with the scale of
-/// the monitor the window is created on (the primary one), not the scale of the monitor the position is on, and egui
-/// measured it with the scale of the monitor the window was on.  With monitors of different scales, a window closed on
-/// a 100% monitor next to a 125% primary opened 25% further from the origin: off the screen.
-const PLACED_IN_PHYSICAL_PIXELS: bool = cfg!(windows);
-
-/// What the first frames do (see App::place_window).
-#[derive(Clone, Copy)]
-struct Opening {
-	/// Visible bounds in physical pixels: `-l`, or the saved position where [`PLACED_IN_PHYSICAL_PIXELS`].
-	place: Option<crate::window_args::Rect>,
-	/// Maximize the window once placed (so that it is maximized on the monitor it was on).
-	maximize: bool,
-}
-
-/// Opens the window and returns when it has closed.
-pub fn run(host: Arc<Host>, saved: Option<WindowParams>) -> Outcome {
-	let outcome = Arc::new(Mutex::new(Outcome { params: saved, maximized: false }));
-	let title = {
-		let name = format!("PingTracer {}", env!("CARGO_PKG_VERSION"));
-		match host.options.hosts.len() {
-			0 => name,
-			_ => format!("{name} - {}", host.options.hosts.iter().map(|h| h.name.as_str()).collect::<Vec<_>>().join(", ")),
-		}
-	};
-	let graphs_only = (host.options.graphs_only && !host.is_reopened) || host.restore.as_ref().is_some_and(|r| r.graphs_only);
-	let mut viewport = egui::ViewportBuilder::default()
-		.with_title(&title)
-		.with_app_id("pingtracer")
-		.with_min_inner_size([160.0, 60.0])
-		.with_inner_size([1280.0, 800.0])
-		.with_decorations(!graphs_only)
-		.with_icon(icon());
-	let mut placed = false;
-	// Where the first frames put the window, and whether they maximize it (see App::place_window).
-	let location = host.options.location.filter(|_| !host.is_reopened);
-	let mut opening = Opening { place: location, maximize: false };
-	if location.is_none() {
-		let maximized = host.restore.as_ref().is_some_and(|r| r.maximized);
-		let monitors = crate::window_frame::monitors();
-		if let Some(p) = saved {
-			let r = crate::window_args::Rect { x: p.x, y: p.y, w: p.w.max(480), h: p.h.max(320) };
-			if !crate::window_frame::is_on_a_monitor(&monitors, r) {
-				crate::logger::info(format!("The window's saved position ({}, {}, {} x {}) is not on any monitor: it opens in the middle of the screen instead.", p.x, p.y, p.w, p.h));
-			} else if PLACED_IN_PHYSICAL_PIXELS {
-				opening.place = Some(r);
-			} else {
-				viewport = viewport.with_position([r.x as f32, r.y as f32]).with_inner_size([r.w as f32, r.h as f32]);
-				placed = true;
-			}
-		}
-		if maximized && PLACED_IN_PHYSICAL_PIXELS {
-			opening.maximize = true;
-		} else if maximized {
-			viewport = viewport.with_maximized(true);
-		}
-	}
-	let options = eframe::NativeOptions {
-		viewport,
-		renderer: eframe::Renderer::Glow,
-		centered: !placed,
-		// No multisampling or depth buffer: everything is 2D and drawn pixel-exact.
-		multisampling: 0,
-		depth_buffer: 0,
-		..Default::default()
-	};
-	let out = Arc::clone(&outcome);
-	let result = eframe::run_native(
-		&title,
-		options,
-		Box::new(move |cc| {
-			#[cfg(unix)]
-			{
-				let ctx = cc.egui_ctx.clone();
-				crate::rt::spawn(async move {
-					crate::wait_for_stop_signal().await;
-					crate::logger::info("Received a stop signal: stopping.");
-					ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-					crate::wait_for_stop_signal().await;
-					crate::logger::info("Received a stop signal again: exiting without waiting.");
-					std::process::exit(1);
-				});
-			}
-			Ok(Box::new(App::new(cc, host, out, graphs_only, opening)))
-		}),
-	);
-	if let Err(e) = result {
-		crate::show_error(&format!("PingTracer could not open its window: {e}"));
-	}
-	*lock(&outcome)
-}
-
-/// The window's icon: icons/icon.png as raw RGBA pixels (icons/icon-64.rgba), so that no image decoder is needed.
-fn icon() -> egui::IconData {
-	egui::IconData { rgba: include_bytes!("../../icons/icon-64.rgba").to_vec(), width: 64, height: 64 }
-}
+/// In a browser, which cannot open the server's files and folders, and has no window of its own to move or place.
+pub const IN_BROWSER: bool = cfg!(target_arch = "wasm32");
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum View {
@@ -176,10 +82,8 @@ pub struct App {
 	data: DataStore,
 	prefs: Prefs,
 	gl: graph::Gl,
-	outcome: Arc<Mutex<Outcome>>,
+	window: Window,
 	view: View,
-	/// The views to go back and forward to (the mouse's back and forward buttons), and the view of the last frame.
-	history: ViewHistory,
 	root: Node,
 	/// False while the layout is one the window's command line gave, which is not saved.
 	persist_layout: bool,
@@ -192,33 +96,18 @@ pub struct App {
 	go_bar_until: Option<Instant>,
 	dialogs: dialogs::Dialogs,
 	overview: overview::Overview,
-	server: Option<desktop::ServerDialog>,
-	startup: Option<desktop::StartupDialog>,
-	/// The window's handle (see window_frame::handle_number).
-	hwnd: isize,
 	pending_options: bool,
 	wanted: Vec<Wanted>,
 	last_state: Option<(WindowState, bool)>,
 	state_check: Instant,
-	/// Placing the window on its first frames (see place_window).
-	opening: Opening,
-	opening_frames: u32,
-	/// When the window was created, and whether it has been checked to be on a monitor since.
-	created: Instant,
-	checked_on_screen: bool,
-	/// Frames the dark title bar was set on (see window_frame::dark_title_bar).
-	title_bar_frames: u32,
 	/// A pane border being dragged: (split id, index of the border, start sizes, total length, start position).
 	border_drag: Option<(u64, usize, Vec<f32>, f32, Pos2)>,
-	/// With PINGTRACER_FPS set: frames drawn and the time spent in them, logged every 10 seconds.
+	/// With PINGTRACER_FPS set (in a browser, `?fps` in the address): frames drawn and the time spent in them, logged every 10 seconds.
 	fps: Option<(Instant, u32, Duration)>,
-	/// With PINGTRACER_SCREENSHOT set to a .bmp file's path: the window saves a picture of itself there every 3 seconds
-	/// (for testing: it works behind other windows, where capturing the screen does not), and when to ask for the next.
-	screenshot: Option<(std::path::PathBuf, Instant)>,
 }
 
 impl App {
-	fn new(cc: &eframe::CreationContext<'_>, host: Arc<Host>, outcome: Arc<Mutex<Outcome>>, graphs_only: bool, opening: Opening) -> App {
+	fn new(cc: &eframe::CreationContext<'_>, host: Arc<Host>, graphs_only: bool, window: Window) -> App {
 		theme::apply(&cc.egui_ctx);
 		let conn = Connection::new(Arc::clone(&host), cc.egui_ctx.clone());
 		let prefs = Prefs::load(host.folder());
@@ -230,9 +119,8 @@ impl App {
 			data: DataStore::default(),
 			prefs,
 			gl: Arc::new(Mutex::new(graph::GlShared::default())),
-			outcome,
+			window,
 			view: View::Overview,
-			history: ViewHistory::default(),
 			root: saved_layout.unwrap_or_else(|| Node::pane(None)),
 			persist_layout: host.options.hosts.is_empty(),
 			layout_is_new,
@@ -243,21 +131,12 @@ impl App {
 			go_bar_until: None,
 			dialogs: dialogs::Dialogs::default(),
 			overview: overview::Overview::default(),
-			server: None,
-			startup: None,
-			hwnd: 0,
 			pending_options: !host.options.hosts.is_empty() && !host.is_reopened,
 			wanted: Vec::new(),
 			last_state: None,
 			state_check: Instant::now(),
-			opening,
-			opening_frames: 0,
-			created: Instant::now(),
-			checked_on_screen: false,
-			title_bar_frames: 0,
 			border_drag: None,
-			fps: std::env::var_os("PINGTRACER_FPS").map(|_| (Instant::now(), 0, Duration::ZERO)),
-			screenshot: std::env::var_os("PINGTRACER_SCREENSHOT").map(|p| (p.into(), Instant::now())),
+			fps: window::counts_frames().then(|| (Instant::now(), 0, Duration::ZERO)),
 			host,
 		};
 		if app.pending_options {
@@ -279,7 +158,7 @@ impl App {
 			app.view = if v == "panes" { View::Panes } else { View::Overview };
 		}
 		// Opened on another view: back goes to the overview.
-		app.history.start(&app.view);
+		app.start_navigation();
 		app
 	}
 
@@ -404,98 +283,21 @@ impl App {
 		}
 	}
 
-	/// Puts the window where `-l` or the saved position says, on its first frames (the first is drawn before the window is
-	/// shown; the next ones correct for its borders, which Windows reports only once it is), then maximizes it if it was.
-	/// Then makes sure it is on a monitor: if it is not, moves it onto one and logs that.
-	fn place_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame, maximized: bool, minimized: bool) {
-		if self.opening_frames < 3 {
-			self.opening_frames += 1;
-			if let Some(r) = self.opening.place {
-				crate::window_frame::set_visible_rect(frame, r);
-				// Maximized: placed once, before it is shown, so that it is maximized on that monitor.
-				if self.opening.maximize {
-					self.opening.place = None;
-				}
-			}
-			if self.opening.maximize {
-				self.opening.maximize = false;
-				ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-			}
-			return;
-		}
-		if self.checked_on_screen {
-			return;
-		}
-		// Once it has been shown and has settled (a move to a monitor of another scale resizes it).
-		let wait = Duration::from_millis(500).saturating_sub(self.created.elapsed());
-		if !wait.is_zero() || minimized {
-			ctx.request_repaint_after(wait.max(Duration::from_millis(100)));
-			return;
-		}
-		self.checked_on_screen = true;
-		if maximized {
-			return;
-		}
-		if let Some((from, to)) = crate::window_frame::bring_on_screen(frame) {
-			crate::logger::info(format!(
-				"The window opened off the screen, at ({}, {}, {} x {}); moved it onto a monitor, to ({}, {}, {} x {}).  Monitors: {}.",
-				from.x,
-				from.y,
-				from.w,
-				from.h,
-				to.x,
-				to.y,
-				to.w,
-				to.h,
-				crate::window_frame::monitors().iter().map(|m| format!("({}, {}, {} x {})", m.x, m.y, m.w, m.h)).collect::<Vec<_>>().join(", ")
-			));
-		}
-	}
-
-	/// Remembers the window's position and size while it is in its normal state.
-	fn track_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-		let (outer, inner, maximized, minimized) = ctx.input(|i| {
-			let v = i.viewport();
-			(v.outer_rect, v.inner_rect, v.maximized.unwrap_or(false), v.minimized.unwrap_or(false))
-		});
-		self.place_window(ctx, frame, maximized, minimized);
-		// Not while it is being placed (its first frame is before it is shown, where it was created).
-		if self.opening_frames >= 3 && !maximized && !minimized {
-			let params = if PLACED_IN_PHYSICAL_PIXELS {
-				crate::window_frame::visible_rect(frame).map(|r| WindowParams { x: r.x, y: r.y, w: r.w, h: r.h })
-			} else {
-				outer.zip(inner).map(|(outer, inner)| WindowParams {
-					x: outer.min.x.round() as i32,
-					y: outer.min.y.round() as i32,
-					w: inner.width().round() as i32,
-					h: inner.height().round() as i32,
-				})
-			};
-			if params.is_some() {
-				lock(&self.outcome).params = params;
-			}
-		}
-		if !minimized {
-			lock(&self.outcome).maximized = maximized;
-		}
-		self.hwnd = crate::window_frame::handle_number(frame);
-		// The dark title bar, from before the window is first shown until a few frames after.
-		if self.title_bar_frames < 3 && crate::window_frame::dark_title_bar(frame) {
-			self.title_bar_frames += 1;
-		}
-		// The window's visible bounds, for shortcuts that open a window in the same place (physical pixels).
-		if self.state_check.elapsed() > Duration::from_millis(250) {
-			if let Some(r) = crate::window_frame::visible_rect(frame) {
-				*lock(&self.host.visible_rect) = Some(r);
-			}
-		}
-	}
-
 	/// What the window shows, for the next window to show the same (see Host::exit).
 	fn report_state(&mut self) {
 		if self.state_check.elapsed() < Duration::from_millis(300) {
 			return;
 		}
+		self.report_state_now();
+	}
+
+	/// Notes what the window shows, and saves the preferences.
+	fn save_state(&mut self) {
+		self.report_state_now();
+		self.prefs.flush();
+	}
+
+	fn report_state_now(&mut self) {
 		self.state_check = Instant::now();
 		let state = WindowState {
 			view: match &self.view {
@@ -522,30 +324,19 @@ impl App {
 					_ => "overview".into(),
 				}),
 			);
-			*lock(&self.host.page_state) = Some(PageState { state, host_is_service: self.model.headless });
+			self.window_state_changed(state);
 		}
-	}
-
-	/// What the window shows, for the startup dialog's command line.
-	fn shown(&self) -> desktop::Shown {
-		let (layout, guids, overview) = match &self.view {
-			View::Overview => (None, Vec::new(), true),
-			View::Config(g) => (Some(serde_json::json!({ "pane": 1 })), vec![g.clone()], false),
-			View::Panes => {
-				let (l, g) = self.root.describe();
-				(Some(l), g, false)
-			}
-		};
-		desktop::Shown { layout, guids, overview, graphs_only: self.graphs_only }
 	}
 
 	fn toggle_graphs_only(&mut self, ctx: &egui::Context) {
 		self.graphs_only = !self.graphs_only;
-		ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!self.graphs_only));
+		if !IN_BROWSER {
+			ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!self.graphs_only));
+		}
 	}
 
 	fn global_keys(&mut self, ctx: &egui::Context) {
-		if ctx.egui_wants_keyboard_input() || self.dialogs.modal_open() || self.server.is_some() || self.startup.is_some() {
+		if ctx.egui_wants_keyboard_input() || self.dialogs.modal_open() || self.window.dialog_open() {
 			return;
 		}
 		let (l, g, q, esc) = ctx.input(|i| {
@@ -647,10 +438,10 @@ impl App {
 				if menu_entry(ui, true, MenuIcon::Glyph("⚙"), "Settings…", None, None).clicked() {
 					command = Some('s');
 				}
-				if menu_entry(ui, true, MenuIcon::Glyph("🌐"), "Web interface & service…", None, None).clicked() {
+				if !IN_BROWSER && menu_entry(ui, true, MenuIcon::Glyph("🌐"), "Web interface & service…", None, None).clicked() {
 					command = Some('w');
 				}
-				if menu_entry(ui, true, MenuIcon::Glyph("→"), "Startup options…", None, None).clicked() {
+				if !IN_BROWSER && menu_entry(ui, true, MenuIcon::Glyph("→"), "Startup options…", None, None).clicked() {
 					command = Some('u');
 				}
 				if menu_entry(ui, true, MenuIcon::Glyph("?"), "Graph controls and legend", None, Some("?")).clicked() {
@@ -665,10 +456,9 @@ impl App {
 				Some('g') => self.toggle_graphs_only(&ctx),
 				Some('l') => self.dialogs.toggle_log(&mut self.model),
 				Some('s') => self.dialogs.open_settings(&self.model, &self.prefs),
-				Some('w') => self.dialogs.desktop = Some(dialogs::Desktop::Server),
-				Some('u') => self.dialogs.desktop = Some(dialogs::Desktop::Startup),
 				Some('?') => self.dialogs.help = true,
-				_ => {}
+				Some(c) => self.open_desktop_dialog(&ctx, c),
+				None => {}
 			}
 		});
 	}
@@ -709,6 +499,13 @@ impl App {
 		if !self.model.connected {
 			return "Not connected to PingTracer. Trying again…";
 		}
+		if IN_BROWSER {
+			return if self.model.headless {
+				"Connected. The PingTracer background service does the monitoring; this page shows its graphs."
+			} else {
+				"Connected. A PingTracer window does the monitoring; this page shows its graphs."
+			};
+		}
 		if !self.host.is_client() {
 			return "Connected. This window does the monitoring: it sends the pings and saves the graphs. Any other PingTracer windows show its graphs, and one of them takes over when this one closes.";
 		}
@@ -727,7 +524,11 @@ impl App {
 		match pointer {
 			Some(p) if p.y <= screen.top() + 10.0 => self.go_bar_until = Some(Instant::now() + Duration::from_secs(3600)),
 			Some(p) if self.go_bar_until.is_some() && p.y > bar.bottom() + 90.0 => self.go_bar_until = None,
-			None if self.go_bar_until.is_some_and(|t| t > Instant::now() + Duration::from_secs(60)) => self.go_bar_until = Some(Instant::now() + Duration::from_millis(1500)),
+			None if self.go_bar_until.is_some_and(|t| t > Instant::now() + Duration::from_secs(60)) => {
+				// A finger leaves the screen before it can touch the button.
+				let wait = if ctx.input(|i| i.has_touch_screen()) { 5000 } else { 1500 };
+				self.go_bar_until = Some(Instant::now() + Duration::from_millis(wait))
+			}
 			_ => {}
 		}
 		let Some(until) = self.go_bar_until else { return };
@@ -740,7 +541,7 @@ impl App {
 			let (r, resp) = ui.allocate_exact_size(bar.size(), Sense::click_and_drag());
 			ui.painter().rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(17, 17, 24, 235));
 			ui.painter().text(r.left_center() + vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, "PingTracer", egui::FontId::proportional(13.0), Color32::from_gray(200));
-			if resp.drag_started() {
+			if resp.drag_started() && !IN_BROWSER {
 				ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
 			}
 			let b = Rect::from_min_size(pos2(r.right() - 130.0, r.top() + 3.0), vec2(122.0, 22.0));
@@ -975,53 +776,6 @@ fn stacked_groups(panes: &[(Pane, Rect)]) -> Vec<Vec<u64>> {
 /// Which graph of a group of stacked panes the others follow, from each one's view now and when the group last matched:
 /// the first that changed since, else the first that was in the group then (a new one takes the group's view), else the
 /// first.
-/// The views gone back and forward between, like a browser's history.
-#[derive(Default)]
-struct ViewHistory {
-	back: Vec<View>,
-	forward: Vec<View>,
-	last: Option<View>,
-}
-
-impl ViewHistory {
-	const MAX: usize = 50;
-
-	/// The first view: anything but the overview has the overview to go back to.
-	fn start(&mut self, first: &View) {
-		if *first != View::Overview {
-			self.back = vec![View::Overview];
-		}
-		self.last = Some(first.clone());
-	}
-
-	/// Notes the view shown now: a new one (not gone to by `go`) ends the way forward.
-	fn record(&mut self, now: &View) {
-		if self.last.as_ref() == Some(now) {
-			return;
-		}
-		if let Some(prev) = self.last.replace(now.clone()) {
-			self.back.push(prev);
-			if self.back.len() > Self::MAX {
-				self.back.remove(0);
-			}
-			self.forward.clear();
-		}
-	}
-
-	/// The view to go to, back or forward, skipping views that are gone (a deleted configuration's graph).
-	fn go(&mut self, now: &View, back: bool, exists: &dyn Fn(&View) -> bool) -> Option<View> {
-		let (from, to) = if back { (&mut self.back, &mut self.forward) } else { (&mut self.forward, &mut self.back) };
-		while let Some(v) = from.pop() {
-			if &v != now && exists(&v) {
-				to.push(now.clone());
-				self.last = Some(v.clone());
-				return Some(v);
-			}
-		}
-		None
-	}
-}
-
 /// Panes one above the other zoom and scroll together (a setting of this computer's windows: the server keeps no
 /// such setting, so that a window gets it whatever the version of the PingTracer it connects to).
 pub(crate) fn sync_stacked_panes(prefs: &Prefs) -> bool {
@@ -1076,6 +830,12 @@ fn set_sizes(node: &mut Node, split_id: u64, new: &[f32]) {
 }
 
 impl eframe::App for App {
+	/// Takes what the hub sent.  Not in `ui`, which is not called while the window is minimized or the browser shows another
+	/// tab: messages would pile up.
+	fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+		self.handle_events(ctx);
+	}
+
 	fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
 		let started = Instant::now();
 		self.frame(ui, frame);
@@ -1090,24 +850,24 @@ impl eframe::App for App {
 				*busy = Duration::ZERO;
 			}
 		}
-		if let Some((path, next)) = &mut self.screenshot {
-			if Instant::now() >= *next {
-				*next = Instant::now() + Duration::from_secs(3);
-				let path = path.clone();
-				ui.ctx().send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image| {
-					if let Err(e) = save_bmp(&path, &image) {
-						crate::logger::info(&format!("The screenshot could not be saved: {e}"));
-					}
-				})));
-			}
-			ui.ctx().request_repaint_after(Duration::from_secs(1));
-		}
+		self.take_screenshot(ui.ctx());
 	}
 
+	/// The program's window has closed.
 	fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-		self.state_check = Instant::now() - Duration::from_secs(1);
-		self.report_state();
-		self.prefs.flush();
+		self.save_state();
+	}
+
+	/// The browser's page is being left, or lost the focus.
+	fn save(&mut self, _storage: &mut dyn eframe::Storage) {
+		self.save_state();
+	}
+
+	/// Browsers give pages that did not come over HTTPS (or from this computer) no clipboard to eframe: copies in the way
+	/// that they still allow.
+	#[cfg(target_arch = "wasm32")]
+	fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
+		output.platform_output.commands.retain(|c| !matches!(c, egui::OutputCommand::CopyText(text) if crate::host::copy_without_clipboard(text)));
 	}
 
 	fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -1116,36 +876,12 @@ impl eframe::App for App {
 }
 
 impl App {
-	/// The mouse's back and forward buttons (and a keyboard's) go between the views shown: from a graph opened from the
-	/// overview back to the overview, and forward to the graph again.  Not while a dialog is open.
-	fn back_and_forward(&mut self, ctx: &egui::Context) {
-		self.history.record(&self.view);
-		let (back, forward) = ctx.input(|i| {
-			(
-				i.pointer.button_pressed(egui::PointerButton::Extra1) || i.key_pressed(egui::Key::BrowserBack),
-				i.pointer.button_pressed(egui::PointerButton::Extra2) || i.key_pressed(egui::Key::BrowserForward),
-			)
-		});
-		if !(back || forward) || self.dialogs.modal_open() || self.server.is_some() || self.startup.is_some() {
-			return;
-		}
-		let model = &self.model;
-		let exists = |v: &View| match v {
-			View::Config(g) => model.config(g).is_some(),
-			_ => true,
-		};
-		if let Some(v) = self.history.go(&self.view, back, &exists) {
-			self.view = v;
-			ctx.request_repaint();
-		}
-	}
-
 	fn frame(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
 		let ctx = ui.ctx().clone();
-		self.handle_events(&ctx);
 		self.track_window(&ctx, frame);
 		self.global_keys(&ctx);
-		self.back_and_forward(&ctx);
+		self.navigate(&ctx);
+		let view = self.view.clone();
 		let full = ui.max_rect();
 		ui.painter().rect_filled(full, 0.0, theme::BG);
 		let mut body = full;
@@ -1188,22 +924,7 @@ impl App {
 			self.go_bar(ui);
 		}
 		let created = self.dialogs.show(&ctx, &mut self.model, &mut self.conn, &mut self.prefs);
-		match self.dialogs.desktop.take() {
-			Some(dialogs::Desktop::Server) => self.server = Some(desktop::ServerDialog::new(&self.host)),
-			Some(dialogs::Desktop::Startup) => self.startup = Some(desktop::StartupDialog::new(&ctx, &self.shown(), &self.model)),
-			None => {}
-		}
-		if let Some(d) = &mut self.server {
-			if !d.show(&ctx, &mut self.model, &self.conn, &self.host, self.hwnd) {
-				self.server = None;
-			}
-		}
-		if self.startup.is_some() {
-			let shown = self.shown();
-			if !self.startup.as_mut().unwrap().show(&ctx, &self.model, &self.host, &shown) {
-				self.startup = None;
-			}
-		}
+		self.show_desktop_dialogs(&ctx);
 		if let Some(dialogs::Created { guid, pane, monitor: true }) = &created {
 			// A host chosen in a graph's context menu: monitored at once, in a new pane below that graph's (or on the
 			// one-graph page).
@@ -1243,6 +964,10 @@ impl App {
 		self.toasts(&ctx);
 		for channel in self.conn.end_frame(&ctx) {
 			self.data.reset_channel(&channel);
+		}
+		if self.view != view {
+			// The address of a page follows on the next frame.
+			ctx.request_repaint();
 		}
 		self.report_state();
 		if let Some(d) = self.prefs.tick() {
@@ -1291,38 +1016,6 @@ mod tests {
 	}
 
 	#[test]
-	fn back_and_forward() {
-		let mut h = ViewHistory::default();
-		let all = |_: &View| true;
-		let graph = View::Config("a".into());
-		h.record(&View::Overview);
-		h.record(&graph);
-		// Back to the overview, forward to the graph, back again.
-		assert_eq!(h.go(&graph, true, &all), Some(View::Overview));
-		h.record(&View::Overview);
-		assert_eq!(h.go(&View::Overview, false, &all), Some(graph.clone()));
-		assert_eq!(h.go(&graph, false, &all), None);
-		assert_eq!(h.go(&graph, true, &all), Some(View::Overview));
-		// A new view ends the way forward.
-		h.record(&View::Overview);
-		h.record(&View::Panes);
-		assert_eq!(h.go(&View::Panes, false, &all), None);
-		// A window opened on its panes goes back to the overview.
-		let mut h = ViewHistory::default();
-		h.start(&View::Panes);
-		h.record(&View::Panes);
-		assert_eq!(h.go(&View::Panes, true, &all), Some(View::Overview));
-		let mut h = ViewHistory::default();
-		h.start(&View::Overview);
-		assert_eq!(h.go(&View::Overview, true, &all), None);
-		let mut h = ViewHistory::default();
-		h.record(&View::Overview);
-		h.record(&View::Panes);
-		// A deleted configuration's graph is skipped.
-		assert_eq!(h.go(&View::Panes, true, &|v: &View| *v != View::Overview), None);
-	}
-
-	#[test]
 	fn the_pane_that_changed_leads() {
 		// The second was zoomed.
 		assert_eq!(leader_of(&[(1, Some(1)), (2, Some(1)), (1, Some(1))]), 1);
@@ -1339,27 +1032,4 @@ mod tests {
 		let panes = vec![(pane(1, false), r(0.0, 0.0, 800.0, 296.0)), (pane(2, true), r(0.0, 300.0, 800.0, 596.0)), (pane(3, false), r(0.0, 600.0, 800.0, 900.0))];
 		assert!(stacked_groups(&panes).is_empty());
 	}
-}
-
-/// Saves a picture as a 32-bit BMP file (PINGTRACER_SCREENSHOT).
-fn save_bmp(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Result<()> {
-	let [w, h] = image.resolution();
-	let size = 54 + w * h * 4;
-	let mut b = Vec::with_capacity(size);
-	b.extend_from_slice(b"BM");
-	b.extend_from_slice(&(size as u32).to_le_bytes());
-	b.extend_from_slice(&0u32.to_le_bytes());
-	b.extend_from_slice(&54u32.to_le_bytes());
-	b.extend_from_slice(&40u32.to_le_bytes());
-	b.extend_from_slice(&(w as i32).to_le_bytes());
-	b.extend_from_slice(&(-(h as i32)).to_le_bytes()); // top-down
-	b.extend_from_slice(&1u16.to_le_bytes());
-	b.extend_from_slice(&32u16.to_le_bytes());
-	b.extend_from_slice(&[0u8; 24]);
-	for p in image.pixels() {
-		b.extend_from_slice(&[p.b(), p.g(), p.r(), 255]);
-	}
-	let tmp = path.with_extension("tmp");
-	std::fs::write(&tmp, &b)?;
-	std::fs::rename(&tmp, path)
 }

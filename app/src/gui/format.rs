@@ -1,4 +1,4 @@
-//! Text for times, spans, sizes and rates (a port of the browser interface's format.js and pingRate.js).  Times are
+//! Text for times, spans, sizes and rates (a port of the Vue interface's format.js and pingRate.js).  Times are
 //! shown in the local time zone, with clock.rs's conversions (the standard library has none).
 
 use crate::clock::local;
@@ -271,6 +271,18 @@ pub fn describe_interval_ms(ms: i64) -> String {
 	format!("{s} {unit}/ping")
 }
 
+/// A file or folder in a folder of the server, whose system may be another than this one (a browser's).
+pub fn path_in(folder: &str, name: &str) -> String {
+	let separator = if folder.contains('\\') { '\\' } else { '/' };
+	format!("{}{separator}{name}", folder.trim_end_matches(separator))
+}
+
+/// Whether a path of the server is a folder, or in it.
+pub fn is_path_in(path: &str, folder: &str) -> bool {
+	let folder = folder.trim_end_matches(['/', '\\']);
+	path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '\\']))
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -319,5 +331,13 @@ mod tests {
 		assert!(!is_slider_interval(0));
 		assert_eq!(describe_interval_ms(2500), "2.5 sec/ping");
 		assert_eq!(describe_interval_ms(250), "4 pings/sec");
+	}
+
+	#[test]
+	fn paths_of_the_server() {
+		assert_eq!(path_in(r"C:\ProgramData\PingTracer", "Event Logs"), r"C:\ProgramData\PingTracer\Event Logs");
+		assert_eq!(path_in("/var/lib/pingtracer/", "Event Logs"), "/var/lib/pingtracer/Event Logs");
+		assert!(is_path_in(r"C:\Data\data", r"C:\Data") && is_path_in("/a/b", "/a/") && is_path_in("/a", "/a"));
+		assert!(!is_path_in(r"C:\Data2\data", r"C:\Data") && !is_path_in("/b", "/a"));
 	}
 }

@@ -11,7 +11,8 @@ use eframe::egui;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 /// Carries the window's messages to the hub.
 pub trait Transport: Send + Sync {
@@ -47,7 +48,7 @@ impl Inbox {
 
 	/// Always true (the window takes what it gets); the hub's client sender stops when its connection is closed.
 	pub fn push(&self, m: Inbound) -> bool {
-		let live = matches!(&m, Inbound::Binary(_, b) if b.first() == Some(&crate::frames::LIVE_BATCH));
+		let live = matches!(&m, Inbound::Binary(_, b) if b.first() == Some(&crate::shared::LIVE_BATCH));
 		lock(&self.queue).push(m);
 		if live { self.ctx.request_repaint_after(LIVE_REPAINT) } else { self.ctx.request_repaint() }
 		true
@@ -77,7 +78,7 @@ pub enum State {
 
 /// The milliseconds since 1970 on this computer's clock.
 pub fn local_now_ms() -> f64 {
-	std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
+	web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
 }
 
 /// A subscription the views want: the frame that last asked for it, and since when nothing has.

@@ -2,7 +2,7 @@
 
 Since 3.0.0-a2, PingTracer's window is drawn by [egui](https://github.com/emilk/egui) through OpenGL instead of
 being a web page in Tauri's webview. Everything else is unchanged: the hub, the ping sessions, storage, the web server
-(which still gives browsers the Vue interface in `ui/`), the local link between PingTracer instances, and the
+(which gives browsers the same interface, compiled to WebAssembly: see "In a browser"), the local link between PingTracer instances, and the
 Windows service.
 
 ## Why egui, and not GPUI
@@ -20,7 +20,7 @@ them on this PC (Windows 11, release builds):
 GPUI is Zed's framework: fast, but its API changes with Zed's needs, its documentation is thin, it has no stable
 release, and its web target is experimental. Even idle it used more CPU than egui. egui is mature (version 0.38,
 widely used), has a stable API with good documentation, draws nothing when nothing changes, and compiles to
-WebAssembly, so the same window code could also run in a browser (see "Next steps"). Its OpenGL renderer ("glow")
+WebAssembly, so the same window code also runs in a browser (see "In a browser"). Its OpenGL renderer ("glow")
 uses far less memory than its wgpu renderer, so the branch uses glow.
 
 egui is "immediate mode": every frame, the code describes the whole window again from the current state. That makes
@@ -79,7 +79,7 @@ runs on a machine without a display (tested with no display: it monitored and se
   window connects to the hub like any client: directly when this PingTracer monitors, or through the local link
   (named pipe) when another one does, and it reconnects and takes over as before.
 - `app/src/gui/`: the window. `conn.rs` receives the hub's JSON and binary messages; `model.rs` and `data.rs` hold what
-  they say (ports of the Vue store and DataStore.js). `graph/` is a port of GraphRenderer.js and GraphView.vue: the
+  they say. `graph/` is the graph: the
   bars are drawn into textures by a small OpenGL shader (`graph/bars.rs`), with a CPU fallback. The other files are
   listed at the top of `gui/mod.rs`.
 - The window remembers its own preferences (zoom, the overview's time scale, the layout of panes) in
@@ -109,8 +109,7 @@ Working and tested by hand in the window (on Windows; the graphs also on Linux):
 - Graph slots (3.0.0-a5, `docs/storage.md`): rows that continue when a configuration's host, list or traceroute
   setting is changed while it runs, the line marking each change (solid for an edit of the configuration), and a
   program's hosts taking over freed slots.
-- Zoom goes out to a week per column, so years of saved history fit on one screen. The browser interface stops at 4
-  hours. The time axis (`graph/axis.rs`) steps by the local calendar: clock times, then days, months and years.
+- Zoom goes out to a week per column, so years of saved history fit on one screen.  The time axis (`graph/axis.rs`) steps by the local calendar: clock times, then days, months and years.
   Every year boundary in view is marked, with its year in bold orange where there is room. Tooltips give the year
   of times outside the current year.
 - Panes: split, close, resize by dragging, the layout saved and restored when the window opens again; one-graph view;
@@ -137,20 +136,46 @@ Ported but not tested:
 
 Not done yet:
 
-- Running the window's code in a browser (see below). Until then the browser gets the Vue interface, so there are two
-  interfaces to keep in step.
 - Keyboard focus and screen reader labels have had no testing (egui supports AccessKit, which is enabled).
 - macOS has never been built.
 - Fonts: on Windows the window uses Segoe UI; on Linux DejaVu or Noto if installed, else egui's own font. A few
   symbols depend on the system's fonts.
 
+## In a browser
+
+Up to 3.0.0-a6, browsers got a separate interface written with Vue (`ui/` in the tags up to that version; comments in
+`gui/` that name `.js` and `.vue` files mean its files). Now they get the window's own code, compiled to WebAssembly and
+drawn on a canvas with WebGL, so there is one interface to maintain, and the build no longer needs Node.js.
+
+- `app/src/web/main.rs` is a second program of the `app` package. It includes the same `gui/` files, with its own
+  `host.rs` (a WebSocket to `/ws`) and `logger.rs` (the console) in place of the program's.
+- `gui/window.rs` has what only the program's window does: its place on the screen, the web interface and service dialog,
+  and the startup options. `gui/window_web.rs` takes its place in a browser: the page's address says what it shows
+  (`#/`, `#/panes`, `#/config/<guid>`), so back, forward, bookmarks and links work, and its title names the
+  configuration. Buttons that open files or folders of the server are not shown.
+- `app/web-build` builds it, with `wasm-bindgen` as a library, so nothing but Rust has to be installed.
+- The files are embedded compressed with Brotli and sent as they are to browsers that take it. Browsers say so only over
+  HTTPS and for `localhost`; over the network they get gzip, made when asked. File names contain a hash, so a browser
+  downloads each build once.
+- A page left open while PingTracer is updated loads itself again, once, when it reconnects to the new version.
+- Preferences are in the browser's `localStorage`. The program and the page both write only what they changed, so
+  several windows or tabs do not undo each other's changes.
+- Touch: a tap is a click, holding a finger down opens the context menu, two fingers zoom.
+- Over plain HTTP, browsers do not give a page the clipboard, so Copy uses the older way that they still allow there.
+
+What was lost with the Vue interface: a canvas has no text that a browser's screen reader, page search or translation
+can use. (The program's own window does support screen readers.) The page also needs WebGL and WebAssembly, which every
+current browser has.
+
+Sizes (3.0.0-dev7, release builds): the page is 5.2 MB of WebAssembly, a 1.4 MB download with Brotli or 1.9 MB with
+gzip. The Windows executable went from 10.0 to 11.3 MB; the Linux one is 15.5 MB. (Here 1 MB is 1024 × 1024 bytes.)
+
+Tested in Chromium (the browser in the Claude app), with a mouse and with simulated touches: graphs, waterfalls, panes,
+menus, dialogs, typing, back and forward, reconnecting, and reloading after an update. Not tested: a real phone (its
+on-screen keyboard above all), Firefox and Safari, and how smoothly it draws in a visible tab. The test browser was
+covered by other windows, and browsers draw covered pages only about once a second; the interface code took about half a
+millisecond for each frame.
+
 ## Next steps
 
-1. **One interface for the window and the browser.** egui compiles to WebAssembly (eframe's web target draws with
-   WebGL). The window's code talks to the hub only through `gui/conn.rs`, using the same messages as the web
-   interface, so a browser build needs a WebSocket transport in `conn.rs` and replacements for the few things only the
-   desktop can do (the service, startup shortcuts, opening folders), which the web interface already leaves out. The
-   web server would then serve the WebAssembly build instead of `ui/`, and `ui/` could be retired. That removes Node.js
-   from the build and the duplication between the two interfaces; it adds a few MB (compressed) to the executable.
-   This is the step that would let one interface replace the HTML, JavaScript and CSS entirely.
-2. Test keyboard use and a screen reader in the window, now that accessibility costs 2.2 MB on Linux (above).
+1. Test keyboard use and a screen reader in the window, now that accessibility costs 2.2 MB on Linux (above).

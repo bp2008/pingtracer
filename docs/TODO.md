@@ -20,19 +20,13 @@ each computer's windows (an older server dropped it), a question before closing 
 configuration list in a narrow pane's bar shrinking first, and the mouse's back and forward buttons. Still open:
 
 - **The LIVE strip's color bars** sometimes render gray where green was expected. Gray means a hop's replies are
-  overdue (none for 2.5 ping intervals although it was answering). The native code matches the web interface's line
+  overdue (none for 2.5 ping intervals although it was answering). The code matches the former Vue interface's line
   for line (the live result handling, `recentHealth`, the overdue rule, the clock offset and the colors). On the
   simulated network, 60 samples over 30 seconds showed one gray lamp, on a hop with 27% loss after two lost pings in
-  a row, which the web interface shows too. Needs a case where the two differ: note the configuration and the hop
-  when it happens again, and compare with a browser on the same data at the same time.
+  a row, which the Vue interface showed too. Note the configuration and the hop when it happens again.
 - The selection color and the configuration context menu have not been checked on screen yet.
-- **The web interface has none of the second round** (its toolbars move items into a menu only when they do not fit,
-  it has no "Main Menu", its stacked panes do not zoom, scroll and select together, and the mouse's back and forward
-  buttons do nothing in it). Left as it is for 3.0.0-a2: the browser interface is to be ported to egui later.
 - **A short pane's "Press Start" card** spills over the pane's own toolbar (seen with three panes stacked in a window
   700 pixels tall): it should shrink, or drop its line of text, to fit.
-- **The web interface's waterfalls** still give a program's every host a row for the whole time shown, empty or not
-  (Waterfall.js); the window's show only the hosts with pings in the last minute.  Its host list already animates.
 - **Not yet tried by hand** (background testing cannot reach them): the mouse's back and forward buttons, the questions
   before closing a dialog with unsaved changes, and a time scale chosen from the Overview menu.
 - **Popup menus and screen readers**: the accessibility rectangles of a popup menu's items are about 16 pixels off
@@ -41,8 +35,6 @@ configuration list in a narrow pane's bar shrinking first, and the mouse's back 
   popup positioning on its first frame; check with Accessibility Insights or Narrator.
 - Zooming and scrolling stacked panes together is covered by unit tests (grouping, which pane leads, the copied view);
   the user should confirm it in use, with the mouse wheel and dragging, on their own three stacked configurations.
-- Go through every screen side by side with the web interface for other differences in spacing, colors, fonts and
-  states (disabled, hovered, pressed, focused).
 
 ## Late replies: orange until a later timeout
 
@@ -67,8 +59,8 @@ Starting points (December 2026):
   longer timeout comes. The 2.x pull request decided "reply or timeout first" with one compare-exchange so a ping is
   never recorded twice.
 - The record format (`app/src/storage/records.rs`), the graph renderer (`app/src/gui/graph/render.rs`, which already
-  hangs partial loss from the top of a column), the event log analyzer, the legend in `app/src/gui/dialogs.rs`, and
-  the web interface all need a late state. Orange is already the LIVE strip's paused flash, so check the two can be
+  hangs partial loss from the top of a column), the event log analyzer and the legend in `app/src/gui/dialogs.rs`
+  all need a late state. Orange is already the LIVE strip's paused flash, so check the two can be
   told apart.
 - Decide the later timeout: a setting per configuration like 2.x's, or a fixed multiple of the ping timeout (2.x caps
   the total at 30000 ms).

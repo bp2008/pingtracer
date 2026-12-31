@@ -1,4 +1,4 @@
-//! Paints the bars of a graph from its column buffer (a port of the browser interface's BarsBackend.js).
+//! Paints the bars of a graph from its column buffer (a port of the Vue interface's BarsBackend.js).
 //!
 //! The graph reduces the visible data to one record per (row, device column) in a "column buffer" (four u16 per record,
 //! one texture row per graph row), kept as a ring indexed by absolute column modulo the view width.  All vertical
@@ -240,7 +240,7 @@ struct Texture {
 	rows: i32,
 	version: u64,
 	/// When it was last used; textures of graphs that are gone are deleted.
-	used: std::time::Instant,
+	used: web_time::Instant,
 }
 
 /// The OpenGL program and the column textures of every graph layer.  Lives on the painting thread (inside the paint
@@ -324,7 +324,7 @@ impl GlBars {
 		if w <= 0 || rows <= 0 || cols.data.len() < (w * rows * 4) as usize {
 			return None;
 		}
-		let now = std::time::Instant::now();
+		let now = web_time::Instant::now();
 		// SAFETY: OpenGL calls with buffers of the sizes given.
 		unsafe {
 			let fresh = match self.textures.get(&layer.id) {

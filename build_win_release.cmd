@@ -5,9 +5,9 @@ rem same file named PingTracer-Portable.exe: "portable" in its name makes it kee
 rem If Inno Setup 6 (https://jrsoftware.org/isinfo.php) is installed, also makes the installer,
 rem Releases\<version>\PingTracer-<version>-windows-x64-setup.exe, from installer\PingTracer.iss.
 rem
-rem Needs Rust (https://rustup.rs, with the Visual Studio C++ build tools it asks for) and Node.js (https://nodejs.org).
+rem Needs Rust (https://rustup.rs, with the Visual Studio C++ build tools it asks for).
 rem The finished program needs only OpenGL 2 or newer, which every Windows 10 and 11 graphics driver has.
-rem (ui\dist, the web interface for browsers, is built first and embedded in the program.)
+rem (The browser interface, the same window compiled to WebAssembly, is built first and embedded in the program.)
 rem
 rem The program is built in Releases\intermediate\windows-x64\PingTracer-intermediate.exe (not meant to be run), then
 rem build_win_finish.ps1 copies it to Releases\windows-x64\PingTracer.exe.  If that file is in use (PingTracer windows or the
@@ -30,7 +30,7 @@ set VERSION=
 for /f tokens^=2^ delims^=^" %%v in ('findstr /b /c:"version" app\Cargo.toml') do if not defined VERSION set "VERSION=%%v"
 if not defined VERSION (echo Could not read the version from app\Cargo.toml. & goto :fail)
 set ZIP=Releases\%VERSION%\PingTracer-%VERSION%-%PLATFORM%.zip
-set STEP=Finding Rust and Node.js
+set STEP=Finding Rust
 
 rem Started by double-clicking (or from PowerShell), this script has its own window, which would close as soon as it
 rem ends; so it waits for a key first.  Run from a cmd console, it does not.
@@ -40,17 +40,14 @@ echo %cmdcmdline% | find /i "%~f0" >nul && set PAUSE_AT_END=1
 rem A console opened before Rust was installed does not have it on its PATH yet.
 where cargo >nul 2>nul || set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 where cargo >nul 2>nul || (echo Rust is not installed. Get it from https://rustup.rs & goto :fail)
-where npm >nul 2>nul || (echo Node.js is not installed. Get it from https://nodejs.org & goto :fail)
 
-set STEP=Building the user interface
+set STEP=Building the browser interface
 echo.
-echo === Building the user interface (ui\dist) ===
-pushd ui
-rem npm ci reinstalls every package (about 10 seconds), so it runs only when package-lock.json is newer than the last install.
-node -e "const fs=require('fs');process.exit(fs.statSync('package-lock.json').mtimeMs>fs.statSync('node_modules/.package-lock.json').mtimeMs?1:0)" 2>nul || call npm ci --no-audit --no-fund || (popd & goto :fail)
-rem vite.config.js keeps the timestamps of unchanged files, so an unchanged user interface does not make cargo recompile.
-rem (This is "npm run build" without npm's own startup, which takes over 2 seconds.)
-call node_modules\.bin\vite build || (popd & goto :fail)
+echo === Building the browser interface (app\web-dist) ===
+rustup target list --installed | find "wasm32-unknown-unknown" >nul || rustup target add wasm32-unknown-unknown || goto :fail
+pushd app
+rem It leaves app\web-dist alone when nothing changed, so that cargo does not compile PingTracer again either.
+cargo run -p web-build --profile tool || (popd & goto :fail)
 popd
 
 set STEP=Building PingTracer.exe

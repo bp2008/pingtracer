@@ -2,7 +2,7 @@
 # Builds PingTracer for Linux on the machine it runs on: Releases/linux-<arch>/PingTracer, one file with the user
 # interface inside, and the zip to publish, Releases/<version>/PingTracer-<version>-linux-<x64|arm64>-desktop.zip.
 #
-# Needs Rust (https://rustup.rs), Node.js (https://nodejs.org) and a C toolchain.  On Debian and Ubuntu:
+# Needs Rust (https://rustup.rs) and a C toolchain.  On Debian and Ubuntu:
 #   sudo apt install build-essential pkg-config libxkbcommon-dev libfontconfig1-dev
 # The finished program needs OpenGL 2 (Mesa or the GPU's driver) and X11 or Wayland, which every desktop distribution
 # has; it loads them when it opens its window, so a server without them can still run it with --service.  It runs on
@@ -25,15 +25,13 @@ VERSION="$(sed -n 's/^version *= *"\(.*\)".*/\1/p' app/Cargo.toml | head -n 1)"
 ZIP="Releases/$VERSION/PingTracer-$VERSION-$PLATFORM.zip"
 export PATH="$HOME/.cargo/bin:$PATH"
 command -v cargo >/dev/null || { echo "Rust is not installed. Get it from https://rustup.rs"; exit 1; }
-command -v npm >/dev/null || { echo "Node.js is not installed. Get it from https://nodejs.org"; exit 1; }
 
 echo
-echo "=== Building the user interface (ui/dist) ==="
-cd ui
-# npm ci reinstalls every package, so it runs only when package-lock.json is newer than the last install.
-[ node_modules/.package-lock.json -nt package-lock.json ] || npm ci --no-audit --no-fund
-# vite.config.js keeps the timestamps of unchanged files, so an unchanged user interface does not make cargo recompile.
-node_modules/.bin/vite build
+echo "=== Building the browser interface (app/web-dist) ==="
+rustup target list --installed | grep -q wasm32-unknown-unknown || rustup target add wasm32-unknown-unknown
+cd app
+# It leaves app/web-dist alone when nothing changed, so that cargo does not compile PingTracer again either.
+cargo run -p web-build --profile tool
 cd ..
 
 echo

@@ -1,0 +1,13 @@
+[package]
+name = "web-build"
+version = "0.0.0"
+description = "Builds PingTracer's browser interface"
+edition = "2024"
+publish = false
+
+[dependencies]
+# Makes the JavaScript that loads the WebAssembly and connects it to the browser: what the wasm-bindgen command does, here
+# as a library, so that nothing has to be installed and its version always fits (Cargo.lock keeps it the same as that of
+# wasm-bindgen, which the two require).
+wasm-bindgen-cli-support = "0.2"
+brotli = { version = "9", default-features = false, features = ["std"] }

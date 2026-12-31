@@ -1,4 +1,4 @@
-//! Colors, fonts and widget style: dark, like the browser interface.
+//! Colors, fonts and widget style: dark, like the Vue interface before it.
 
 use eframe::egui::{self, vec2, Color32, FontData, FontDefinitions, FontFamily, FontId, Rect, TextStyle};
 use std::sync::Arc;
@@ -54,7 +54,7 @@ pub fn install_fonts(ctx: &egui::Context) {
 			list.insert(0, "system-ui".into());
 		}
 	}
-	// The log's font, as the browser interface's (`Consolas, monospace`): narrower and shorter than egui's own.
+	// The log's font, as the Vue interface's (`Consolas, monospace`): narrower and shorter than egui's own.
 	let mono: &[&str] = if cfg!(windows) {
 		&["consola.ttf"]
 	} else {
@@ -92,14 +92,14 @@ pub fn apply(ctx: &egui::Context) {
 		.into();
 		let v = &mut style.visuals;
 		v.panel_fill = BG;
-		// Popups and menus, like the browser interface's (`.cfg-menu`, `.dlg`).
+		// Popups and menus, like the Vue interface's (`.cfg-menu`, `.dlg`).
 		v.window_fill = rgb(0x1b1b26);
 		v.window_stroke = egui::Stroke::new(1.0, rgb(0x3a3a4c));
 		v.menu_corner_radius = 5.into();
 		v.extreme_bg_color = Color32::from_rgb(0x0a, 0x0a, 0x10);
 		v.override_text_color = None;
 		v.widgets.noninteractive.fg_stroke.color = TEXT;
-		// egui's own widgets (text fields, combo boxes, number fields, sliders) look like the browser interface's form
+		// egui's own widgets (text fields, combo boxes, number fields, sliders) look like the Vue interface's form
 		// fields (`.dlg input`, `.dlg select`): a dark fill and a 1-pixel border that stays put on hover (egui's default
 		// grows the widget and brightens the border). The buttons are drawn by [`Btn`].
 		for (w, fill, border) in [
@@ -138,7 +138,7 @@ const fn rgb(v: u32) -> Color32 {
 	Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-/// A button's colors, from the browser interface's style sheets (the CSS class each copies is named).
+/// A button's colors, from the Vue interface's style sheets (the CSS class each copies is named).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Tone {
 	/// A pane toolbar's `.btn`.
@@ -220,7 +220,7 @@ pub enum Icon {
 	Copy,
 }
 
-/// A button styled like the browser interface's: a 1-pixel border, a fill that lightens on hover, the hand pointer,
+/// A button styled like the Vue interface's: a 1-pixel border, a fill that lightens on hover, the hand pointer,
 /// and its content centered (symbols are drawn as shapes, text is centered on its capitals rather than its line box).
 pub struct Btn {
 	text: String,
@@ -595,7 +595,7 @@ pub enum MenuIcon<'a> {
 	Glyph(&'a str),
 }
 
-/// A menu item like the browser interface's (`.m-item`): the whole row highlights, with the icon in a column of its own.
+/// A menu item like the Vue interface's (`.m-item`): the whole row highlights, with the icon in a column of its own.
 pub fn menu_item(ui: &mut egui::Ui, enabled: bool, icon: MenuIcon, text: &str) -> egui::Response {
 	menu_entry(ui, enabled, icon, text, None, None)
 }

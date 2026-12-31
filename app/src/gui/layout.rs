@@ -1,6 +1,5 @@
 //! The layout of panes: a tree of panes, each showing one configuration (or a saved session), split side by side or one
-//! above the other with draggable borders.  The same JSON as the browser interface's stores/layout.js, so a layout saved
-//! by either is shown by the other:
+//! above the other with draggable borders.  Saved as JSON:
 //!
 //! ```text
 //! { "type": "pane", "id": "...", "guid": "...", "file": null }
@@ -49,7 +48,7 @@ impl Node {
 		}
 	}
 
-	/// Reads a layout as the browser interface saves it, repairing what it can; None if it is unusable.
+	/// Reads a layout as it was saved, repairing what it can; None if it is unusable.
 	pub fn from_json(v: &Value) -> Option<Node> {
 		Self::sanitize(v, 0)
 	}
@@ -121,6 +120,7 @@ impl Node {
 	}
 
 	/// The layout for a command line: (layout, guids), see [`Node::from_options`].
+	#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 	pub fn describe(&self) -> (Value, Vec<String>) {
 		fn convert(n: &Node, guids: &mut Vec<String>) -> Value {
 			match n {

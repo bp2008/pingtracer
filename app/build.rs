@@ -1,43 +1,49 @@
-//! Embeds the web interface (the files Vite builds into `ui/dist`) in the executable, compressed with Brotli, for the web
-//! server to serve to browsers.  Writes `web_files.rs` into Cargo's output folder: a table of each file's path and its
-//! compressed bytes, which `web_server::embedded_file` decompresses on first use.
+//! Embeds the browser interface (the files web-build makes in `web-dist`) in the executable, for the web server to serve.
+//! Writes `web_files.rs` into Cargo's output folder: a table of each file's path, its contents compressed with Brotli and
+//! its ETag, and the build's id.
 //!
-//! Without `ui/dist` (the web interface not built), the table is empty and browsers get a page that says so; the window
+//! Without `web-dist` (the browser interface not built), the table is empty and browsers get a page that says so; the window
 //! does not need these files.  On Windows, also embeds the icon and the manifest in the executable.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 fn main() {
+	println!("cargo:rerun-if-changed=build.rs");
+	if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
+		// The browser interface itself embeds nothing.
+		return;
+	}
 	let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
-	let dist = Path::new("../ui/dist");
-	println!("cargo:rerun-if-changed=../ui/dist");
-	let mut files = Vec::new();
-	if dist.is_dir() {
-		collect(dist, dist, &mut files);
-	} else {
-		println!("cargo:warning=ui/dist does not exist: the web interface is not embedded (run `npm run build` in ui/ first).");
-	}
-	files.sort();
-	let mut table = String::from("pub static WEB_FILES: &[(&str, &[u8])] = &[\n");
-	for (i, (rel, full)) in files.iter().enumerate() {
-		println!("cargo:rerun-if-changed={}", full.display());
-		let data = std::fs::read(full).expect("reading a web interface file");
-		let mut compressed = Vec::new();
-		{
-			let mut w = brotli::CompressorWriter::new(&mut compressed, 4096, 11, 22);
-			w.write_all(&data).expect("compressing");
-		}
-		let name = format!("web_{i}.br");
-		std::fs::write(out.join(&name), &compressed).expect("writing a compressed file");
-		table.push_str(&format!("\t({rel:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{name}\"))),\n"));
-	}
-	table.push_str("];\n");
-	std::fs::write(out.join("web_files.rs"), table).expect("writing web_files.rs");
-
+	embed_web_files(&out);
 	if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
 		windows_resources(&out);
 	}
+}
+
+fn embed_web_files(out: &Path) {
+	let dist = Path::new("web-dist");
+	println!("cargo:rerun-if-changed=web-dist");
+	let mut files = Vec::new();
+	let build = std::fs::read_to_string(dist.join("build-id.txt")).unwrap_or_default();
+	if build.is_empty() {
+		println!("cargo:warning=The browser interface is not embedded: run `cargo run -p web-build --profile tool` in app/ first (the build scripts do).");
+	} else {
+		let compressed = dist.join("br");
+		collect(&compressed, &compressed, &mut files);
+		files.sort();
+	}
+	let mut code = String::from("pub static WEB_FILES: &[EmbeddedFile] = &[\n");
+	for (rel, full) in &files {
+		println!("cargo:rerun-if-changed={}", full.display());
+		let data = std::fs::read(full).expect("reading a file of the browser interface");
+		// FNV-1a: an ETag only needs to change when the content does.
+		let hash = data.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
+		let path = rel.strip_suffix(".br").expect("a .br file");
+		let full = std::path::absolute(full).expect("an absolute path");
+		code.push_str(&format!("\tEmbeddedFile {{ path: {path:?}, brotli: include_bytes!({:?}), etag: \"W/\\\"{hash:016x}\\\"\" }},\n", full.display().to_string()));
+	}
+	code.push_str(&format!("];\npub static WEB_BUILD: &str = {:?};\n", build.trim()));
+	std::fs::write(out.join("web_files.rs"), code).expect("writing web_files.rs");
 }
 
 fn collect(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) {

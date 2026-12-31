@@ -13,7 +13,8 @@ use crate::window_args::{self, HostArg};
 use eframe::egui::{self, Color32, RichText, vec2};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 /// Work on another thread; `result()` gives its answer once.
 struct Job<T> {

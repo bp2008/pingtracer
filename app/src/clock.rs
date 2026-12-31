@@ -179,6 +179,22 @@ pub mod local {
 		}
 	}
 
+	#[cfg(target_arch = "wasm32")]
+	mod imp {
+		//! JavaScript's Date: the browser's time zone.
+		use super::LocalTime;
+		use js_sys::Date;
+
+		pub fn from_unix_ms(unix_ms: i64) -> LocalTime {
+			let d = Date::new(&(unix_ms as f64).into());
+			LocalTime { year: d.get_full_year() as i32, month: d.get_month() + 1, day: d.get_date(), hour: d.get_hours(), minute: d.get_minutes(), second: d.get_seconds() }
+		}
+
+		pub fn to_unix_ms(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {
+			Date::new_with_year_month_day_hr_min_sec(year as u32, month as i32 - 1, day as i32, hour as i32, minute as i32, second as i32).get_time() as i64
+		}
+	}
+
 	#[cfg(unix)]
 	mod imp {
 		//! The C library's localtime_r and mktime, which follow the system time zone (/etc/localtime, or the TZ

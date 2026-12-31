@@ -10,7 +10,7 @@ This file is for people working on PingTracer's code.  If you just want to use P
 
 ## PingTracer 3
 
-PingTracer 3 is a Rust program with two user interfaces that show the same thing: its own window, drawn with egui and OpenGL (`app/src/gui/`), and a Vue web interface (`ui/`) that its web server gives to browsers.  Both are clients of the same hub and use the same messages.  The program is a single executable with no runtime to install.
+PingTracer 3 is a Rust program whose user interface (`app/src/gui/`) is drawn with egui and OpenGL.  The same code runs in two places: in the program's own window, and, compiled to WebAssembly (`app/src/web/`) and drawn with WebGL, in the browsers its web server serves.  Both are clients of the same hub and use the same messages.  (Up to 3.0.0-a6, browsers got a separate interface written with Vue, in `ui/`.)  The program is a single executable with no runtime to install.
 
 PingTracer 3 began as a C# (.NET 10) program, which is in `master`'s history.  A Tauri port replaced it and kept its data folder format (`settings.cfg`, `hosts.cfg`, `.ptrc` graph data, `Logs/`, and the lock files), and after 3.0.0-a1 the native egui window replaced Tauri's webview (the `tauri` branch keeps that version).
 
@@ -51,11 +51,13 @@ Host names that begin with `sim:` (such as `sim:demo`) are pinged on a simulated
 
 ## Building
 
-Windows x64: run `build_win_release.cmd`.  It needs [Rust](https://rustup.rs) (with the Visual Studio C++ build tools its installer asks for) and [Node.js](https://nodejs.org), and produces `Releases\windows-x64\PingTracer.exe` and its zip (see Releases below).
+Windows x64: run `build_win_release.cmd`.  It needs [Rust](https://rustup.rs) (with the Visual Studio C++ build tools its installer asks for), and produces `Releases\windows-x64\PingTracer.exe` and its zip (see Releases below).
 
-For testing, `build_win_debug.cmd` makes an unoptimized build in `Releases\windows-x64-debug\PingTracer.exe`.  It rebuilds in seconds instead of most of a minute, and it opens a console window that shows the log.
+For testing, `build_win_debug.cmd` makes an unoptimized build in `Releases\windows-x64-debug\PingTracer.exe`.  It rebuilds in seconds (about half a minute when the user interface changed, which is compiled twice) instead of minutes, and it opens a console window that shows the log.
 
-Linux: run `build_linux_release.sh`.  It needs Rust, Node.js and a few development packages (the script lists the Debian and Ubuntu ones), and produces `Releases/linux-x86_64/PingTracer` and its zip.  It links only the C library; when it opens its window it loads OpenGL (Mesa or the graphics driver), X11 or Wayland, and `libxkbcommon` (with `libxkbcommon-x11` on X11), which desktop distributions have (a minimal Xfce install lacked `libxkbcommon-x11-0`).  It needs glibc 2.34 or newer, as on Ubuntu 22.04, Debian 12 and later; build releases on Ubuntu 22.04 so they run on as many distributions as possible.  On a machine with 4 GB of memory, set `CARGO_BUILD_JOBS=3` or the compiler can run out of memory.
+Linux: run `build_linux_release.sh`.  It needs Rust and a few development packages (the script lists the Debian and Ubuntu ones), and produces `Releases/linux-x86_64/PingTracer` and its zip.  It links only the C library; when it opens its window it loads OpenGL (Mesa or the graphics driver), X11 or Wayland, and `libxkbcommon` (with `libxkbcommon-x11` on X11), which desktop distributions have (a minimal Xfce install lacked `libxkbcommon-x11-0`).  It needs glibc 2.34 or newer, as on Ubuntu 22.04, Debian 12 and later; build releases on Ubuntu 22.04 so they run on as many distributions as possible.  On a machine with 4 GB of memory, set `CARGO_BUILD_JOBS=3` or the compiler can run out of memory.
+
+The build scripts first build the browser interface with `app/web-build`, a small program of its own that compiles it to WebAssembly (the scripts add Rust's `wasm32-unknown-unknown` target if it is missing), makes the JavaScript that loads it and compresses the files into `app/web-dist`.  `app/build.rs` embeds them in the executable.  Building with `cargo build` alone uses whatever is in `app/web-dist`; without it, browsers get a message instead.
 
 Each platform needs its own executable, built on that platform.  macOS has no build script yet.
 
@@ -75,11 +77,11 @@ What an update needs is in `update.rs`, run by the installer: `--prepare-update`
 
 The window: `cargo run -- --data <a scratch folder> --port 8061 -h sim:demo -s` in `app/` builds and opens it with a simulated host (or `build_win_debug.cmd`).  `cargo test` runs the tests.
 
-The web interface: run `npm run dev` in `ui/` (the Vite development server, which reloads as you edit) and open the address it shows, with a PingTracer running; or build it (`build_win_debug.cmd` does) and set `PINGTRACER_WWW` (below).  `app/build.rs` embeds `ui/dist` in the executable, compressed.
+The browser interface is the same code, so most work is easiest to try in the window.  To see it in a browser, run a PingTracer with `PINGTRACER_WWW` set to the full path of `app\web-dist\www`, and after each change run `cargo run -p web-build --profile tool -- --quick` in `app/` and reload the page; PingTracer itself need not be rebuilt.  In code that both run, use `web_time::Instant` instead of the standard library's (which panics in a browser), no threads and no files; `gui::IN_BROWSER` tells them apart.  `?fps` in the address (`http://localhost:8061/?fps`) does what `PINGTRACER_FPS` does, in the browser's console.
 
 Environment variables for development:
 
-- `PINGTRACER_WWW` (such as `ui\dist`) makes the web server serve the files from that folder instead of those embedded in the executable.
+- `PINGTRACER_WWW` (`app\web-dist\www`) makes the web server serve the files from that folder instead of those embedded in the executable.
 - `PINGTRACER_STARTUP_FOLDER` makes the Startup options dialog use that folder instead of the real Startup folder, for testing startup shortcuts.
 - `PINGTRACER_WEB_PORT` does the same as `--port`, so that a second copy with its own data folder can run beside the usual one.
 - `PINGTRACER_FPS` makes the window log how many frames it draws a second, and how long its own code takes for each, every 10 seconds.
@@ -89,7 +91,7 @@ Environment variables for development:
 | Path | What it is |
 |---|---|
 | `app/` | The program (`Cargo.toml`, `build.rs`, `src/`) |
-| `ui/` | The web interface for browsers (Vue, Vite) |
+| `app/web-build/` | Builds the browser interface into `app/web-dist/` |
 | `docs/` | Design notes from PingTracer 3's development |
 | `build_win_release.cmd` | Builds the Windows x64 executable |
 | `build_win_debug.cmd` | Builds an unoptimized Windows executable for testing |
@@ -101,6 +103,7 @@ In `app/src/`:
 |---|---|
 | `main.rs`, `host.rs`, `rt.rs` | Startup and the ways to run (window, service, service commands); the instance lock and taking over from the PingTracer that monitored; what the window asks of the program (connecting to the hub, the service, startup shortcuts); the background runtime |
 | `gui/` | The window (egui): see the comment at the top of `gui/mod.rs` for its files |
+| `web/` | The browser interface's own part: its `main.rs`, `host.rs` (the WebSocket) and `logger.rs` in place of the program's, and the page. `shared.rs` has what both need |
 | `window_args.rs`, `window_frame.rs` | A window's arguments (`-h`, `--panes`, `-l`, `-s`, `-m`): reading and writing them, and placing the window |
 | `startup.rs` | Startup shortcuts (the Startup folder on Windows, autostart entries on Linux) |
 | `web_server.rs` | The embedded web server: the user interface's files, its WebSocket, and where it listens |

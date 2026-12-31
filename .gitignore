@@ -1,9 +1,8 @@
 # Rust build output
 /app/target/
 
-# Web interface dependencies and build output
-node_modules/
-/ui/dist/
+# The browser interface, built by app/web-build
+/app/web-dist/
 
 # Executables made by the build scripts
 /Releases/

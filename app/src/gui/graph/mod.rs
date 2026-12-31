@@ -1,5 +1,5 @@
 //! A configuration's graph: the bars (see bars.rs), row labels, the time axis, the live strip, the focus marker and the
-//! tooltips, and the mouse and keyboard (a port of the browser interface's GraphView.vue).
+//! tooltips, and the mouse and keyboard (a port of the Vue interface's GraphView.vue).
 //!
 //! - Wheel: a notch zooms one step (animated) about the pointer; Shift+wheel or a horizontal wheel pans.
 //! - Drag: pans; pulling on past the newest data goes live when released far enough.
@@ -7,6 +7,7 @@
 //!   Double-click zooms in there.
 //! - Keys: End (live), Esc (remove the marker), Home, PgUp, PgDn, arrows, +/- (zoom), F (fit all).
 //! - Right-click: a menu to copy what is there, or monitor that host on its own (menu.rs).
+//! - Touch: a tap is a click, holding a finger down a right-click, and two fingers zoom, a step at a time, between them.
 
 pub mod axis;
 pub mod bars;
@@ -22,7 +23,8 @@ use bars::{GlBars, Layer};
 use eframe::egui::{self, Align2, Color32, FontId, Mesh, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use render::{Renderer, ZOOM_LEVELS};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 /// The OpenGL bar painter, shared by every graph, created on the painting thread by the first graph painted.
 #[derive(Default)]
@@ -47,6 +49,9 @@ const WHEEL_STEP: f32 = 50.0;
 const WHEEL_PULL_FACTOR: f32 = 0.5;
 const WHEEL_PULL_END: Duration = Duration::from_millis(250);
 const MARKER_HIT: f32 = 5.0;
+const MARKER_HIT_TOUCH: f32 = 16.0;
+/// Two fingers zoom one step each time their distance changes by this factor.
+const PINCH_STEP: f32 = 1.35;
 const LAMP_W: f32 = 9.0;
 const STRIP_W: f32 = 28.0;
 
@@ -182,6 +187,11 @@ pub struct GraphView {
 	stars: Option<(Rect, f32, Arc<Mesh>)>,
 	cpu_tex: Option<egui::TextureHandle>,
 	drag: Option<Drag>,
+	/// Two fingers are (or were, until the last is lifted) on the graph: how much further apart they are than at the last
+	/// zoom step.
+	pinch: Option<f32>,
+	/// The last press was a finger's.
+	touched: bool,
 	wheel_acc: f32,
 	wheel_time: Option<Instant>,
 	wheel_pull: f32,
@@ -211,6 +221,8 @@ impl GraphView {
 			stars: None,
 			cpu_tex: None,
 			drag: None,
+			pinch: None,
+			touched: false,
 			wheel_acc: 0.0,
 			wheel_time: None,
 			wheel_pull: 0.0,
@@ -333,7 +345,7 @@ impl GraphView {
 		self.paint_focus_marker(&ctx, &painter, plot, bars_rect, data, now, ppp, pointer);
 		// The context menu, about the row and column right-clicked.
 		if resp.secondary_clicked() {
-			self.menu = pointer.and_then(|p| {
+			self.menu = resp.interact_pointer_pos().filter(|p| bars_rect.contains(*p)).and_then(|p| {
 				let row = self.r.row_at(((p.y - bars_rect.top()) * ppp).floor() as i32)?;
 				menu::target(&self.r, row, self.r.col_at_x(((p.x - bars_rect.left()) * ppp).floor() as i32), data, cfg, now)
 			});
@@ -406,18 +418,45 @@ impl GraphView {
 		let ppp = ctx.pixels_per_point();
 		let now = graph_now(env.conn);
 		let center = bars.center();
-		// Clicks: the focus marker.
+		// Two fingers zoom; the ones left after that do nothing.
+		let (fingers, touches) = ctx.input(|i| (i.any_touches(), i.multi_touch()));
+		if resp.is_pointer_button_down_on() {
+			self.touched = fingers;
+		}
+		if let Some(t) = touches.filter(|_| self.pinch.is_some() || resp.is_pointer_button_down_on()) {
+			self.drag = None;
+			self.pull = 0.0;
+			let mut ratio = self.pinch.unwrap_or(1.0) * t.zoom_delta;
+			let x = ((t.center_pos.x - bars.left()).clamp(0.0, bars.width()) * ppp) as f64;
+			while ratio >= PINCH_STEP {
+				self.r.zoom_step(-1, Some(x), false, env.data, now);
+				ratio /= PINCH_STEP;
+			}
+			while ratio > 0.0 && ratio <= 1.0 / PINCH_STEP {
+				self.r.zoom_step(1, Some(x), false, env.data, now);
+				ratio *= PINCH_STEP;
+			}
+			self.pinch = Some(ratio);
+			self.save_zoom(env.prefs);
+		} else if !fingers {
+			self.pinch = None;
+		}
+		if self.pinch.is_some() {
+			return;
+		}
+		// Clicks: the focus marker.  (Where the click was, not `pointer`: a lifted finger is nowhere.)
+		let clicked = resp.interact_pointer_pos().filter(|p| bars.contains(*p));
 		if resp.double_clicked() {
-			if let Some(p) = pointer {
+			if let Some(p) = clicked {
 				let t = self.r.time_at_x(((p.x - bars.left()) * ppp) as f64, now);
 				self.r.set_focus(Some(t), now);
 				self.r.zoom_step(-1, None, true, env.data, now);
 				self.save_zoom(env.prefs);
 			}
 		} else if resp.clicked() {
-			if let Some(p) = pointer {
+			if let Some(p) = clicked {
 				let fx = self.r.focus_ms.map(|f| bars.left() + (self.r.x_of_time(f, now) as f32 + if self.r.zooming() { 0.0 } else { 0.5 }) / ppp);
-				if fx.is_some_and(|fx| (p.x - fx).abs() <= MARKER_HIT) {
+				if fx.is_some_and(|fx| (p.x - fx).abs() <= if self.touched { MARKER_HIT_TOUCH } else { MARKER_HIT }) {
 					self.r.set_focus(None, now);
 				} else {
 					let t = self.r.time_at_x(((p.x - bars.left()) * ppp) as f64, now);
@@ -472,7 +511,12 @@ impl GraphView {
 		if resp.hovered() {
 			let events = ctx.input(|i| i.events.clone());
 			for e in events {
-				let egui::Event::MouseWheel { unit, delta, modifiers, .. } = e else { continue };
+				let (unit, delta, modifiers) = match e {
+					egui::Event::MouseWheel { unit, delta, modifiers, .. } => (unit, delta, modifiers),
+					// Pinching a touchpad, and in browsers Ctrl+wheel: as much as eframe made the factor from.
+					egui::Event::Zoom(factor) if factor > 0.0 => (egui::MouseWheelUnit::Point, vec2(0.0, factor.ln() * 200.0), egui::Modifiers::NONE),
+					_ => continue,
+				};
 				let scale = match unit {
 					egui::MouseWheelUnit::Line => 50.0,
 					egui::MouseWheelUnit::Page => 800.0,

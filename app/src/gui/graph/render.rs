@@ -1,5 +1,5 @@
 //! The graph's model of what is on screen: the view (zoom level, right edge, live), the rows and their layout, and the
-//! column buffer the bars are painted from.  A port of the browser interface's GraphRenderer.js; the comments there
+//! column buffer the bars are painted from.  A port of the Vue interface's GraphRenderer.js; the comments there
 //! explain the design in more depth.
 //!
 //! - One device pixel column is one time column.  Columns are aligned to absolute time (column c covers
@@ -14,7 +14,7 @@ use crate::gui::data::{ADDR_NONE, CHUNK_COLS, DataStore, FLAG_MULTI_ADDR, HOST_C
 use crate::gui::model::Config;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use web_time::Instant;
 
 /// Milliseconds per device-pixel column for each zoom step.
 pub const ZOOM_LEVELS: [i64; 28] = [
@@ -1794,7 +1794,7 @@ fn fill_slack(per: f64, ms: i64) -> i64 {
 	if per < 2.0 {
 		return 0;
 	}
-	let shift = (crate::send_phase::MAX_SHIFT.as_millis() as f64 / ms as f64).ceil().min((per / 2.0).floor());
+	let shift = (crate::shared::MAX_SHIFT.as_millis() as f64 / ms as f64).ceil().min((per / 2.0).floor());
 	(per * 0.1).ceil().max(shift) as i64
 }
 
@@ -1813,7 +1813,7 @@ fn interval_reach(interval: f64, ms: i64) -> i64 {
 	if interval <= 0.0 {
 		return 0;
 	}
-	let slack = (interval * 0.1).max((crate::send_phase::MAX_SHIFT.as_millis() as f64).min(interval / 2.0));
+	let slack = (interval * 0.1).max((crate::shared::MAX_SHIFT.as_millis() as f64).min(interval / 2.0));
 	(((interval + slack) / ms as f64).ceil() as i64 - 1).max(0)
 }
 

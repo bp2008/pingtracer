@@ -1,7 +1,7 @@
 //! What the window needs from this process: monitoring (or a connection to the PingTracer that monitors), the background
 //! service, startup shortcuts and opening things in other programs.  The window's own code is in gui/; it reaches the
-//! hub only through the messages a [`crate::gui::conn::Transport`] carries, exactly as a browser does over the WebSocket,
-//! so that it could also run in a browser one day.
+//! hub only through the messages a [`crate::gui::conn::Transport`] carries, exactly as a browser does over the WebSocket.
+//! In a browser, where the same window runs, web/host.rs takes the place of this file.
 //!
 //! Any number of PingTracer processes may use the same data folder.  The one that holds the data folder's lock
 //! (`PingTracer.lock`) monitors: it pings, saves the data and runs the web server.  The others are its clients, through the
@@ -524,6 +524,23 @@ pub fn open_url(url: &str) -> Result<(), String> {
 		return Err("Not a web address.".into());
 	}
 	shell_open(url)
+}
+
+/// Opens the newest log file (`PingTracer_yyyy_MM.txt`) in the folder (empty: this process's own) with the program that opens text files.
+pub fn open_log_file(folder: &str) -> Result<(), String> {
+	let folder = if folder.is_empty() { crate::logger::directory().ok_or("No log folder.")? } else { Path::new(folder) };
+	let newest = std::fs::read_dir(folder)
+		.map_err(|e| format!("Unable to read {}: {e}", folder.display()))?
+		.flatten()
+		.filter(|f| {
+			let n = f.file_name().to_string_lossy().to_lowercase();
+			n.starts_with("pingtracer_") && n.ends_with(".txt")
+		})
+		.filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f.path())))
+		.max_by_key(|(t, _)| *t)
+		.map(|(_, p)| p)
+		.ok_or_else(|| format!("No log file in {}.", folder.display()))?;
+	shell_open(&newest.to_string_lossy())
 }
 
 pub fn shell_open(target: &str) -> Result<(), String> {

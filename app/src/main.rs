@@ -1,7 +1,8 @@
 //! PingTracer: continuous traceroute monitoring.
 //!
 //! The window is drawn with egui (see gui/).  It talks to the hub with the same messages a browser sends over the embedded
-//! web server's WebSocket (see host.rs), and browsers still get the Vue user interface in ui/, embedded in the executable.
+//! web server's WebSocket (see host.rs).  Browsers get the same window, compiled to WebAssembly (see web/main.rs) and
+//! embedded in the executable.
 //!
 //! One executable, three ways to run:
 //! - A window.  Any number of PingTracer processes, with or without windows, may use the same data folder.  The one that
@@ -49,6 +50,7 @@ mod route_monitor;
 mod send_phase;
 mod service;
 mod settings;
+mod shared;
 mod startup;
 mod storage;
 mod update;
@@ -235,8 +237,8 @@ fn main() {
 		std::process::exit(service::run_command(command, folder, args.user_sid.as_deref()));
 	}
 
-	// The browser interface's files, compressed into the executable by build.rs.
-	let files = Arc::new(WebFiles::new(web_server::embedded_file));
+	// The browser interface's files, embedded in the executable by build.rs.
+	let files = Arc::new(WebFiles::new());
 
 	if args.service {
 		run_headless(files, args.port);
@@ -301,7 +303,7 @@ fn main() {
 	let host = Host::new(files, args.port, backend, options, data_args, restore, is_reopened);
 	host.supervise();
 
-	let outcome = gui::run(Arc::clone(&host), position);
+	let outcome = gui::window::run(Arc::clone(&host), position);
 	update::window_closed(host.shown_state(), outcome.params, outcome.maximized);
 	// A client placed by its arguments does not save its position (that is for the window opened without them).  The
 	// PingTracer that monitors always does.

@@ -727,6 +727,8 @@ impl Hub {
 				"local": client.local,
 				// PingTracer runs without a window, as the background service.
 				"headless": self.headless,
+				// The browser interface this PingTracer serves: a page of another build (left open over an update) reloads.
+				"webBuild": lock(&self.web).as_ref().and_then(|w| w.files_build()),
 			})
 			.to_string(),
 		);

@@ -5,21 +5,14 @@ use super::conn::Connection;
 use super::format::{self, MAX_INTERVAL_MS, MIN_INTERVAL_MS, SLIDER_MAX, SLIDER_MIN};
 use super::model::{Config, Model, ServerSettings, StorageUsage};
 use super::prefs::Prefs;
+use super::IN_BROWSER;
 use super::theme::{self, Btn, Tone};
 use eframe::egui::{self, Color32, RichText, Sense, pos2, vec2};
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
-
-/// A dialog only the window itself can show (see desktop.rs), asked for from the settings.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Desktop {
-	Server,
-	Startup,
-}
+use std::time::Duration;
+use web_time::Instant;
 
 pub struct Dialogs {
-	/// Set when the settings ask for a dialog of desktop.rs; the window opens it.
-	pub desktop: Option<Desktop>,
 	pub log: bool,
 	pub log_height: f32,
 	log_stick: bool,
@@ -42,7 +35,6 @@ pub struct Dialogs {
 impl Default for Dialogs {
 	fn default() -> Self {
 		Dialogs {
-			desktop: None,
 			log: false,
 			log_height: 190.0,
 			log_stick: true,
@@ -84,7 +76,7 @@ enum Switch {
 impl Switch {
 	/// The question to ask, and its button.
 	fn question(self, s: &ServerSettings, usage: Option<StorageUsage>) -> (String, &'static str) {
-		let logs = std::path::Path::new(&s.data_folder).join(crate::event_log::FOLDER_NAME);
+		let logs = format::path_in(&s.data_folder, crate::shared::EVENT_LOGS_FOLDER);
 		match self {
 			Switch::Saving if s.save_session_data => {
 				let saved = match usage {
@@ -101,12 +93,11 @@ impl Switch {
 				"Enable saving",
 			),
 			Switch::EventLogging if s.event_logging => {
-				(format!("Stop writing event logs?\n\nThe event logs written until now stay in {}.", logs.display()), "Disable event logging")
+				(format!("Stop writing event logs?\n\nThe event logs written until now stay in {logs}."), "Disable event logging")
 			}
 			Switch::EventLogging => (
 				format!(
-					"Write event logs?\n\nEach configuration gets a text file of its outages, packet loss, latency spikes, route changes and hourly statistics, written while it is monitoring.\n\nFolder: {}",
-					logs.display()
+					"Write event logs?\n\nEach configuration gets a text file of its outages, packet loss, latency spikes, route changes and hourly statistics, written while it is monitoring.\n\nFolder: {logs}"
 				),
 				"Enable event logging",
 			),
@@ -305,7 +296,6 @@ impl Dialogs {
 		let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(header.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
 		// Narrow windows: shorter labels, and no count.
 		let w = header.width();
-		let log_dir = model.settings.as_ref().map(|s| s.log_directory.clone()).filter(|d| !d.is_empty()).map(std::path::PathBuf::from).or_else(|| crate::logger::directory().map(std::path::Path::to_path_buf));
 		if self.log_error.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(6)) {
 			self.log_error = None;
 		}
@@ -324,8 +314,8 @@ impl Dialogs {
 				}
 				let label = if w >= 420.0 { "Open log file" } else { "Log file" };
 				let hover = "Open this month's log file (all of PingTracer's messages, kept for months) in the text editor";
-				if ui.add_enabled(log_dir.is_some(), Btn::new(label).named("Open log file").tone(Tone::Bare).size(12.0).height(20.0)).on_hover_text(hover).clicked() {
-					if let Err(e) = log_dir.as_deref().ok_or_else(|| "No log folder.".to_string()).and_then(open_newest_log) {
+				if !IN_BROWSER && ui.add(Btn::new(label).named("Open log file").tone(Tone::Bare).size(12.0).height(20.0)).on_hover_text(hover).clicked() {
+					if let Err(e) = crate::host::open_log_file(model.settings.as_ref().map_or("", |s| &s.log_directory)) {
 						self.log_error = Some((e, Instant::now()));
 					}
 				}
@@ -436,7 +426,7 @@ impl Dialogs {
 			theme::section(ui, "Data folder");
 			ui.horizontal(|ui| {
 				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-					if ui.add(dialog_btn("Open data folder")).clicked() {
+					if !IN_BROWSER && ui.add(dialog_btn("Open data folder")).clicked() {
 						f.error = crate::host::shell_open(&live.data_folder).err().unwrap_or_default();
 					}
 					ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -444,7 +434,7 @@ impl Dialogs {
 					});
 				});
 			});
-			if !std::path::Path::new(&live.data_directory).starts_with(&live.data_folder) {
+			if !format::is_path_in(&live.data_directory, &live.data_folder) {
 				theme::help(ui, &format!("Session data is in another folder: {}", live.data_directory));
 			}
 			ui.add_space(8.0);
@@ -519,7 +509,7 @@ impl Dialogs {
 			theme::section(ui, "Graphs");
 			theme::check(ui, &mut f.sync, "Zoom and scroll stacked panes together");
 			ui.add_space(-2.0);
-			theme::help(ui, "Panes one above the other, of the same width, zoom, scroll and select a time as if they were one. A pane split side by side, or showing a saved session, is on its own. For the windows on this computer.");
+			theme::help(ui, &format!("Panes one above the other, of the same width, zoom, scroll and select a time as if they were one. A pane split side by side, or showing a saved session, is on its own. For {}.", if IN_BROWSER { "this browser" } else { "the windows on this computer" }));
 			ui.add_space(8.0);
 			ui.label(RichText::new("Changes apply as soon as you save them, also to configurations that are running. The Enable and Disable buttons apply at once.").color(Color32::from_rgb(0x7c, 0x7c, 0x8c)));
 			if !confirming && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -577,7 +567,7 @@ impl Dialogs {
 				if ui.add(dialog_btn("Delete these folders").tone(Tone::Stop)).clicked() {
 					delete = true;
 				}
-				if ui.add(dialog_btn("Open the data folder")).clicked() {
+				if !IN_BROWSER && ui.add(dialog_btn("Open the data folder")).clicked() {
 					open_folder = true;
 				}
 				if ui.add(dialog_btn("Not now")).clicked() {
@@ -1049,7 +1039,7 @@ const MODAL_MIN: egui::Vec2 = vec2(260.0, 170.0);
 /// How narrow a dialog's body lets its content become before scrolling sideways instead.
 const MODAL_MIN_BODY_W: f32 = 440.0;
 
-/// A dialog in the middle of the window, over a dimmed window, like the browser interface's (`.dlg`): a header with
+/// A dialog in the middle of the window, over a dimmed window, like the Vue interface's (`.dlg`): a header with
 /// the title and a close button, the body, sized to its content up to 88% of the window's height and scrolling
 /// beyond that, and the footer.  Esc, the close button or a click outside asks to close it (the return value).
 ///
@@ -1230,22 +1220,6 @@ fn confirm_as(ctx: &egui::Context, question: &str, yes: &str, tone: Tone) -> Opt
 	answer
 }
 
-/// Opens the newest log file (`PingTracer_yyyy_MM.txt`) in the folder with the program that opens text files.
-fn open_newest_log(folder: &std::path::Path) -> Result<(), String> {
-	let newest = std::fs::read_dir(folder)
-		.map_err(|e| format!("Unable to read {}: {e}", folder.display()))?
-		.flatten()
-		.filter(|f| {
-			let n = f.file_name().to_string_lossy().to_lowercase();
-			n.starts_with("pingtracer_") && n.ends_with(".txt")
-		})
-		.filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f.path())))
-		.max_by_key(|(t, _)| *t)
-		.map(|(_, p)| p)
-		.ok_or_else(|| format!("No log file in {}.", folder.display()))?;
-	crate::host::shell_open(&newest.to_string_lossy())
-}
-
 /// Splits a log line into its timestamp ("2026-11-22 14:03:05" or a time alone) and text.
 fn split_stamp(line: &str) -> (&str, &str) {
 	let b = line.as_bytes();
@@ -1292,6 +1266,7 @@ const HELP_KEYS: &[(&str, &str)] = &[
 	("Right-click", "Copy the address or host name there, or a summary of that spot as text; or monitor that host on its own in a new configuration"),
 	("Drag, Shift+wheel, ← →", "Scroll through time (dragging back pauses)"),
 	("PgUp PgDn", "Scroll one screen"),
+	("On a touch screen", "Tap to mark a spot, hold for its menu, drag to scroll, and pinch with two fingers to zoom."),
 	("End, the strip at the right edge", "Go live: follow the latest data. Or drag on past the latest data until the badge reads \"Release to go live\", and let go."),
 	("Home", "Jump to the start"),
 	("F", "Fit everything on screen"),

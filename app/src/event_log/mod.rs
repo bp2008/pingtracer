@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The folder, in the data folder, that holds the event logs.
-pub const FOLDER_NAME: &str = "Event Logs";
+pub use crate::shared::EVENT_LOGS_FOLDER as FOLDER_NAME;
 const README: &str = include_str!("README.txt");
 /// How the first line of every event log begins; the configuration's name and "(id <guid>)" follow.
 const TITLE: &str = "# PingTracer event log of the configuration ";

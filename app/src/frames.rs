@@ -7,8 +7,7 @@
 
 use crate::storage::hop_series::ColumnStats;
 
-pub const LIVE_BATCH: u8 = 0x11;
-pub const QUERY_RESULT: u8 = 0x12;
+pub use crate::shared::{LIVE_BATCH, QUERY_RESULT};
 
 /// One live ping result: kind 0 = a completed sample, 1 = a void (retracts a sample sent before), 2 = a ping sent (its
 /// result is to come, as kind 0 with the same time), 3 = a ping sent whose result will not come (voided while pending).

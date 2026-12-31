@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>PingTracer</title>
+<link rel="icon" href="favicon.ico">
+<meta name="color-scheme" content="dark">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<meta name="build" content="{build}">
+<link rel="modulepreload" href="{js}">
+<link rel="preload" href="{wasm}" as="fetch" type="application/wasm" crossorigin>
+<style>
+	html, body { margin: 0; height: 100%; overflow: hidden; background: #0e0e14; overscroll-behavior: none; }
+	#canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+	#message { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 24px; box-sizing: border-box; background: #0e0e14; color: #dcdce4; font: 14px system-ui, sans-serif; }
+	#message p { max-width: 640px; max-height: 60%; overflow: auto; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+	#message button { font: inherit; padding: 6px 18px; color: #fff; background: #2a62b8; border: 0; border-radius: 4px; cursor: pointer; }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="message"><p>Loading…</p></div>
+<script>
+	// Shows text over everything (also called by web/main.rs).
+	window.showMessage = function (text, reload) {
+		let m = document.getElementById('message');
+		if (!m) {
+			m = document.createElement('div');
+			m.id = 'message';
+			document.body.appendChild(m);
+		}
+		const p = document.createElement('p');
+		p.textContent = text;
+		m.replaceChildren(p);
+		if (reload) {
+			const b = document.createElement('button');
+			b.textContent = 'Reload';
+			b.onclick = () => location.reload();
+			m.appendChild(b);
+		}
+	};
+</script>
+<noscript>PingTracer's page needs JavaScript.</noscript>
+<script type="module">
+	try {
+		const { default: init } = await import('./{js}');
+		await init({ module_or_path: './{wasm}' });
+	} catch (e) {
+		// Not the exception wasm-bindgen or a panic ends with, which has a message already.
+		if (!document.querySelector('#message button')) showMessage("PingTracer's page could not be loaded.\n\n" + e, true);
+	}
+</script>
+</body>
+</html>

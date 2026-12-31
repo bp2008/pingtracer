@@ -12,7 +12,8 @@ use super::theme;
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 const HEAD_H: f32 = 24.0;
 const ROW_H: f32 = 20.0;
@@ -137,7 +138,11 @@ fn reduced_motion() -> bool {
 			}
 		}
 	}
-	#[cfg(not(windows))]
+	#[cfg(target_arch = "wasm32")]
+	{
+		crate::host::media_matches("(prefers-reduced-motion: reduce)")
+	}
+	#[cfg(not(any(windows, target_arch = "wasm32")))]
 	{
 		false
 	}

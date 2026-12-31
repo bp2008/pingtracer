@@ -10,47 +10,7 @@ pub const MAX_RETENTION_SECONDS: i64 = 400 * 86400;
 /// Largest log size limit (1 TB), in megabytes.
 pub const MAX_LOG_SIZE_LIMIT_MB: i32 = 1_000_000;
 
-/// A window's position and size.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WindowParams {
-	pub x: i32,
-	pub y: i32,
-	pub w: i32,
-	pub h: i32,
-}
-
-/// What the window showed when the PingTracer that monitored closed, for the next window opened without arguments.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct WindowState {
-	/// The page: `overview`, `panes` or `config` (one configuration's graph, opened from the overview).
-	pub view: String,
-	/// The configuration of the `config` page.
-	pub guid: Option<String>,
-	/// The layout of panes (the page's own JSON; see ui/src/stores/layout.js).
-	pub layout: Option<String>,
-	/// Only the graphs, without the title bar, menus and toolbars.
-	pub graphs_only: bool,
-	pub maximized: bool,
-}
-
-impl WindowState {
-	/// From the page's JSON: { view, guid, layout, graphsOnly, maximized }.
-	pub fn from_json(v: &serde_json::Value) -> WindowState {
-		let s = |k: &str| v.get(k).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-		let b = |k: &str| v.get(k).and_then(serde_json::Value::as_bool).unwrap_or(false);
-		WindowState { view: s("view").unwrap_or_default(), guid: s("guid"), layout: s("layout"), graphs_only: b("graphsOnly"), maximized: b("maximized") }
-	}
-
-	pub fn to_json(&self) -> serde_json::Value {
-		serde_json::json!({
-			"view": self.view,
-			"guid": self.guid,
-			"layout": self.layout,
-			"graphsOnly": self.graphs_only,
-			"maximized": self.maximized,
-		})
-	}
-}
+pub use crate::shared::{WindowParams, WindowState};
 
 /// The settings.  Fields keep the .NET names (in comments) where they differ, because those are the names in the file.
 #[derive(Clone, Debug)]
@@ -93,7 +53,7 @@ pub struct Settings {
 	/// (whatever addresses that adapter has at the time), or an IP address.
 	pub web_listen_interfaces: Vec<String>,
 	/// `appWindowParams`: the position and size of this build's window: on Windows its visible bounds in physical pixels,
-	/// elsewhere its outer position and inner size in logical pixels (see gui::PLACED_IN_PHYSICAL_PIXELS).  (The .NET
+	/// elsewhere its outer position and inner size in logical pixels (see gui::window::PLACED_IN_PHYSICAL_PIXELS).  (The .NET
 	/// build's `lastWindowParams` is its small control window.)
 	pub app_window: Option<WindowParams>,
 	/// `appWindowState`: what that window showed (see [`WindowState`]).

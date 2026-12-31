@@ -1,4 +1,4 @@
-//! Waterfalls: the compact view of a configuration on the overview page (a port of the browser interface's
+//! Waterfalls: the compact view of a configuration on the overview page (a port of the Vue interface's
 //! Waterfall.js, where the design is explained at length).
 //!
 //! A waterfall is a grid of cells: a row per host (each hop of a traced route, the destination twice as tall), a column

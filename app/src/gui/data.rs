@@ -1,4 +1,4 @@
-//! Everything the graphs display: a port of the browser interface's DataStore.js.
+//! Everything the graphs display: a port of the Vue interface's DataStore.js.
 //!
 //! Data is cached as time-aligned "columns".  For a zoom level of `ms` milliseconds per column, column c covers Unix time
 //! [c * ms, (c + 1) * ms).  Because columns are aligned to absolute time, a cached column stays valid as the view scrolls,
@@ -751,8 +751,8 @@ impl DataStore {
 	/// Handles a binary frame: live results or a query's answer.
 	pub fn on_binary(&mut self, data: &[u8], conn: &Connection) {
 		match data.first() {
-			Some(&crate::frames::LIVE_BATCH) => self.on_live(data),
-			Some(&crate::frames::QUERY_RESULT) => {
+			Some(&crate::shared::LIVE_BATCH) => self.on_live(data),
+			Some(&crate::shared::QUERY_RESULT) => {
 				self.on_query_result(data);
 				self.pump(conn);
 			}

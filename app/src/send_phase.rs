@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::time::{Duration, Instant};
 
 /// The most a host's cycle is moved from one interval after the previous one, earlier or later.
-pub const MAX_SHIFT: Duration = Duration::from_millis(200);
+pub use crate::shared::MAX_SHIFT;
 
 /// Cycles this far apart (over three Windows timer ticks) do not get in each other's way: a host is moved no farther from
 /// the others than this, and is not moved at all if its cycles are already this far from theirs.
